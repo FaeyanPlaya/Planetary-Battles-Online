@@ -1,6 +1,7 @@
 // Spooky: the night with its glow, rays and reflections: the colours' curve, cold shadows, warm fire (into Color;
 // post.hlsl puts it on the screen).
 #include "common.hlsl"
+#include "surface.hlsl"
 
 // Up to 0.65 as it is, then softly on: bright fire does not burn out white.
 float3 Curve(float3 x) {
@@ -26,7 +27,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     // A smooth surface of a resource pack's _s: what its ray met on the screen (srefl.hlsl), the night's haze where it
     // went off it; by Fresnel (a metal's in its own colour), the clearer the smoother.
     float4 surface = tex2D(WorldS, uv);
-    if (surface.r >= 0.45 && SURFREFL > 0 && SceneDepth(uv) < 1) {
+    float coverage = SpecularCoverage(uv);
+    if (surface.r >= 0.45 && SURFREFL > 0 && SceneDepth(uv) < 1 && coverage > 0) {
         float3 n = normalize(tex2D(WorldN, uv).rgb * 2.0 - 1.0);
         float3 v = -normalize(WorldPos(uv, 1) - CameraPos.xyz);
         float3 f0 = Reflectance(surface, tex2D(SolidTex, uv).rgb);
@@ -34,7 +36,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         float4 met = SurfaceSeen(uv, surface);
         float3 seen = lerp(Haze() + MoonTint * 0.04, met.rgb, saturate(met.a));
         // (what it reflects takes the place of as much of its own light: a metal's mostly)
-        float clear = saturate((surface.r - 0.45) * 2.5) * SURFREFL;
+        float clear = saturate((surface.r - 0.45) * 2.5) * SURFREFL * coverage;
         col = col * (1.0 - Luma(fresnel) * clear) + seen * fresnel * clear;
         refl = 0;
     }

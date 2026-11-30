@@ -28,6 +28,8 @@ bool shadow_keeps(float x, float y, float z, float radius);
 // its parts were a frame ago is kept by it; null: the land, which does not move). Then world_end.
 bool world_begin();
 void world_material(int material, const void *who);
+// For the next mask/back draw, retain the skin's base material while reading the overlay's emission.
+void world_overlay_material(IDirect3DTexture9 *picture, IDirect3DTexture9 *mask);
 // The texture for the place of a model's gloss (_gloss: the sky's reflection over its picture, added by the game):
 // the gloss itself, or black (nothing added) while this frame's world pass reads a resource pack's _s and the
 // picture has one: the pack lights that surface's shine by its smoothness and metal itself (docs/SHADERS.md).

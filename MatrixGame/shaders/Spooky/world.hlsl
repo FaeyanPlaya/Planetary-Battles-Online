@@ -7,6 +7,7 @@
 // own shadows and its occlusion: lit.hlsl; what its _s says of the surface (WorldS: smoothness, F0 or a metal): the
 // shine in lit.hlsl, the reflections in srefl.hlsl; and the picture's shift by the parallax (WorldS's blue and alpha,
 // WorldM's alpha): lit.hlsl.
+// WorldM.r stores material * 256 plus the picture's eight-bit alpha for _s coverage.
 void main(World w, out float4 normal, out float4 kind, out float4 glow, out float4 shine) {
 #if MATERIALS == 2
     // LabPBR: the pack's maps (only then does the engine read them). Where the view meets the relief of _n's height
@@ -45,12 +46,15 @@ void main(World w, out float4 normal, out float4 kind, out float4 glow, out floa
     // _s: smoothness, F0 (230 and up: a metal) where it has one.
     bool smooth = w.maps.y > 0.5 && w.material != MAT_WATER;
     shine = float4(smooth ? sm.rg : float2(0, 0), shifted.rg);
+    float coverage = smooth ? saturate(PictureAlphaAt(w, uv)) : 0;
 #else
     float3 n = w.normal;
     float3 shifted = 0;
+    float coverage = 0;
     glow = 0;
     shine = 0;
 #endif
     normal = float4(n * 0.5 + 0.5, 1);
-    kind = float4(w.material / 16.0, w.motion, shifted.b);
+    // Three material bits and eight coverage bits fit exactly in an rgba16f channel (integers 0..2047).
+    kind = float4(w.material * 256.0 + floor(coverage * 255.0 + 0.5), w.motion, shifted.b);
 }

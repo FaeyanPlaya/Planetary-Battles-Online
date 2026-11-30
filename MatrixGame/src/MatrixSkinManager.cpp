@@ -464,6 +464,7 @@ static void obj_side_tex4(const SSkin *sk, uintptr_t user_param, int pass) {
     }
     else {
         // mask / back proceed
+        ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
         ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
         if (ms->m_TexBack) {
             ASSERT_DX(g_D3DD->SetTexture(1, ms->m_TexBack->Tex()));
@@ -617,6 +618,7 @@ static void obj_side_tex4NA(const SSkin *sk, uintptr_t, int pass) {
     }
     else {
         // mask / back proceed
+        ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
         ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
         if (ms->m_TexBack) {
             ASSERT_DX(g_D3DD->SetTexture(1, ms->m_TexBack->Tex()));
@@ -924,6 +926,7 @@ static void obj_side_tex2(const SSkin *sk, uintptr_t user_param, int pass) {
     else {
     mask:
         // mask / back proceed
+        ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
         ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
         if (ms->m_TexBack) {
             ASSERT_DX(g_D3DD->SetTexture(1, ms->m_TexBack->Tex()));
@@ -951,6 +954,7 @@ static void obj_side_tex2NA(const SSkin *sk, uintptr_t, int pass) {
     else {
     mask:
         // mask / back proceed
+        ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
         ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
         if (ms->m_TexBack) {
             ASSERT_DX(g_D3DD->SetTexture(1, ms->m_TexBack->Tex()));
@@ -1185,6 +1189,7 @@ static void obj_ord_tex4(const SSkin *sk, uintptr_t user_param, int pass) {
         }
         else if (pass == 1) {
             // mask / back proceed
+            ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
             ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
             if (ms->m_TexBack) {
                 ASSERT_DX(g_D3DD->SetTexture(1, ms->m_TexBack->Tex()));
@@ -1408,6 +1413,7 @@ static void obj_ord_tex2(const SSkin *sk, uintptr_t user_param, int pass) {
             else {
             mask:
                 // mask / back proceed
+                ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
                 ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
                 if (ms->m_TexBack) {
                     ASSERT_DX(g_D3DD->SetTexture(1, ms->m_TexBack->Tex()));

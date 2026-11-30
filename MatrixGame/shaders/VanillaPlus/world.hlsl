@@ -1,11 +1,12 @@
 // Vanilla +'s world pass: the engine draws the land, the map's things, robots, buildings and turrets once more by this
-// shader, into WorldV: how far each place moved on the screen since the previous frame (green, blue; red 1: drawn
+// shader, into WorldV: how far each place moved on the screen since the previous frame (green, blue; red > 0: drawn
 // here). motion.hlsl reads it for the temporal filter and the motion blur. Into WorldG: the light a resource pack's
 // maps make a surface give (_s's emission, _e), for glow.hlsl and final.hlsl, and how its _n changes the sun's
 // light there with the relief's own shadows and its occlusion (alpha): final.hlsl. Into WorldN and WorldS (LabPBR
 // 1.3): the surface's normal by _n and what its _s says of it (smoothness, F0 or a metal): the shine in final.hlsl,
 // the reflections in srefl.hlsl; and the picture's shift by the parallax (WorldS's blue and alpha, WorldN's alpha):
 // final.hlsl.
+// With LabPBR, WorldV.r stores 256 plus the picture's eight-bit alpha for _s coverage.
 void main(World w, out float4 moved, out float4 glow, out float4 normal, out float4 shine) {
     moved = float4(1, w.motion, 1);
 #if PBR == 2
@@ -41,6 +42,9 @@ void main(World w, out float4 moved, out float4 glow, out float4 normal, out flo
         shifted = clamp((PictureAt(w, uv) + 0.02) / (PictureAt(w, w.uv) + 0.02), 0.5, 2.0) * 0.25;
     bool smooth = w.maps.y > 0.5 && w.material != MAT_WATER;
     shine = float4(smooth ? sm.rg : float2(0, 0), shifted.rg);
+    // Keep the drawn marker above 0.5 even when the picture is fully transparent.
+    float coverage = smooth ? saturate(PictureAlphaAt(w, uv)) : 0;
+    moved.r = 256.0 + floor(coverage * 255.0 + 0.5);
     normal = float4(n * 0.5 + 0.5, shifted.b);
 #else
     glow = 0;

@@ -1,5 +1,6 @@
 // Spooky: the night, the lights, the fog and the haze far away; the effects on top.
 #include "common.hlsl"
+#include "surface.hlsl"
 
 // Half's lights and shade here: of its 4 nearest, those about as far away as this pixel.
 float4 HalfAt(float2 uv, float z) {
@@ -26,7 +27,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
 #if GEOMETRY
     // Only the map's own things sway (trees, bushes): not the land and what lies on it (decals), a robot, a building,
     // a turret or a flyer, however green (the world pass says what each pixel is).
-    if (abs(tex2Dlod(WorldM, float4(uv, 0, 0)).r * 16.0 - 2.0) < 0.5) uv = Wave(uv);
+    if (floor(tex2Dlod(WorldM, float4(ScenePixel(uv), 0, 0)).r / 256.0) == 2.0) uv = Wave(uv);
 #else
     uv = Wave(uv);
 #endif
@@ -77,6 +78,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         // The rest of the pack's surface (world.hlsl's WorldS): the picture where the parallax met the relief (each
         // colour there over here: WorldS's blue and alpha, WorldM's alpha).
         float4 surface = d < 1 && reach <= water ? tex2D(WorldS, uv) : float4(0, 0, 0, 0);
+        float coverage = SpecularCoverage(uv);
         if (surface.b > 0.001) bare *= float3(surface.ba, tex2D(WorldM, uv).a) * 4.0;
 #endif
         float3 moon = Night(bare) * h.a * moonRelief;
@@ -95,7 +97,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         // The shine of the moon and of the battle's lights on what a resource pack's _s makes smooth: the smoother,
         // the smaller and brighter; a metal's in its own colour, and its own light under it darker (what it reflects
         // gives it the rest: refl.hlsl, final.hlsl).
-        if (surface.r > 0.004 && SPECULAR > 0) {
+        if (surface.r > 0.004 && SPECULAR > 0 && coverage > 0) {
             float3 n = normalize(tex2D(WorldN, uv).rgb * 2.0 - 1.0), v = -dir;
             float rough = Rough(surface), metal = Metal(surface);
             float3 f0 = Reflectance(surface, bare);
@@ -111,9 +113,9 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
                     lit += LightColor[i].rgb * Shine(n, v, to / max(len, 0.001), rough, f0) * (fall * fall * k);
                 }
             }
-            shine = (shine + Soft(lit * FIRELIGHT * 1.6)) * SPECULAR;
-            moon *= 1.0 - metal * 0.5;
-            fire *= 1.0 - metal * 0.5;
+            shine = (shine + Soft(lit * FIRELIGHT * 1.6)) * SPECULAR * coverage;
+            moon *= 1.0 - metal * 0.5 * coverage;
+            fire *= 1.0 - metal * 0.5 * coverage;
         }
 #endif
         // The ground fog: its thickness along the view (as much at a high camera as at a low one), drifting.

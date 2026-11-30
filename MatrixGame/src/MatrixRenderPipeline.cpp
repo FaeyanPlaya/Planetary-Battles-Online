@@ -1091,6 +1091,7 @@ static void TerBotTex(
     int tex,
     [[maybe_unused]] int pass)
 {
+    CBottomTextureUnion::SetBound(tex);  // (the world pass finds the atlas's resource pack maps by it)
     CTextureManaged *t = CBottomTextureUnion::Get(tex).GetTexture();
     ASSERT_DX(g_D3DD->SetTexture(0, t->Tex()));
 }
@@ -1098,6 +1099,7 @@ static void TerBotTexM(
     int tex,
     [[maybe_unused]] int pass)
 {
+    CBottomTextureUnion::SetBound(tex);
     CTextureManaged *t = CBottomTextureUnion::Get(tex).GetTexture();
 
     ASSERT_DX(g_D3DD->SetTexture(0, t->Tex()));
@@ -1133,6 +1135,7 @@ static void TerBotM([[maybe_unused]] int pass) {
 
 static void TerBotTexM_sux(int tex, int pass) {
     if (pass == 0) {
+        CBottomTextureUnion::SetBound(tex);
         CTextureManaged *t = CBottomTextureUnion::Get(tex).GetTexture();
         ASSERT_DX(g_D3DD->SetTexture(0, t->Tex()));
     }

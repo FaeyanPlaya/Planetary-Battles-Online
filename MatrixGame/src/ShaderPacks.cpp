@@ -54,7 +54,7 @@ bool code_name(const std::string &name) {
             "World",        "WorldTex",     "WorldInfo",   "PBO_WORLD",    "MAT_LAND",     "MAT_OBJECT",
             "MAT_ROBOT",    "MAT_BUILDING", "MAT_CANNON",  "MAT_FLYER",    "pbo_world",    "LandInfo",
             "PBO_MapN",     "PBO_MapS",     "PBO_MapE",    "PBO_MapES",    "PBO_Maps",    "PBO_MapTex",
-            "PBO_MapPicture",
+            "PBO_MapPicture", "PBO_MapBackE", "PBO_MapBackMask", "PBO_BackMaps", "PBO_BackUV0", "PBO_BackUV1",
             "VoxelTex",     "VoxelAt",      "VoxelOrigin", "VoxelScale",   "VoxelExtent",
             "Water",        "WaterTex",     "ReflTex",     "UnderTex",     "PBO_WATER",    "MAT_WATER",   "pbo_water",
             "WaterMask",    "WaterSeen",    "ModValues",
@@ -680,7 +680,7 @@ std::optional<Files> load_files(const std::filesystem::path &place, std::string 
                 error = "too many files";
                 return std::nullopt;
             }
-            const std::wstring name = inside(std::filesystem::relative(it->path(), place, failed).generic_wstring());
+            const std::wstring name = inside(it->path().lexically_relative(place).generic_wstring());
             auto bytes = read_file(it->path(), max_file);
             if (name.empty() || !bytes || (total += bytes->size()) > max_total) {
                 error = "files too large or unreadable";
@@ -791,6 +791,7 @@ std::string settings_code(const Pack &pack, const Mods::SettingValues &values) {
 // the pack here; the constants a pass has that do not need the finished picture, in the same registers.
 std::string world_prelude(const Pack &pack, const Mods::SettingValues &values) {
     return settings_code(pack, values) +
+           "#ifndef NORMALDIRECTION\n#define NORMALDIRECTION 0\n#endif\n"
            "#define PBO_WORLD 1\n"
            "sampler2D WorldTex : register(s0);\n"
            "float4 Time : register(c2);\n"
@@ -814,6 +815,12 @@ std::string world_prelude(const Pack &pack, const Mods::SettingValues &values) {
            // (the picture the maps are of: a model with a gloss has the gloss first, in WorldTex)
            "sampler2D PBO_MapTex : register(s13);\n"
            "float4 PBO_MapPicture : register(c140);\n"
+           // A second texture stage (often a model's back/overlay picture) and its emissive maps.
+           "sampler2D PBO_MapBackE : register(s14);\n"
+           "sampler2D PBO_MapBackMask : register(s15);\n"
+           "float4 PBO_BackMaps : register(c141);\n"
+           "float4 PBO_BackUV0 : register(c142);\n"
+           "float4 PBO_BackUV1 : register(c143);\n"
            "#define MAT_LAND 1\n"
            "#define MAT_OBJECT 2\n"
            "#define MAT_ROBOT 3\n"
@@ -860,6 +867,11 @@ std::string world_prelude(const Pack &pack, const Mods::SettingValues &values) {
            "float4 MapSAt(World w, float2 uv) {\n"
            "    return w.maps.y > 0.5 ? tex2Dgrad(PBO_MapS, uv, w.grad.xy, w.grad.zw) : float4(0, 0, 0, 1);\n"
            "}\n"
+           // Coverage comes from the picture the maps belong to, not the first stage (which can be gloss).
+           "float PictureAlphaAt(World w, float2 uv) {\n"
+           "    return PBO_MapPicture.x > 0.5 ? tex2Dgrad(PBO_MapTex, uv, w.grad.xy, w.grad.zw).a\n"
+           "                                  : tex2Dgrad(WorldTex, uv, w.grad.xy, w.grad.zw).a;\n"
+           "}\n"
            "float3 PictureAt(World w, float2 uv) {\n"
            "    return PBO_MapPicture.x > 0.5 ? tex2Dgrad(PBO_MapTex, uv, w.grad.xy, w.grad.zw).rgb\n"
            "                                  : tex2Dgrad(WorldTex, uv, w.grad.xy, w.grad.zw).rgb;\n"
@@ -868,6 +880,7 @@ std::string world_prelude(const Pack &pack, const Mods::SettingValues &values) {
            "float3 MappedBy(World w, float4 n) {\n"
            "    if (w.maps.x < 0.5) return w.normal;\n"
            "    float2 xy = n.xy * 2.0 - 1.0;\n"
+           "    if (NORMALDIRECTION == 1) xy.y = -xy.y;\n"
            "    float3 b = w.tu * xy.x + w.tv * xy.y + w.normal * sqrt(saturate(1.0 - dot(xy, xy)));\n"
            "    return b * rsqrt(max(dot(b, b), 1e-12));\n"
            "}\n"
@@ -934,7 +947,7 @@ std::string world_wrapper(const Pack &pack) {
         code += "    float4 c" + std::to_string(i) + " : COLOR" + std::to_string(i) + ";\n";
     code +=
         "};\n"
-        "PBO_WorldOut pbo_world(PBO_WorldIn i) {\n"
+        "PBO_WorldOut pbo_world(PBO_WorldIn i, float2 pixel : VPOS) {\n"
         "    World w;\n"
         "    w.pos = i.pos;\n"
         // (a model without normals: the triangle's own, towards the camera)
@@ -976,8 +989,12 @@ std::string world_wrapper(const Pack &pack) {
         // (LabPBR's emission: 0..254 of alpha, 255 none; _e without _e_s glows whole)
         "    float own = w.smap.a < 254.5 / 255.0 ? w.smap.a * (255.0 / 254.0) : 0.0;\n"
         "    float overlay = PBO_Maps.w > 0.5 ? (w.esmap.a < 254.5 / 255.0 ? w.esmap.a * (255.0 / 254.0) : 0.0) : 1.0;\n"
-        "    float3 picture = PBO_MapPicture.x > 0.5 ? tex2D(PBO_MapTex, i.uv).rgb : w.tex.rgb;\n"
-        "    w.glow = picture * own + w.emap.rgb * w.emap.a * overlay;\n"
+        "    float4 picture = PBO_MapPicture.x > 0.5 ? tex2D(PBO_MapTex, i.uv) : w.tex;\n"
+        "    w.glow = picture.rgb * own * picture.a + w.emap.rgb * w.emap.a * overlay;\n"
+        "    float2 back_uv = float2(dot(float3(i.uv, 1), PBO_BackUV0.xyz), dot(float3(i.uv, 1), PBO_BackUV1.xyz));\n"
+        "    float4 back_emap = PBO_BackMaps.x > 0.5 ? tex2D(PBO_MapBackE, back_uv) : float4(0, 0, 0, 0);\n"
+        "    float4 back_mask = PBO_BackMaps.y > 0.5 ? tex2D(PBO_MapBackMask, i.uv) : float4(0, 0, 0, 0);\n"
+        "    w.glow += back_emap.rgb * back_emap.a * back_mask.a;\n"
         // (behind the camera then: no place on the screen to come from)
         "    w.motion = i.now.w > 1e-4 && i.before.w > 1e-4\n"
         "                       ? (i.now.xy / i.now.w - i.before.xy / i.before.w) * float2(0.5, -0.5)\n"
@@ -987,8 +1004,20 @@ std::string world_wrapper(const Pack &pack) {
     for (int i = 0; i < count; ++i) code += ", o.c" + std::to_string(i);
     code +=
         ");\n"
-        // The game's alpha test goes by the first target's alpha: the texture's (leaves stay cut out).
+        // Material IDs, metal codes and target alpha payloads cannot be alpha blended. Resolve a terrain
+        // layer's coverage with a 4x4 Bayer pattern, selecting one complete material record at each pixel.
+        // Use the named picture: stage zero may contain a gloss texture with unrelated alpha.
+        "    if (PBO_MapPicture.y > 0.5) {\n"
+        "        clip(0.5 - PBO_MapPicture.z);\n"
+        "        float2 cell = floor(pixel);\n"
+        "        float2 lo = fmod(cell, 2.0), hi = fmod(floor(cell * 0.5), 2.0);\n"
+        "        float b0 = 2.0 * lo.x + 3.0 * lo.y - 4.0 * lo.x * lo.y;\n"
+        "        float b1 = 2.0 * hi.x + 3.0 * hi.y - 4.0 * hi.x * hi.y;\n"
+        "        clip(picture.a * PBO_MapPicture.w - (4.0 * b0 + b1 + 0.5) / 16.0);\n"
+        "    }\n"
+        // Terrain coverage was already resolved above; other geometry retains the game's alpha test.
         "    o.c0.a = w.tex.a;\n"
+        "    if (abs(w.material - MAT_LAND) < 0.5) o.c0.a = 1.0;\n"
         "    return o;\n"
         "}\n";
     return code;

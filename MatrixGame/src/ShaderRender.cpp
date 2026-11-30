@@ -8,6 +8,7 @@
 #include "MatrixMapGroup.hpp"
 #include "MatrixMapStatic.hpp"
 #include "MatrixMap.hpp"
+#include "MatrixMapTexture.hpp"
 #include "MatrixConfig.hpp"
 #include "StandaloneRuntime.hpp"
 #include "3g.hpp"
@@ -15,6 +16,7 @@
 #include "CBuf.hpp"
 #include "CFile.hpp"
 #include "TextureName.hpp"
+#include "WorldOverlayMaterial.hpp"
 #include "utils.hpp"
 
 #include <d3dx9.h>
@@ -204,12 +206,17 @@ struct State {
     // the world shader reads them: the game itself never does): by the picture's name (TextureName), each read once
     // (managed; none: null), a few milliseconds of it a frame; which a texture has, found once a frame.
     bool world_maps = false;
+    bool world_land = false;
     std::unordered_map<std::wstring, std::array<IDirect3DTexture9 *, 4>> maps;
     struct Seen {
         bool picture = false;  // a picture's own texture (not a gloss, not unnamed)
+        bool atlas = false;    // the land's atlas: no picture's name, the maps of its tiles are laid out as it is
         const std::array<IDirect3DTexture9 *, 4> *maps = nullptr;
     };
     std::unordered_map<IDirect3DBaseTexture9 *, Seen> maps_seen;
+    WorldOverlayMaterial<IDirect3DBaseTexture9> overlay_material;
+    // The maps of the land's atlases, as this frame found them (their textures belong to CBottomTextureUnion).
+    std::unordered_map<IDirect3DBaseTexture9 *, std::array<IDirect3DTexture9 *, 4>> atlas_maps;
     std::chrono::steady_clock::duration maps_spent{};
     // The world shader reads a resource pack's _s (its smoothness, its metal): the pack lights the shine of a picture
     // that has one, and the game's own gloss is not drawn over it (gloss()). Which pictures have an _s, by name (kept)
@@ -435,6 +442,7 @@ void release_code() {
         for (auto *&map : maps) drop(map);
     g_state.maps.clear();
     g_state.maps_seen.clear();
+    g_state.atlas_maps.clear();
     g_state.world_now.clear();
     g_state.world_before.clear();
     for (auto &[format, shader] : g_state.world_vertices) drop(shader);
@@ -621,7 +629,8 @@ bool build() {
             // (a resource pack's maps only for a world shader that reads one: the compiler leaves out the rest)
             ID3DXConstantTable *table = nullptr;
             if (SUCCEEDED(D3DXGetShaderConstantTable(reinterpret_cast<const DWORD *>(code->data()), &table))) {
-                for (const char *map : {"PBO_MapN", "PBO_MapS", "PBO_MapE", "PBO_MapES", "PBO_MapTex"})
+                for (const char *map : {"PBO_MapN", "PBO_MapS", "PBO_MapE", "PBO_MapES", "PBO_MapTex",
+                                        "PBO_MapBackE", "PBO_MapBackMask", "PBO_BackUV0", "PBO_BackUV1"})
                     if (table->GetConstantByName(nullptr, map)) g_state.world_maps = true;
                 g_state.world_shine = table->GetConstantByName(nullptr, "PBO_MapS") != nullptr;
                 table->Release();
@@ -1676,17 +1685,21 @@ bool stage_reads(DWORD stage) {
 }
 
 // The maps of the picture a draw has into s9..s12, which of them in c139 (none: all 0); the picture itself into s13
-// (c140.x 1): of the stages the draw uses (up to the first one off) and reads by the vertex's first coordinates, the
-// first named texture that is not a gloss or the reflection (a model with a gloss has the gloss first, the
-// reflection next, then its own picture; the land its tiles, unnamed, then the macrotexture by other coordinates).
-// A picture's maps are read the first time it is drawn, while this frame has spent less than 4 ms on them (the
-// others wait).
+// (c140.x 1): of the active stages read by the vertex's first coordinates, the first named texture that is not a
+// gloss, reflection or back overlay (a model can have the back picture in a later stage; the land its tiles,
+// unnamed, then the macrotexture by other coordinates).
+// A picture's maps are read the first time it is drawn, while this frame has spent less than 4 ms on them. Back
+// emission maps load even after that budget so a later overlay cannot be starved by earlier materials.
 void bind_maps() {
     const std::array<IDirect3DTexture9 *, 4> *found = nullptr;
+    const std::array<IDirect3DTexture9 *, 4> *back = nullptr;
+    IDirect3DBaseTexture9 *back_mask = nullptr;
+    DWORD back_stage = 0;
     IDirect3DBaseTexture9 *own = nullptr;
+    DWORD own_stage = 0;
     IDirect3DBaseTexture9 *reflection =
             g_MatrixMap && g_MatrixMap->GetReflectionTexture() ? g_MatrixMap->GetReflectionTexture()->Tex() : nullptr;
-    for (DWORD stage = 0; stage < 4 && !own; ++stage) {
+    for (DWORD stage = 0; stage < g_D3DDCaps.MaxTextureBlendStages; ++stage) {
         DWORD op = D3DTOP_DISABLE;
         g_D3DD->GetTextureStageState(stage, D3DTSS_COLOROP, &op);
         if (op == D3DTOP_DISABLE) break;
@@ -1696,6 +1709,7 @@ void bind_maps() {
         if (!texture) continue;
         texture->Release();  // (the game's stage keeps it)
         if (texture == reflection) continue;
+        texture = g_state.overlay_material.resolve(texture);
         auto seen = g_state.maps_seen.find(texture);
         if (seen == g_state.maps_seen.end()) {
             const std::wstring picture = picture_name(texture);
@@ -1703,11 +1717,15 @@ void bind_maps() {
             now.picture = !picture.empty() && !picture.ends_with(L"_gloss");
             if (now.picture) {
                 if (const auto kept = g_state.maps.find(picture); kept != g_state.maps.end()) now.maps = &kept->second;
-                else if (g_state.maps_spent < std::chrono::milliseconds(4)) {
+                else if (g_state.maps_spent < std::chrono::milliseconds(4) || picture.ends_with(L"_back")) {
                     const auto from = std::chrono::steady_clock::now();
                     std::array<IDirect3DTexture9 *, 4> read{};
                     static const wchar_t *const suffixes[] = {L"_n", L"_s", L"_e", L"_e_s"};
-                    for (int i = 0; i < 4; ++i) read[i] = pack_map(picture, suffixes[i]);
+                    if (picture.ends_with(L"_back")) {
+                        read[2] = pack_map(picture, suffixes[2]);
+                    } else {
+                        for (int i = 0; i < 4; ++i) read[i] = pack_map(picture, suffixes[i]);
+                    }
                     if (std::ranges::any_of(read, [](auto *map) { return map != nullptr; }))
                         lgr.notice("Resource pack maps of {}:{}{}{}{}")(utils::from_wstring(picture), read[0] ? " _n" : "",
                                                                          read[1] ? " _s" : "", read[2] ? " _e" : "",
@@ -1715,17 +1733,41 @@ void bind_maps() {
                     now.maps = &(g_state.maps[picture] = read);
                     g_state.maps_spent += std::chrono::steady_clock::now() - from;
                 }
-                // (maps that wait for a later frame: looked for again)
-                else {
-                    own = texture;
-                    break;
+                // Maps that wait for a later frame are looked for again then.
+            }
+            else if (picture.empty() && g_state.world_land) {
+                // The land's atlas has no name: the pack's maps of its tiles, made as it was (BuildTexUnions).
+                if (CBottomTextureUnion *atlas = CBottomTextureUnion::BoundFor(texture)) {
+                    std::array<IDirect3DTexture9 *, 4> read{};
+                    if (atlas->GetMaps(read)) {
+                        now.atlas = true;
+                        now.maps = &(g_state.atlas_maps[texture] = read);
+                    }
                 }
             }
             seen = g_state.maps_seen.emplace(texture, now).first;
         }
-        if (seen->second.picture) {
+        if (seen->second.atlas) {
+            if (!found && !own) {
+                found = seen->second.maps;
+                own_stage = stage;  // (the edge addressing the atlas has)
+            }
+            continue;
+        }
+        const bool is_back = seen->second.picture && picture_name(texture).ends_with(L"_back");
+        if (seen->second.picture && !is_back && !own) {
             own = texture;
+            own_stage = stage;
             found = seen->second.maps;
+        } else if (is_back) {
+            back = seen->second.maps;
+            back_stage = stage;
+            if (stage > 0 && stage_reads(stage - 1)) {
+                IDirect3DBaseTexture9 *mask = nullptr;
+                g_D3DD->GetTexture(stage - 1, &mask);
+                if (mask && mask != reflection) back_mask = mask;
+                if (mask) mask->Release();
+            }
         }
     }
     D3DXVECTOR4 has{0, 0, 0, 0};
@@ -1736,14 +1778,56 @@ void bind_maps() {
     }
     g_D3DD->SetPixelShaderConstantF(139, &has.x, 1);
     g_D3DD->SetTexture(13, own);
-    const D3DXVECTOR4 picture{own ? 1.0f : 0.0f, 0, 0, 0};
+    // Material maps must use the picture's edge addressing, including clamped TerTop cutouts.
+    for (const auto state : {D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV}) {
+        DWORD address = D3DTADDRESS_WRAP;
+        g_D3DD->GetSamplerState(own_stage, state, &address);
+        for (DWORD slot = 9; slot <= 13; ++slot) g_D3DD->SetSamplerState(slot, state, address);
+    }
+    DWORD zwrite = TRUE, src = D3DBLEND_ONE, dst = D3DBLEND_ZERO;
+    g_D3DD->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite);
+    g_D3DD->GetRenderState(D3DRS_SRCBLEND, &src);
+    g_D3DD->GetRenderState(D3DRS_DESTBLEND, &dst);
+    const bool terrain_layer = g_state.world_land && !zwrite;
+    const bool extra_pass = terrain_layer && ((src == D3DBLEND_ZERO && dst == D3DBLEND_SRCCOLOR) ||
+                                              (src == D3DBLEND_ONE && dst == D3DBLEND_ONE));
+    float opacity = 1.0f;
+    DWORD alpha_op = D3DTOP_DISABLE, alpha1 = 0, alpha2 = 0;
+    g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAOP, &alpha_op);
+    g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAARG1, &alpha1);
+    g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAARG2, &alpha2);
+    if (terrain_layer && alpha_op == D3DTOP_MODULATE &&
+        ((alpha1 & D3DTA_SELECTMASK) == D3DTA_TFACTOR || (alpha2 & D3DTA_SELECTMASK) == D3DTA_TFACTOR)) {
+        DWORD factor = 0xffffffff;
+        g_D3DD->GetRenderState(D3DRS_TEXTUREFACTOR, &factor);
+        opacity = float(factor >> 24) / 255.0f;
+    }
+    const D3DXVECTOR4 picture{own ? 1.0f : 0.0f, terrain_layer ? 1.0f : 0.0f,
+                              extra_pass ? 1.0f : 0.0f, opacity};
     g_D3DD->SetPixelShaderConstantF(140, &picture.x, 1);
+    IDirect3DTexture9 *back_e = back ? (*back)[2] : nullptr;
+    g_D3DD->SetTexture(14, back_e);
+    g_D3DD->SetTexture(15, back_mask);
+    const D3DXVECTOR4 back_maps{back_e ? 1.0f : 0.0f, back_e && back_mask ? 1.0f : 0.0f, 0, 0};
+    g_D3DD->SetPixelShaderConstantF(141, &back_maps.x, 1);
+    D3DXMATRIX back_transform;
+    D3DXMatrixIdentity(&back_transform);
+    DWORD transform_flags = D3DTTFF_DISABLE;
+    if (back_e) {
+        g_D3DD->GetTextureStageState(back_stage, D3DTSS_TEXTURETRANSFORMFLAGS, &transform_flags);
+        if (transform_flags & D3DTTFF_COUNT2)
+            g_D3DD->GetTransform(D3DTRANSFORMSTATETYPE(D3DTS_TEXTURE0 + back_stage), &back_transform);
+    }
+    const D3DXVECTOR4 back_uv0{back_transform._11, back_transform._21, back_transform._31, 0};
+    const D3DXVECTOR4 back_uv1{back_transform._12, back_transform._22, back_transform._32, 0};
+    g_D3DD->SetPixelShaderConstantF(142, &back_uv0.x, 1);
+    g_D3DD->SetPixelShaderConstantF(143, &back_uv1.x, 1);
 }
 
 // Before a draw of the world pass (g_WorldDrawHook): the game has set the draw's states and textures for its fixed
-// pipeline; the shaders take its place. The game's blending off (an overlay's second drawing would add to or
-// multiply what the pack wrote); a clip plane of the game's (a robot's chassis by halves) into the shader's space,
-// where a vertex shader's planes are.
+// pipeline; the shaders take its place. Material records are written without blending; terrain coverage is resolved
+// by the pixel wrapper, since target alpha channels contain unrelated material data. The game's clip
+// plane (a robot's chassis by halves) is moved into the shader's space, where a vertex shader's planes are.
 void world_hook(bool visible) {
     DWORD format = 0;
     g_D3DD->GetFVF(&format);
@@ -1763,12 +1847,17 @@ void world_hook(bool visible) {
         g_state.world_now[key] = world;
     }
     g_D3DD->SetVertexShaderConstantF(8, &before->_11, 4);
-    if (g_state.world_maps && visible && vertex) bind_maps();
+    const bool material_visible = visible || g_state.world_land;
+    if (g_state.world_maps && material_visible && vertex) bind_maps();
+    g_state.overlay_material.clear();
     g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    // (a draw for the depth alone, or one in a format unknown here: nothing into the further targets; the game
-    // itself keeps such a draw out of the first)
+    // A depth-only terrain tile still occludes objects in this material pass. Replace their records with
+    // plain terrain, including target zero; the caller restores its colour mask after this draw.
+    if (!visible && g_state.world_land && vertex)
+        g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+    // Unknown vertex formats and other depth-only draws do not write material targets.
     // (the game sets none of the further targets' own: set again only when they change)
-    const DWORD write = visible && vertex ? 0xf : 0;
+    const DWORD write = material_visible && vertex ? 0xf : 0;
     if (write != g_state.world_write) {
         g_state.world_write = write;
         g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE1, write);
@@ -1822,6 +1911,7 @@ void forget_pack_maps() {
         for (auto *&map : maps) drop(map);
     g_state.maps.clear();
     g_state.maps_seen.clear();
+    g_state.atlas_maps.clear();
     g_state.shine_of.clear();
     g_state.shine_seen.clear();
 }
@@ -1866,10 +1956,12 @@ bool world_begin() {
     }
     // The packs' maps: tiled as the textures are, smooth, with their small copies far off.
     if (g_state.world_maps) {
-        for (int i = 9; i <= 13; ++i) sampler(i, nullptr, false, false);
+        for (int i = 9; i <= 15; ++i) sampler(i, nullptr, false, false);
         set(139, {0, 0, 0, 0});
         set(140, {0, 0, 0, 0});
+        set(141, {0, 0, 0, 0});
         g_state.maps_seen.clear();
+        g_state.atlas_maps.clear();
         g_state.maps_spent = {};
     }
     world_material(0, nullptr);
@@ -1880,20 +1972,27 @@ bool world_begin() {
 }
 
 void world_material(int material, const void *who) {
+    g_state.overlay_material.clear();
     g_state.world_who = who;
     g_state.world_index = 0;
+    g_state.world_land = material == int(ShaderPacks::Material::Land);
     const D3DXVECTOR4 info{float(material), g_state.land ? 1.0f : 0.0f, 0, 0};
     g_D3DD->SetPixelShaderConstantF(137, &info.x, 1);
 }
 
 // The game's fixed pipeline and the picture again.
+void world_overlay_material(IDirect3DTexture9 *picture, IDirect3DTexture9 *mask) {
+    if (g_WorldDrawHook == world_hook) g_state.overlay_material = {picture, mask};
+}
+
 void world_end() {
+    g_state.overlay_material.clear();
     g_WorldDrawHook = nullptr;
     g_D3DD->SetVertexShader(nullptr);
     g_D3DD->SetPixelShader(nullptr);
     for (DWORD i = 1; i < DWORD(ShaderPacks::max_world_outputs); ++i) g_D3DD->SetRenderTarget(i, nullptr);
     g_D3DD->SetTexture(8, nullptr);
-    for (DWORD i = 9; i <= 13; ++i) g_D3DD->SetTexture(i, nullptr);
+    for (DWORD i = 9; i <= 15; ++i) g_D3DD->SetTexture(i, nullptr);
     g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xf);
     g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE2, 0xf);
     g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE3, 0xf);

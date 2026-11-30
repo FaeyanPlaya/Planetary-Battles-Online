@@ -30,6 +30,10 @@
 #include <new>
 #include <algorithm>
 #include <vector>
+#include "LandMaterialMap.hpp"
+#include <memory>
+#include <array>
+#include <string>
 #include <set>
 #include <thread>
 #include <initializer_list>
@@ -129,6 +133,118 @@ void CMatrixMap::PointCalcNormals(int x, int y) {
     }
 }
 
+// The land's atlas of one kind (the picture's, or a resource pack's maps of the tiles): the empty places next to a
+// tile get its edge pixels, so the filtering at a tile's edge does not reach what is not there.
+static void PadLandAtlas(CBitmap &bmp, const int *un, int tile, int pad, int tsz) {
+    int xx = 0;
+    int yy = 0;
+    for (int k = 0; k < g_MatrixMap->m_TexUnionSize; ++k) {
+        if (un[k] < 0) {
+            bool lp = (xx > 0) && un[k - 1] >= 0;
+            bool tp = (yy > 0) && un[k - g_MatrixMap->m_TexUnionDim] >= 0;
+            bool rp = (xx < (tsz - tile)) && un[k + 1] >= 0;
+            bool bp = (yy < (tsz - tile)) && un[k + g_MatrixMap->m_TexUnionDim] >= 0;
+
+            if (lp) {
+                int up = 0;
+                int down = tile;
+                for (int u = 0; u < pad; ++u) {
+                    bmp.Copy(CPoint(xx + u, yy + up), CPoint(1, down - up), bmp, CPoint(xx - 1, yy + up));
+                    if (tp)
+                        ++up;
+                    if (bp)
+                        --down;
+                }
+            }
+            if (tp) {
+                int left = 0;
+                int rite = tile;
+                for (int u = 0; u < pad; ++u) {
+                    bmp.Copy(CPoint(xx + left, yy + u), CPoint(rite - left, 1), bmp, CPoint(xx + left, yy - 1));
+                    if (lp)
+                        ++left;
+                    if (rp)
+                        --rite;
+                }
+            }
+            if (rp) {
+                int up = 0;
+                int down = tile;
+                for (int u = 1; u <= pad; ++u) {
+                    bmp.Copy(CPoint(xx + tile - u, yy + up), CPoint(1, down - up), bmp,
+                             CPoint(xx + tile, yy + up));
+                    if (tp)
+                        ++up;
+                    if (bp)
+                        --down;
+                }
+            }
+            if (bp) {
+                int left = 0;
+                int rite = tile;
+                for (int u = 1; u <= pad; ++u) {
+                    bmp.Copy(CPoint(xx + left, yy + tile - u), CPoint(rite - left, 1), bmp,
+                             CPoint(xx + left, yy + tile));
+                    if (lp)
+                        ++left;
+                    if (rp)
+                        --rite;
+                }
+            }
+        }
+        xx += tile;
+        if (xx >= tsz) {
+            yy += tile;
+            xx = 0;
+        }
+    }
+}
+
+// A resource pack's map of a land tile (suffix _n, _s, _e or _e_s) as 4 bytes a pixel, tile x tile: only a pack's, and a PNG
+// (the atlas is made of bitmaps). Null where the pack has none (or it is a kind that cannot be used).
+static std::unique_ptr<CBitmap> LoadLandMap(const std::wstring &picture, const wchar_t *suffix, int tile) {
+    std::wstring name(picture);
+    const size_t dot = name.find_last_of(L'.');
+    const size_t slash = name.find_last_of(L"\\/");
+    if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash))
+        name.erase(dot);  // (the picture's name without its extension)
+    std::wstring file;
+    if (!Base::CFile::FileExist(file, (name + suffix).c_str(), L"png") || !Base::CFile::InPackRoots(file))
+        return nullptr;
+    auto map = std::make_unique<CBitmap>();
+    try {
+        map->LoadPNGFile(file);
+    }
+    catch (...) {
+        lgr.warning("Land map {}: not loaded")(utils::from_wstring(file));
+        return nullptr;
+    }
+    if (map->SizeX() <= 0 || map->SizeY() <= 0 || map->Data() == nullptr || (map->BytePP() != 3 && map->BytePP() != 4)) {
+        lgr.warning("Land map {}: not a picture of 3 or 4 bytes a pixel, not used")(utils::from_wstring(file));
+        return nullptr;
+    }
+    if (map->BytePP() == 3) {
+        auto rgba = std::make_unique<CBitmap>();
+        rgba->CreateRGBA(map->SizeX(), map->SizeY());
+        for (int y = 0; y < map->SizeY(); ++y) {
+            const uint8_t *from = map->Data() + y * map->Pitch();
+            uint8_t *to = rgba->Data() + y * rgba->Pitch();
+            for (int x = 0; x < map->SizeX(); ++x, from += 3, to += 4) {
+                to[0] = from[0];
+                to[1] = from[1];
+                to[2] = from[2];
+                to[3] = 255;
+            }
+        }
+        map = std::move(rgba);
+    }
+    if ((map->SizeX() != tile || map->SizeY() != tile) && !map->Resample(tile, tile)) {
+        lgr.warning("Land map {}: cannot be made {}x{}, not used")(utils::from_wstring(file), tile, tile);
+        return nullptr;
+    }
+    return map;
+}
+
 static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
     CDataBuf *tuc = stor.GetBuf(DATA_TEXUINIONS, DATA_TEXUINIONS_DATA, ST_BYTE);
     if (tuc == NULL)
@@ -147,7 +263,6 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
     CBottomTextureUnion::Init(cnt);
 
     CBitmap bmp;
-    bmp.CreateRGB((TEX_BOTTOM_SIZE * g_MatrixMap->m_TexUnionDim), (TEX_BOTTOM_SIZE * g_MatrixMap->m_TexUnionDim));
 
     CBitmap **srcb = (CBitmap **)_alloca(sizeof(CBitmap *) * g_MatrixMap->IdsGetCount());
     memset(srcb, 0, sizeof(CBitmap *) * g_MatrixMap->IdsGetCount());
@@ -155,6 +270,89 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
     CBitmap **inmapb = (CBitmap **)_alloca(sizeof(CBitmap *) * bmpc->GetArraysCount());
     memset(inmapb, 0, sizeof(CBitmap *) * bmpc->GetArraysCount());
 
+    // The land's tiles are TEX_BOTTOM_SIZE a side in the game; a resource pack may give them 2 or 4 times as large (the
+    // atlas of the land then too, at most 4096). All the tiles and the masks that mix them are made one size.
+    int tile = TEX_BOTTOM_SIZE;
+    {
+        int side = 0;
+        auto note = [&](int id) {
+            if (id < 0) return;
+            if (srcb[id] == NULL) {
+                srcb[id] = HNew(g_CacheHeap) CBitmap();
+                srcb[id]->LoadPNGFile(g_MatrixMap->IdsGet(id).c_str());  // (at the picture's own size)
+            }
+            side = std::max(side, std::min(srcb[id]->SizeX(), srcb[id]->SizeY()));
+        };
+        for (int i = 0; i < cnt; ++i) {
+            int *un = tuc->GetFirst<int>(i);
+            for (int k = 0; k < g_MatrixMap->m_TexUnionSize; ++k) {
+                if (un[k] < 0) continue;
+                int bc = botc->GetArrayLength(un[k]);
+                int *bot = botc->GetFirst<int>(un[k]);
+                note(*bot);
+                --bc;
+                ++bot;
+                while (bc > 0) {
+                    note(*bot);
+                    bot += 2;
+                    bc -= 2;
+                }
+            }
+        }
+        while (tile * 2 <= side && tile < TEX_BOTTOM_SIZE * 4) tile *= 2;
+        while (tile > TEX_BOTTOM_SIZE && tile * g_MatrixMap->m_TexUnionDim > 4096) tile /= 2;
+        for (int i = 0; i < g_MatrixMap->IdsGetCount(); ++i)
+            if (srcb[i] && (srcb[i]->SizeX() != tile || srcb[i]->SizeY() != tile)) {
+                const int w = srcb[i]->SizeX(), h = srcb[i]->SizeY();
+                if (!srcb[i]->Resample(tile, tile)) {
+                    // A picture of a kind it cannot make (a palette's): the game's own, made the size.
+                    const std::wstring name(g_MatrixMap->IdsGet(i).c_str());
+                    lgr.warning("Land tile {} is {}x{} and cannot be made {}x{}: the game's")(utils::from_wstring(name), w, h, tile, tile);
+                    {
+                        Base::CFile::WithoutPacks without;
+                        srcb[i]->LoadPNGFile(name);
+                    }
+                    if (srcb[i]->SizeX() != tile || srcb[i]->SizeY() != tile) srcb[i]->Resample(tile, tile);
+                }
+            }
+        if (tile != TEX_BOTTOM_SIZE) lgr.notice("Land: tiles of {}x{} (the game's {}x{})")(tile, tile, TEX_BOTTOM_SIZE, TEX_BOTTOM_SIZE);
+    }
+    bmp.CreateRGB(tile * g_MatrixMap->m_TexUnionDim, tile * g_MatrixMap->m_TexUnionDim);
+
+    // A resource pack's maps of the land's tiles (_n, _s, _e, _e_s; PNG): atlases of them laid out as the picture's, for the
+    // world shader (CBottomTextureUnion). Where a tile has no map the shader's own default stands (as PBO_Maps in
+    // ShaderPacks.cpp has it; the bytes are R, G, B, A), and where a pack has none of a kind no atlas of it is made.
+    static const wchar_t *const map_suffix[4] = {L"_n", L"_s", L"_e", L"_e_s"};
+    static const uint32_t map_neutral[4] = {0xFFFF8080u, 0xFF000000u, 0x00000000u, 0xFF000000u};
+    struct TileMap {
+        std::unique_ptr<CBitmap> map;
+        bool tried = false;
+    };
+    std::vector<TileMap> tile_maps[4];
+    CBitmap neutral_tile[4];
+    CBitmap land_map;
+    const bool from_pack = !Base::CFile::PackRoots().empty();
+    auto tile_map = [&](int id, int s) -> CBitmap * {
+        if (!from_pack || id < 0)
+            return nullptr;
+        if (tile_maps[s].empty())
+            tile_maps[s].resize(g_MatrixMap->IdsGetCount());
+        TileMap &tm = tile_maps[s][id];
+        if (!tm.tried) {
+            tm.tried = true;
+            tm.map = LoadLandMap(std::wstring(g_MatrixMap->IdsGet(id).c_str()), map_suffix[s], tile);
+        }
+        return tm.map.get();
+    };
+    auto neutral = [&](int s) -> CBitmap * {
+        if (neutral_tile[s].SizeX() != tile) {
+            neutral_tile[s].CreateRGBA(tile, tile);
+            neutral_tile[s].Fill(CPoint(0, 0), CPoint(tile, tile), map_neutral[s]);
+        }
+        return &neutral_tile[s];
+    };
+
+    const int pad = (TEX_BOTTOM_SIZE / 2 - 2) * tile / TEX_BOTTOM_SIZE;
     int lpc = cnt * g_MatrixMap->m_TexUnionSize;
     float deltalp = float(lp2 - lp1) / float(lpc);
     float clp = float(lp1);
@@ -168,7 +366,7 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
 
         int xx = 0;
         int yy = 0;
-        int tsz = (TEX_BOTTOM_SIZE * g_MatrixMap->m_TexUnionDim);
+        int tsz = (tile * g_MatrixMap->m_TexUnionDim);
 
         for (int k = 0; k < g_MatrixMap->m_TexUnionSize; ++k) {
             g_LoadProgress->SetCurLPPos(Float2Int(clp));
@@ -183,7 +381,7 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
                     srcb[*bot] = HNew(g_CacheHeap) CBitmap();
                     srcb[*bot]->LoadFromPNG(g_MatrixMap->IdsGet(*bot).c_str());
                 }
-                bmp.Copy(CPoint(xx, yy), CPoint(TEX_BOTTOM_SIZE, TEX_BOTTOM_SIZE), *srcb[*bot], CPoint(0, 0));
+                bmp.Copy(CPoint(xx, yy), CPoint(tile, tile), *srcb[*bot], CPoint(0, 0));
                 --bc;
                 ++bot;
                 while (bc > 0) {
@@ -195,6 +393,11 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
                         // source bitmap not yet loaded
                         inmapb[ibm] = HNew(g_CacheHeap) CBitmap();
                         inmapb[ibm]->LoadFromPNG(bmpc->GetFirst<BYTE>(ibm), bmpc->GetArrayLength(ibm));
+                        if (tile != TEX_BOTTOM_SIZE && !inmapb[ibm]->Resample(tile, tile)) {
+                            // (a mask the game reads by the tile's size: an empty one rather than a short one)
+                            inmapb[ibm]->CreateRGBA(tile, tile);
+                            inmapb[ibm]->Fill(CPoint(0, 0), CPoint(tile, tile), 0);
+                        }
                     }
 
                     if (ids >= 0) {
@@ -205,88 +408,80 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
                             srcb[ids]->LoadFromPNG(g_MatrixMap->IdsGet(ids).c_str());
                         }
 
-                        bmp.MergeByMask(CPoint(xx, yy), CPoint(TEX_BOTTOM_SIZE, TEX_BOTTOM_SIZE), bmp, CPoint(xx, yy),
+                        bmp.MergeByMask(CPoint(xx, yy), CPoint(tile, tile), bmp, CPoint(xx, yy),
                                         *srcb[ids], CPoint(0, 0), *inmapb[ibm], CPoint(0, 0));
                     }
                     else {
                         // mix with bitmap as is
-                        bmp.MergeWithAlpha(CPoint(xx, yy), CPoint(TEX_BOTTOM_SIZE, TEX_BOTTOM_SIZE), *inmapb[ibm],
+                        bmp.MergeWithAlpha(CPoint(xx, yy), CPoint(tile, tile), *inmapb[ibm],
                                            CPoint(0, 0));
                     }
                 }
             }
 
-            xx += TEX_BOTTOM_SIZE;
+            xx += tile;
             if (xx >= tsz) {
-                yy += TEX_BOTTOM_SIZE;
+                yy += tile;
                 xx = 0;
             }
         }
-        xx = 0;
-        yy = 0;
-        for (int k = 0; k < g_MatrixMap->m_TexUnionSize; ++k) {
-            if (un[k] < 0) {
-                bool lp = (xx > 0) && un[k - 1] >= 0;
-                bool tp = (yy > 0) && un[k - g_MatrixMap->m_TexUnionDim] >= 0;
-                bool rp = (xx < (tsz - TEX_BOTTOM_SIZE)) && un[k + 1] >= 0;
-                bool bp = (yy < (tsz - TEX_BOTTOM_SIZE)) && un[k + g_MatrixMap->m_TexUnionDim] >= 0;
-
-                if (lp) {
-                    int up = 0;
-                    int down = TEX_BOTTOM_SIZE;
-                    for (int u = 0; u < (TEX_BOTTOM_SIZE / 2 - 2); ++u) {
-                        bmp.Copy(CPoint(xx + u, yy + up), CPoint(1, down - up), bmp, CPoint(xx - 1, yy + up));
-                        if (tp)
-                            ++up;
-                        if (bp)
-                            --down;
-                    }
-                }
-                if (tp) {
-                    int left = 0;
-                    int rite = TEX_BOTTOM_SIZE;
-                    for (int u = 0; u < (TEX_BOTTOM_SIZE / 2 - 2); ++u) {
-                        bmp.Copy(CPoint(xx + left, yy + u), CPoint(rite - left, 1), bmp, CPoint(xx + left, yy - 1));
-                        if (lp)
-                            ++left;
-                        if (rp)
-                            --rite;
-                    }
-                }
-                if (rp) {
-                    int up = 0;
-                    int down = TEX_BOTTOM_SIZE;
-                    for (int u = 1; u <= (TEX_BOTTOM_SIZE / 2 - 2); ++u) {
-                        bmp.Copy(CPoint(xx + TEX_BOTTOM_SIZE - u, yy + up), CPoint(1, down - up), bmp,
-                                 CPoint(xx + TEX_BOTTOM_SIZE, yy + up));
-                        if (tp)
-                            ++up;
-                        if (bp)
-                            --down;
-                    }
-                }
-                if (bp) {
-                    int left = 0;
-                    int rite = TEX_BOTTOM_SIZE;
-                    for (int u = 1; u <= (TEX_BOTTOM_SIZE / 2 - 2); ++u) {
-                        bmp.Copy(CPoint(xx + left, yy + TEX_BOTTOM_SIZE - u), CPoint(rite - left, 1), bmp,
-                                 CPoint(xx + left, yy + TEX_BOTTOM_SIZE));
-                        if (lp)
-                            ++left;
-                        if (rp)
-                            --rite;
-                    }
-                }
-            }
-            xx += TEX_BOTTOM_SIZE;
-            if (xx >= tsz) {
-                yy += TEX_BOTTOM_SIZE;
-                xx = 0;
-            }
-        }
+        PadLandAtlas(bmp, un, tile, pad, tsz);
 
         // bmp.SaveInPNG((std::wstring(L"bla_") + i + L".png").c_str());
         CBottomTextureUnion::Get(i).MakeFromBitmap(bmp);
+
+        // The same atlas of each kind of map the pack has for its tiles: the same places, the same masks (the masks were
+        // all read for the picture just above).
+        bool made[4] = {false, false, false, false};
+        for (int s = 0; s < 4 && from_pack; ++s) {
+            bool any = false;
+            land_map.CreateRGBA(tsz, tsz);
+            land_map.Fill(CPoint(0, 0), land_map.Size(), map_neutral[s]);
+            int mx = 0;
+            int my = 0;
+            for (int k = 0; k < g_MatrixMap->m_TexUnionSize; ++k) {
+                if (un[k] >= 0) {
+                    int bc = botc->GetArrayLength(un[k]);
+                    int *bot = botc->GetFirst<int>(un[k]);
+                    CBitmap *base = tile_map(*bot, s);
+                    bool tile_has_map = base != nullptr;
+                    if (base) {
+                        land_map.Copy(CPoint(mx, my), CPoint(tile, tile), *base, CPoint(0, 0));
+                        any = true;
+                    }
+                    --bc;
+                    ++bot;
+                    while (bc > 0) {
+                        const int ids = *bot++;
+                        const int ibm = *bot++;
+                        bc -= 2;
+                        // (a bitmap laid over as it is has no maps: what is under it stays)
+                        if (ids < 0 || inmapb[ibm] == NULL)
+                            continue;
+                        CBitmap *over = tile_map(ids, s);
+                        if (over == nullptr && !tile_has_map)
+                            continue;  // (nothing but the default on both sides)
+                        tile_has_map = true;
+                        any = true;
+                        MergeLandMaterialMap(land_map, mx, my, tile, over ? *over : *neutral(s), *inmapb[ibm]);
+                    }
+                }
+                mx += tile;
+                if (mx >= tsz) {
+                    my += tile;
+                    mx = 0;
+                }
+            }
+            if (!any)
+                continue;
+            PadLandAtlas(land_map, un, tile, pad, tsz);
+            CBottomTextureUnion::Get(i).MakeMapFromBitmap(s, land_map);
+            made[s] = true;
+        }
+        if (made[0] || made[1] || made[2] || made[3])
+            lgr.notice("Resource pack maps of the land's atlas {} ({}x{}):{}{}{}{}")(
+                    i, tsz, tsz, made[0] ? " _n" : "", made[1] ? " _s" : "", made[2] ? " _e" : "",
+                    made[3] ? " _e_s" : "");
     }
 
     for (int i = 0; i < g_MatrixMap->IdsGetCount(); ++i) {

@@ -26,6 +26,9 @@ Setting.POMDEPTH=0.25,0.5,0.75,1,1.25,1.5,2|1|Глубина параллакс�
 Setting.POMSTEPS=8,16,24,32|16|Качество параллакса|Parallax quality
 Setting.NORMALMAP=0,0.25,0.5,0.75,1,1.25,1.5,1.75,2|1|Сила PBR-нормалей|PBR normals amount
 Value.NORMALMAP.0=Выкл|Off
+Setting.NORMALDIRECTION=0,1|1|Направление нормалей|Normal map direction|cycle
+Value.NORMALDIRECTION.0=DirectX|DirectX
+Value.NORMALDIRECTION.1=OpenGL|OpenGL
 Setting.SOFTFX=0,5,10,15,20,30,40|15|Мягкие эффекты|Soft effects
 Value.SOFTFX.0=Как в игре|As in the game
 # Shadows
@@ -137,6 +140,7 @@ Info.POM=Рельеф по высоте из альфы карт _n ресурс
 Info.POMDEPTH=Насколько глубок рельеф параллакса.|How deep the parallax's relief is.
 Info.POMSTEPS=Сколько шагов вглубь рельефа на пиксель: больше — ровнее, но тяжелее для видеокарты.|How many steps into the relief a pixel takes: more is smoother and harder on the video card.
 Info.NORMALMAP=Насколько выпуклы поверхности по картам _n ресурспака. Только при «Тип PBR: LabPBR 1.3».|How raised the surfaces are by a resource pack's _n maps. Only with PBR type: LabPBR 1.3.
+Info.NORMALDIRECTION=Как читать зелёный канал карты _n: DirectX — как в LabPBR; OpenGL — с перевёрнутым зелёным каналом.|How to read an _n map's green channel: DirectX, as in LabPBR; OpenGL, with the green channel flipped.
 Info.RELIEF=Светлое и тёмное на текстурах становится чуть выпуклым и впалым под солнцем карты (генерируемые нормали). Только при «Тип PBR: Встроенный». «Выкл» — плоско, как в игре.|The light and dark of the textures become slightly raised and sunken under the map's sun (generated normals). Only with PBR type: Internal. Off: flat, as in the game.
 Info.SOFTFX=Огонь, дым и вспышки тают там, где касаются земли и стен, а не обрезаются резкой линией. Число — на каком расстоянии. «Как в игре» — резкая линия, как в игре.|Fire, smoke and flashes fade where they touch the ground and walls instead of being cut by a hard line. The number: over how far. As in the game: a sharp line, as the game draws it.
 Info.SHADOWMAP=Настоящие тени от солнца карты по карте теней: от роботов, зданий, деревьев и холмов, там, где игра своих не рисует. Видеокарте тяжелее.|Real shadows from the map's sun by a shadow map: from robots, buildings, trees and hills, where the game draws none of its own. Harder on the video card.
@@ -186,7 +190,7 @@ Info.ABOUT=Игра остаётся собой: тот же день, вода 
 
 Screen=PROFILE ABOUT - [Materials] [Shadows] [Shading] [Lighting] [Sea] [Haze] [Post] [Extras] [Mods]
 Screen.Materials=Материалы|Materials|PBR [LabPBR] [Internal] SOFTFX
-Screen.LabPBR=Материалы LabPBR|LabPBR materials|NORMALMAP PACKGLOW SPECULAR OCCLUSION SURFREFL - POM POMDEPTH POMSTEPS
+Screen.LabPBR=Материалы LabPBR|LabPBR materials|NORMALMAP NORMALDIRECTION PACKGLOW SPECULAR OCCLUSION SURFREFL - POM POMDEPTH POMSTEPS
 Screen.Internal=Встроенные материалы|Internal materials|RELIEF
 Screen.Shadows=Тени|Shadows|SHADOWMAP SHADOWS
 Screen.Shading=Затенение|Shading|AO OUTLINES CEL
