@@ -55,7 +55,7 @@ public:
     void Fill(const Base::CPoint &pdes, const Base::CPoint &size, uint32_t color);
 
     void Make2xSmaller();
-    // Made lenx x leny (3 or 4 bytes a pixel): smaller by the average of the pixels each one covers, larger bilinear.
+    // Made lenx x leny (3 or 4 bytes a pixel, or a grayscale one): smaller by the average of the pixels each one covers, larger bilinear.
     bool Resample(int lenx, int leny);
     void Make2xSmaller(const Base::CPoint &left_up_corner, const Base::CPoint &size, CBitmap &des_bitmap) const;
 
