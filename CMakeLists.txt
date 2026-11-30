@@ -5,6 +5,15 @@ set(CMAKE_CONFIGURATION_TYPES Release Debug)
 
 project(MatrixGame)
 
+if(MINGW)
+    file(RELATIVE_PATH RESOURCE_DIRECTORY "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}/MatrixGame")
+    # Preprocess directly: windres mangles include paths containing spaces when forwarding them to GCC.
+    # Its remaining preprocessing uses a relative object path and no include directories.
+    set(CMAKE_RC_COMPILE_OBJECT
+        "\"${CMAKE_C_COMPILER}\" -E -xc -DRC_INVOKED <DEFINES> <INCLUDES> <SOURCE> -o <OBJECT>.i"
+        "<CMAKE_RC_COMPILER> --use-temp-file -I \"${RESOURCE_DIRECTORY}\" -O coff <FLAGS> <OBJECT>.i <OBJECT>")
+endif()
+
 option(BUILD_TESTING "Build the engine regression tests" ON)
 if(BUILD_TESTING)
     enable_testing()
