@@ -4,6 +4,7 @@
 // is this code for what a smooth surface of a resource pack's _s reflects with LabPBR materials (SURFREFL): a 1 where
 // its ray met something on the screen, 0 where it went off it (final.hlsl puts the sky there).
 #include "common.hlsl"
+#include "surface.hlsl"
 
 // How far the reflected ray at t is behind what the screen shows there (over 0: behind it); -1e9 off the screen.
 // `z`: how far from the eye the ray is there.
@@ -90,7 +91,7 @@ float4 SurfaceRefl(float2 uv) {
     if (SURFREFL <= 0) return 0;
     float d = SceneDepth(uv);
     float4 s = tex2Dlod(WorldS, float4(uv, 0, 0));
-    if (d >= 1 || s.r < 0.45) return 0;
+    if (d >= 1 || s.r < 0.45 || SpecularCoverage(uv) <= 0) return 0;
     float3 p = WorldPos(uv, d);
     float3 n = normalize(tex2Dlod(WorldN, float4(uv, 0, 0)).rgb * 2.0 - 1.0);
     float3 dir = normalize(p - CameraPos.xyz);

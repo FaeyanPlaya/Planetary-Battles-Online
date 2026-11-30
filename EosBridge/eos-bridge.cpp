@@ -121,12 +121,19 @@ struct Bridge {
     enum class Login { Working, Done, Failed } login = Login::Working;
     bool fresh = false;
     Clock::time_point retry{};  // a failed login is tried again then
+    EOS_NotificationId auth_expiration = EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId login_status = EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId peer_request = EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId peer_closed = EOS_INVALID_NOTIFICATIONID;
+    bool auth_lost = false;
     EOS_P2P_SocketId socket_id{};
     std::vector<std::unique_ptr<Local>> locals;
     std::map<std::uint32_t, Incoming> incoming;  // by the id given in ACCEPT
     std::uint32_t next_id = 1;
     Clock::time_point last_game = Clock::now();
 } b;
+
+void refresh_login(const char *reason);
 
 std::string puid_text(EOS_ProductUserId id) {
     char text[EOS_PRODUCTUSERID_MAX_LENGTH + 1] = {};
@@ -137,6 +144,8 @@ std::string puid_text(EOS_ProductUserId id) {
 
 bool send_packet(const std::string &peer, std::uint8_t kind, std::uint32_t id, bool mine, const char *data = nullptr,
                  std::size_t size = 0) {
+    // Keep stream bytes queued while authentication recovers; do not flood EOS with invalid sends.
+    if (!b.me || b.auth_lost) return false;
     std::uint8_t packet[EOS_P2P_MAX_PACKET_SIZE];
     packet[0] = kind | (mine ? opener_bit : 0);
     std::memcpy(packet + 1, &id, 4);
@@ -152,6 +161,10 @@ bool send_packet(const std::string &peer, std::uint8_t kind, std::uint32_t id, b
     o.bAllowDelayedDelivery = EOS_TRUE;
     o.Reliability = EOS_EPacketReliability::EOS_PR_ReliableOrdered;
     const EOS_EResult r = EOS_P2P_SendPacket(b.p2p, &o);
+    if (r == EOS_EResult::EOS_InvalidAuth) {
+        b.auth_lost = true;
+        refresh_login("send returned InvalidAuth");
+    }
     if (r != EOS_EResult::EOS_Success && r != EOS_EResult::EOS_LimitExceeded)
         say("send to %s: %s", peer.c_str(), EOS_EResult_ToString(r));
     return r == EOS_EResult::EOS_Success;
@@ -207,7 +220,7 @@ void EOS_CALL on_room_destroyed(const EOS_Lobby_DestroyLobbyCallbackInfo *i) {
 
 // Makes, updates (its text at most every 2 s) and destroys the rooms.
 void rooms_tick() {
-    if (!b.me) return;
+    if (!b.me || b.auth_lost) return;
     for (auto it = b.rooms.begin(); it != b.rooms.end();) {
         Room &r = it->second;
         const void *key = as_data(std::uint32_t(it->first));
@@ -502,20 +515,30 @@ void EOS_CALL on_closed(const EOS_P2P_OnRemoteConnectionClosedInfo *info) {
 }
 
 void logged_in(EOS_ProductUserId user) {
+    if (b.me && b.me != user) {
+        say("authentication refresh returned a different identity; keeping existing streams suspended");
+        b.auth_lost = true;
+        b.login = Bridge::Login::Failed;
+        b.retry = Clock::now() + std::chrono::seconds(15);
+        return;
+    }
+    const bool first = !b.me;
     b.me = user;
     b.me_text = puid_text(user);
     b.login = Bridge::Login::Done;
+    b.auth_lost = false;
     say("logged in as %s", b.me_text.c_str());
+    if (!first) return;  // Refresh keeps the identity and existing P2P notification registrations.
     EOS_P2P_AddNotifyPeerConnectionRequestOptions r{};
     r.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONREQUEST_API_LATEST;
     r.LocalUserId = b.me;
     r.SocketId = &b.socket_id;
-    EOS_P2P_AddNotifyPeerConnectionRequest(b.p2p, &r, nullptr, on_request);
+    b.peer_request = EOS_P2P_AddNotifyPeerConnectionRequest(b.p2p, &r, nullptr, on_request);
     EOS_P2P_AddNotifyPeerConnectionClosedOptions c{};
     c.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONCLOSED_API_LATEST;
     c.LocalUserId = b.me;
     c.SocketId = &b.socket_id;
-    EOS_P2P_AddNotifyPeerConnectionClosed(b.p2p, &c, nullptr, on_closed);
+    b.peer_closed = EOS_P2P_AddNotifyPeerConnectionClosed(b.p2p, &c, nullptr, on_closed);
     EOS_P2P_SetPacketQueueSizeOptions q{};
     q.ApiVersion = EOS_P2P_SETPACKETQUEUESIZE_API_LATEST;
     q.IncomingPacketQueueMaxSizeBytes = 16 * 1024 * 1024;
@@ -532,7 +555,7 @@ void EOS_CALL on_user(const EOS_Connect_CreateUserCallbackInfo *i) {
 
 void EOS_CALL on_login(const EOS_Connect_LoginCallbackInfo *i) {
     if (i->ResultCode == EOS_EResult::EOS_Success) return logged_in(i->LocalUserId);
-    if (i->ResultCode == EOS_EResult::EOS_InvalidUser) {
+    if (i->ResultCode == EOS_EResult::EOS_InvalidUser && !b.me) {
         EOS_Connect_CreateUserOptions o{};
         o.ApiVersion = EOS_CONNECT_CREATEUSER_API_LATEST;
         o.ContinuanceToken = i->ContinuanceToken;
@@ -545,6 +568,7 @@ void EOS_CALL on_login(const EOS_Connect_LoginCallbackInfo *i) {
 }
 
 void login() {
+    b.login = Bridge::Login::Working;
     EOS_Connect_Credentials c{};
     c.ApiVersion = EOS_CONNECT_CREDENTIALS_API_LATEST;
     c.Type = EOS_EExternalCredentialType::EOS_ECT_DEVICEID_ACCESS_TOKEN;
@@ -556,6 +580,23 @@ void login() {
     o.Credentials = &c;
     o.UserLoginInfo = &u;
     EOS_Connect_Login(b.connect, &o, nullptr, on_login);
+}
+
+void refresh_login(const char *reason) {
+    if (b.login == Bridge::Login::Working) return;
+    if (b.login == Bridge::Login::Failed && Clock::now() < b.retry) return;
+    say("refreshing authentication: %s", reason);
+    login();
+}
+
+void EOS_CALL on_auth_expiration(const EOS_Connect_AuthExpirationCallbackInfo *i) {
+    if (i->LocalUserId == b.me) refresh_login("token expires soon");
+}
+
+void EOS_CALL on_login_status(const EOS_Connect_LoginStatusChangedCallbackInfo *i) {
+    if (i->LocalUserId != b.me || i->CurrentStatus == EOS_ELoginStatus::EOS_LS_LoggedIn) return;
+    b.auth_lost = true;
+    refresh_login("login status lost");
 }
 
 void EOS_CALL on_device(const EOS_Connect_CreateDeviceIdCallbackInfo *i) {
@@ -570,6 +611,14 @@ void create_device() {
     d.ApiVersion = EOS_CONNECT_CREATEDEVICEID_API_LATEST;
     d.DeviceModel = "PC";
     EOS_Connect_CreateDeviceId(b.connect, &d, nullptr, on_device);
+}
+
+void retry_login() {
+    if (!b.platform || b.login != Bridge::Login::Failed || Clock::now() <= b.retry) return;
+    b.login = Bridge::Login::Working;
+    say("trying to log in again");
+    if (b.me) login();
+    else create_device();
 }
 
 void EOS_CALL on_deleted(const EOS_Connect_DeleteDeviceIdCallbackInfo *) { create_device(); }
@@ -611,6 +660,12 @@ bool start_eos(const std::filesystem::path &ids_file) {
     b.connect = EOS_Platform_GetConnectInterface(b.platform);
     b.p2p = EOS_Platform_GetP2PInterface(b.platform);
     b.lobby = EOS_Platform_GetLobbyInterface(b.platform);
+    EOS_Connect_AddNotifyAuthExpirationOptions expiration{};
+    expiration.ApiVersion = EOS_CONNECT_ADDNOTIFYAUTHEXPIRATION_API_LATEST;
+    b.auth_expiration = EOS_Connect_AddNotifyAuthExpiration(b.connect, &expiration, nullptr, on_auth_expiration);
+    EOS_Connect_AddNotifyLoginStatusChangedOptions status{};
+    status.ApiVersion = EOS_CONNECT_ADDNOTIFYLOGINSTATUSCHANGED_API_LATEST;
+    b.login_status = EOS_Connect_AddNotifyLoginStatusChanged(b.connect, &status, nullptr, on_login_status);
     b.socket_id.ApiVersion = EOS_P2P_SOCKETID_API_LATEST;
     std::strcpy(b.socket_id.SocketName, "PBO");
     if (b.fresh) {  // a test's second identity on the same PC (the device id is per Windows user)
@@ -637,6 +692,30 @@ void receive() {
         if (EOS_P2P_ReceivePacket(b.p2p, &o, &from, &socket, &channel, data, &size) != EOS_EResult::EOS_Success) break;
         packet(puid_text(from), data, size);
     }
+}
+
+// Queue sizes and loop gaps distinguish bridge congestion from a game loop that stopped reading.
+void diagnostics() {
+    static auto previous = Clock::now(), reported = previous;
+    static long long longest = 0;
+    const auto now = Clock::now();
+    longest = std::max(longest, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - previous).count()));
+    previous = now;
+    if (now - reported < std::chrono::seconds(10)) return;
+    reported = now;
+    if (b.p2p && !b.locals.empty()) {
+        std::size_t to_eos = 0, to_game = 0;
+        for (const auto &l : b.locals) { to_eos += l->to_peer.size(); to_game += l->out.size(); }
+        EOS_P2P_GetPacketQueueInfoOptions options{};
+        options.ApiVersion = EOS_P2P_GETPACKETQUEUEINFO_API_LATEST;
+        EOS_P2P_PacketQueueInfo queues{};
+        if (EOS_P2P_GetPacketQueueInfo(b.p2p, &options, &queues) == EOS_EResult::EOS_Success)
+            say("queues: game->EOS=%llu EOS->game=%llu EOS outgoing=%llu incoming=%llu bytes, longest bridge loop=%lld ms, auth=%d lost=%d",
+                static_cast<unsigned long long>(to_eos), static_cast<unsigned long long>(to_game),
+                static_cast<unsigned long long>(queues.OutgoingPacketQueueCurrentSizeBytes),
+                static_cast<unsigned long long>(queues.IncomingPacketQueueCurrentSizeBytes), longest, int(b.login), int(b.auth_lost));
+    }
+    longest = 0;
 }
 
 // Moves bytes between the game's sockets and EOS; false: the socket is gone.
@@ -764,11 +843,8 @@ int main(int argc, char **argv) {
             b.locals.push_back(std::move(l));
         }
         if (b.platform) EOS_Platform_Tick(b.platform);
-        if (b.platform && b.login == Bridge::Login::Failed && !b.me && Clock::now() > b.retry) {
-            b.login = Bridge::Login::Working;
-            say("trying to log in again");
-            create_device();
-        }
+        diagnostics();
+        retry_login();
         receive();
         rooms_tick();
         for (auto it = b.locals.begin(); it != b.locals.end();) {
@@ -791,6 +867,10 @@ int main(int argc, char **argv) {
         if (Clock::now() - b.last_game > idle_exit) break;
     }
     say("no game for 5 minutes: ending");
+    if (b.auth_expiration != EOS_INVALID_NOTIFICATIONID) EOS_Connect_RemoveNotifyAuthExpiration(b.connect, b.auth_expiration);
+    if (b.login_status != EOS_INVALID_NOTIFICATIONID) EOS_Connect_RemoveNotifyLoginStatusChanged(b.connect, b.login_status);
+    if (b.peer_request != EOS_INVALID_NOTIFICATIONID) EOS_P2P_RemoveNotifyPeerConnectionRequest(b.p2p, b.peer_request);
+    if (b.peer_closed != EOS_INVALID_NOTIFICATIONID) EOS_P2P_RemoveNotifyPeerConnectionClosed(b.p2p, b.peer_closed);
     if (b.platform) EOS_Platform_Release(b.platform);
     EOS_Shutdown();
     return 0;

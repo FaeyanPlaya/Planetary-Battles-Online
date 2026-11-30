@@ -936,7 +936,10 @@ bool png_size(const std::wstring &name, uint32_t &width, uint32_t &height) {
 }  // namespace
 
 bool CBitmap::Resample(int lenx, int leny) {
-    if ((m_BytePP != 3 && m_BytePP != 4) || lenx <= 0 || leny <= 0 || m_Size.x <= 0 || m_Size.y <= 0) return false;
+    // 3 or 4 bytes a pixel, or one (a grayscale picture: a mask; not a palette's).
+    if (!(m_BytePP == 3 || m_BytePP == 4 || (m_BytePP == 1 && m_Format == BMF_FLAT)) || lenx <= 0 || leny <= 0 ||
+        m_Size.x <= 0 || m_Size.y <= 0)
+        return false;
     if (m_Size.x == lenx && m_Size.y == leny) return true;
     const int bpp = m_BytePP, sw = m_Size.x, sh = m_Size.y;
     std::vector<uint8_t> out(size_t(lenx) * leny * bpp);
@@ -975,7 +978,8 @@ bool CBitmap::Resample(int lenx, int leny) {
     std::copy(std::begin(m_MColor), std::end(m_MColor), masks);
     const int format = m_Format, bitpp = m_BitPP;
     if (bpp == 4) CreateRGBA(lenx, leny);
-    else CreateRGB(lenx, leny);
+    else if (bpp == 3) CreateRGB(lenx, leny);
+    else CreateGrayscale(lenx, leny);
     std::copy(std::begin(masks), std::end(masks), m_MColor);
     m_Format = format;
     m_BitPP = bitpp;

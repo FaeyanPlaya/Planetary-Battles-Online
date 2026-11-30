@@ -1,5 +1,6 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "NetBattle.hpp"
+#include "BattleDelay.hpp"
 #include "GameLanguage.hpp"
 
 #include "NetLink.hpp"
@@ -66,7 +67,6 @@ constexpr int wait_shown_after_ms = 1500;  // a shorter wait is the network's or
 constexpr int drop_after_ms = 60000;       // a person who keeps the battle waiting so long is removed
 constexpr auto announce_every = std::chrono::milliseconds(500);
 constexpr auto catch_up_slice = std::chrono::milliseconds(100);  // undrawn replay between two pictures
-constexpr int lower_margin_ms = 30;  // watch_delay: room left by a shorter delay
 constexpr auto hello_wait = std::chrono::seconds(10);           // host: a connection that says nothing
 constexpr auto back_load_wait = std::chrono::minutes(3);        // host: a person coming back loads the map
 constexpr int back_connect_ms = 15000;
@@ -323,8 +323,8 @@ struct Battle {
     int ping_id = 0;
     Time last_ping{};
     std::map<int, Time> pings_sent;
-    std::vector<std::deque<int>> round_trips;
-    Time lower_since{};
+    BattleDelay::Recovery delay_recovery;
+    Time rtt_noted{};
     // How far ahead the turns were known at least (ms), since the host's last ping. A client's pace (keep_pace): -1
     // slower, 1 faster than the real clock until then; the ms owed meanwhile; the host's spare less its own since.
     int least_lead = INT_MAX;
@@ -413,66 +413,42 @@ void route(Battle &b) {
     }
 }
 
-// Host: the delay follows the round trips to the clients (unless the lobby's host turned that off: it stays as the
-// battle began). What four of each peer's last six round trips (2 s of 3) took at least gives Lobby::auto_delay_for:
-// a burst of spikes over the internet is not a lag, and a longer delay after it only puts orders off. A longer delay
-// than now takes hold at once. A shorter one only after 30 s in which even the second slowest round trips, and
-// lower_margin_ms more, would have fitted it, a turn at a time: round trips about the line between two delays (50 to
-// 65 ms over EOS) do not take it up and down. The first 5 s (the loading's stalls) do not count. A delay chosen in the
-// lobby is the least.
+// Host: raise promptly on sustained application RTT; lower one turn after five stable seconds.
+// Recovery requires fresh samples from every active peer and excludes pings sent during loading.
 void watch_delay(Battle &b) {
     const auto t = std::chrono::steady_clock::now();
+    if (!b.session.started() || b.decided) return;
+    if (b.delay_watch_from == Battle::Time{}) b.delay_watch_from = t + std::chrono::seconds(5);
     for (const auto &[peer, id] : b.session.take_pongs()) {
         const auto sent = b.pings_sent.find(id);
-        if (sent == b.pings_sent.end()) continue;
-        b.round_trips.resize(std::size_t(b.session.peer_count()));
-        auto &trips = b.round_trips[std::size_t(peer)];
-        trips.push_back(int(std::chrono::duration_cast<std::chrono::milliseconds>(t - sent->second).count()));
-        if (trips.size() > 6) trips.pop_front();
+        if (sent == b.pings_sent.end() || sent->second < b.delay_watch_from) continue;
+        const int rtt = int(std::chrono::duration_cast<std::chrono::milliseconds>(t - sent->second).count());
+        b.delay_recovery.observe(peer, rtt, t);
+        if (rtt >= 500 && t - b.rtt_noted >= std::chrono::seconds(5)) {
+            note(b, std::format("slow application RTT: peer={} ping={} rtt={} ms, host longest frame={} ms, waiting frames={}",
+                                peer, id, rtt, b.slowest_frame, b.stalled_frames));
+            b.rtt_noted = t;
+        }
     }
-    if (!b.session.started() || b.decided) return;
     if (t - b.last_ping >= std::chrono::milliseconds(500)) {
         b.last_ping = t;
         b.pings_sent[++b.ping_id] = t;
-        b.session.ping(b.ping_id, b.least_lead == INT_MAX ? -1 : b.least_lead);  // for keep_pace
+        b.session.ping(b.ping_id, b.least_lead == INT_MAX ? -1 : b.least_lead);
         b.least_lead = INT_MAX;
         std::erase_if(b.pings_sent, [&](const auto &p) { return t - p.second > std::chrono::seconds(10); });
     }
-    if (!BattleRules::delay_follows()) return;
-    if (b.delay_watch_from == Battle::Time{}) b.delay_watch_from = t + std::chrono::seconds(5);
-    if (t < b.delay_watch_from) return;
-    int slow = 0, slowest = 0;
-    for (std::size_t i = 0; i < b.round_trips.size(); ++i) {
-        if (!b.session.peer_live(int(i)) || b.session.peer_catching_up(int(i))) {
-            b.round_trips[i].clear();  // measured afresh when they are back
-            continue;
-        }
-        std::vector<int> trips(b.round_trips[i].begin(), b.round_trips[i].end());
-        if (trips.size() < 3) continue;
-        std::sort(trips.begin(), trips.end());
-        slow = std::max(slow, trips[(trips.size() - 1) / 2]);
-        slowest = std::max(slowest, trips[trips.size() - 2]);
-    }
+    if (!BattleRules::delay_follows() || t < b.delay_watch_from) return;
+    std::vector<bool> active(std::size_t(b.session.peer_count()));
+    for (std::size_t i = 0; i < active.size(); ++i)
+        active[i] = b.session.peer_live(int(i)) && !b.session.peer_catching_up(int(i));
     const int turn = b.start.config.turn_ms;
     const int least = b.start.delay_auto ? 2 : b.start.config.delay;
-    const int wanted = std::max(least, Lobby::auto_delay_for(slow, turn) / turn);
-    const int lower = std::max(least, Lobby::auto_delay_for(slowest + lower_margin_ms, turn) / turn);
     const int now = b.session.delay();
-    if (wanted > now) {
-        note(b, std::format("round trips up to {} ms: the delay goes up to {} ms", slow, wanted * turn));
-        b.session.set_delay(wanted);
-        b.lower_since = {};
-    }
-    else if (lower < now) {
-        if (b.lower_since == Battle::Time{}) b.lower_since = t;
-        else if (t - b.lower_since >= std::chrono::seconds(30)) {
-            note(b, std::format("round trips up to {} ms: the delay comes down to {} ms", slowest, (now - 1) * turn));
-            b.session.set_delay(now - 1);
-            b.lower_since = t;
-        }
-    }
-    else {
-        b.lower_since = {};
+    const auto decision = b.delay_recovery.update(now, least, turn, t, active);
+    if (decision.turns != now) {
+        note(b, std::format("application RTT typical={} peak={} ms, all peers fresh={}: battle delay {} -> {} ms",
+                            decision.typical_ms, decision.peak_ms, decision.complete, now * turn, decision.turns * turn));
+        b.session.set_delay(decision.turns);
     }
 }
 

@@ -31,6 +31,9 @@ Value.MATERIALS.1=Встроенные|Integrated
 Value.MATERIALS.2=LabPBR (ресурспак)|LabPBR (resource pack)
 Setting.NORMALMAP=0,0.25,0.5,0.75,1,1.25,1.5,1.75,2|1|Сила карт нормалей|Normal map strength
 Value.NORMALMAP.0=Выкл|Off
+Setting.NORMALDIRECTION=0,1|1|Направление нормалей|Normal map direction|cycle
+Value.NORMALDIRECTION.0=DirectX|DirectX
+Value.NORMALDIRECTION.1=OpenGL|OpenGL
 Setting.SPECULAR=0,0.25,0.5,0.75,1,1.25,1.5,2|1|Блеск|Shine
 Value.SPECULAR.0=Выкл|Off
 Setting.OCCLUSION=0,0.25,0.5,0.75,1|1|Затенение по картам|Map occlusion
@@ -103,6 +106,7 @@ Info.FOG=Туман лежит в низинах и над водой и мед�
 Info.FIRELIGHT=Как сильно пожары, взрывы, выстрелы, лазеры и всё светящееся освещают землю, стены и роботов рядом.|How much fires, explosions, shots, lasers and everything glowing light the ground, walls and robots near them.
 Info.MATERIALS=Откуда берутся материалы поверхностей. «Выкл» — как в игре, без рельефа. «Встроенные» — рельеф по светлому и тёмному самих текстур (генерируемые нормали, «Рельеф текстур»). «LabPBR» — карты из ресурспака (_n, _s, _e, _e_s, нужен такой пак): его рельеф и свечение; генерируемых нормалей нет.|Where the surfaces' materials come from. Off: as in the game, no relief. Integrated: relief from the textures' own light and dark (generated normals, Texture relief). LabPBR: a resource pack's maps (_n, _s, _e, _e_s; such a pack needed): its relief and glow, no generated normals.
 Info.NORMALMAP=Насколько выпуклы поверхности по картам _n ресурспака. Только при «Материалы: LabPBR».|How raised the surfaces are by a resource pack's _n maps. Only with Materials: LabPBR.
+Info.NORMALDIRECTION=Как читать зелёный канал карты _n: DirectX — как в LabPBR; OpenGL — с перевёрнутым зелёным каналом.|How to read an _n map's green channel: DirectX, as in LabPBR; OpenGL, with the green channel flipped.
 Info.SPECULAR=Блики солнца, луны и огней боя на гладком по картам _s ресурспака (красный канал — гладкость, зелёный — отражающая способность или металл): чем глаже, тем блик меньше и ярче; металл блестит своим цветом и сам темнее. Игровой блеск (_gloss) у таких картинок не рисуется. Только при «Материалы: LabPBR». «Выкл» — без бликов.|The shine of the sun, the moon and the battle's lights on what a resource pack's _s maps make smooth (red: smoothness, green: reflectance or a metal): the smoother, the smaller and brighter; a metal shines in its own colour and is darker itself. The game's own gloss (_gloss) is not drawn on such pictures. Only with Materials: LabPBR. Off: no shine.
 Info.OCCLUSION=Щели и впадины темнее по синему каналу карт _n ресурспака. Только при «Материалы: LabPBR».|Cracks and hollows darker by the blue of a resource pack's _n maps. Only with Materials: LabPBR.
 Info.SURFREFL=Гладкие поверхности по картам _s (гладкость от 0.45) отражают то, что видно на экране, а где отражения нет — небо; металл отражает своим цветом. Только при «Материалы: LabPBR». «Выкл» — без них, и видеокарте легче.|Smooth surfaces by the _s maps (smoothness 0.45 and up) reflect what is seen on the screen, the sky where nothing is; a metal reflects in its own colour. Only with Materials: LabPBR. Off: none, and easier on the video card.
@@ -152,7 +156,7 @@ Screen.Lighting=Освещение|Lighting|FIRELIGHT FLICKER GLOW FLARES FLARE 
 Screen.Atmosphere=Атмосфера|Atmosphere|NIGHT FOG FOGHEIGHT SHAFTS RAYS
 Screen.Materials=Материалы|Materials|MATERIALS - [Integrated] [LabPBR] - GEOMETRY REFLECT WAVING SOFTFX
 Screen.Integrated=Встроенные материалы|Integrated materials|NORMALS
-Screen.LabPBR=Материалы LabPBR|LabPBR materials|NORMALMAP PACKGLOW SPECULAR OCCLUSION SURFREFL - POM POMDEPTH POMSTEPS
+Screen.LabPBR=Материалы LabPBR|LabPBR materials|NORMALMAP NORMALDIRECTION PACKGLOW SPECULAR OCCLUSION SURFREFL - POM POMDEPTH POMSTEPS
 
 # The world's depth as the moon sees it, for the rays (drawn only while they are on: the world is drawn twice).
 Shadow=2048|5000|SHAFTS

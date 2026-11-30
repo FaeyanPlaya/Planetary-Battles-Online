@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixMap.hpp"
+#include "Shooter.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -428,6 +429,7 @@ void CMatrixMap::CalcVis(void) {
 
 struct CMatrixMap::SCalcVisRuntime {
     D3DXVECTOR2 pos[4];
+    bool frustum_only = false;
     PCMatrixMapGroup *mapGroup;
     int i, j;
 };
@@ -438,7 +440,7 @@ void CMatrixMap::CheckCandidate(SCalcVisRuntime &visRuntime, CMatrixMapGroup *ma
 
     // Water rises above the ground the visible area is built on (its wave crests): the area test
     // dropped water groups still on screen at its edges. The frustum alone decides for them.
-    if (mapGroup->HasWater())
+    if (visRuntime.frustum_only || mapGroup->HasWater())
         goto last_check;
 
     if (mapGroup->IsPointIn(visRuntime.pos[0]))
@@ -502,6 +504,7 @@ void CMatrixMap::CalcMapGroupVisibility(void) {
     DTRACE();
 
     SCalcVisRuntime visRuntime;
+    visRuntime.frustum_only = Shooter::driving();
 
     D3DXVECTOR3 topForward(m_Camera.GetFrustumLT() + m_Camera.GetFrustumRT());
     float cameraDirection2d = D3DXVec2Length((D3DXVECTOR2 *)&topForward);
@@ -518,53 +521,55 @@ void CMatrixMap::CalcMapGroupVisibility(void) {
     }
 
     if (k_cam < k_etalon || topForward.z > 0) {
-        // float d2 = dist * 2;
-        float k;
-        // The far clip plane cuts at a depth along the view, so a corner ray reaches it at a longer
-        // length (clamping the length to the depth lost far patches at the top corners of the screen).
-        const D3DXVECTOR3 view(m_Camera.GetDir());
-        const auto far_length = [&view](const D3DXVECTOR3 &ray) {
-            return float(MAX_VIEW_DISTANCE) / std::max(0.05f, D3DXVec3Dot(&ray, &view));
-        };
-        // right top <- left top
-        if (m_Camera.GetFrustumLT().z >= (-0.001)) {
-            k = far_length(m_Camera.GetFrustumLT());
+        if (!visRuntime.frustum_only) {
+            // float d2 = dist * 2;
+            float k;
+            // The far clip plane cuts at a depth along the view, so a corner ray reaches it at a longer
+            // length (clamping the length to the depth lost far patches at the top corners of the screen).
+            const D3DXVECTOR3 view(m_Camera.GetDir());
+            const auto far_length = [&view](const D3DXVECTOR3 &ray) {
+                return float(MAX_VIEW_DISTANCE) / std::max(0.05f, D3DXVec3Dot(&ray, &view));
+            };
+            // right top <- left top
+            if (m_Camera.GetFrustumLT().z >= (-0.001)) {
+                k = far_length(m_Camera.GetFrustumLT());
+            }
+            else {
+                k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLT().z;
+                k = std::min(k, far_length(m_Camera.GetFrustumLT()));
+            }
+            visRuntime.pos[0].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLT().x * k;
+            visRuntime.pos[0].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLT().y * k;
+
+            if (m_Camera.GetFrustumRT().z >= (-0.001)) {
+                k = far_length(m_Camera.GetFrustumRT());
+            }
+            else {
+                k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRT().z;
+                k = std::min(k, far_length(m_Camera.GetFrustumRT()));
+            }
+            visRuntime.pos[1].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRT().x * k;
+            visRuntime.pos[1].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRT().y * k;
+
+            D3DXVECTOR2 ex;
+            auto tmp = visRuntime.pos[1] - visRuntime.pos[0];
+            D3DXVec2Normalize(&ex, &tmp);
+            ex *= GLOBAL_SCALE * MAP_GROUP_SIZE;
+            visRuntime.pos[0] -= ex;
+            visRuntime.pos[1] += ex;
+
+            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRB().z;
+            visRuntime.pos[2].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRB().x * k;
+            visRuntime.pos[2].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRB().y * k;
+
+            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLB().z;
+            visRuntime.pos[3].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLB().x * k;
+            visRuntime.pos[3].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLB().y * k;
+
+            D3DXVECTOR2 disp(*(D3DXVECTOR2 *)&m_Camera.GetFrustumCenter() - (visRuntime.pos[2] + visRuntime.pos[3]) * 0.5f);
+            visRuntime.pos[2] += disp;
+            visRuntime.pos[3] += disp;
         }
-        else {
-            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLT().z;
-            k = std::min(k, far_length(m_Camera.GetFrustumLT()));
-        }
-        visRuntime.pos[0].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLT().x * k;
-        visRuntime.pos[0].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLT().y * k;
-
-        if (m_Camera.GetFrustumRT().z >= (-0.001)) {
-            k = far_length(m_Camera.GetFrustumRT());
-        }
-        else {
-            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRT().z;
-            k = std::min(k, far_length(m_Camera.GetFrustumRT()));
-        }
-        visRuntime.pos[1].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRT().x * k;
-        visRuntime.pos[1].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRT().y * k;
-
-        D3DXVECTOR2 ex;
-        auto tmp = visRuntime.pos[1] - visRuntime.pos[0];
-        D3DXVec2Normalize(&ex, &tmp);
-        ex *= GLOBAL_SCALE * MAP_GROUP_SIZE;
-        visRuntime.pos[0] -= ex;
-        visRuntime.pos[1] += ex;
-
-        k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRB().z;
-        visRuntime.pos[2].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRB().x * k;
-        visRuntime.pos[2].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRB().y * k;
-
-        k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLB().z;
-        visRuntime.pos[3].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLB().x * k;
-        visRuntime.pos[3].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLB().y * k;
-
-        D3DXVECTOR2 disp(*(D3DXVECTOR2 *)&m_Camera.GetFrustumCenter() - (visRuntime.pos[2] + visRuntime.pos[3]) * 0.5f);
-        visRuntime.pos[2] += disp;
-        visRuntime.pos[3] += disp;
 
         // enable fog
         SETFLAG(m_Flags, MMFLAG_SKY_ON);
@@ -589,31 +594,54 @@ void CMatrixMap::CalcMapGroupVisibility(void) {
     else {
         RESETFLAG(m_Flags, MMFLAG_SKY_ON);
 
-        float k;
+        if (!visRuntime.frustum_only) {
+            float k;
 
-        // right top <- left top
-        k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLT().z;
-        visRuntime.pos[0].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLT().x * k;
-        visRuntime.pos[0].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLT().y * k;
+            // right top <- left top
+            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLT().z;
+            visRuntime.pos[0].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLT().x * k;
+            visRuntime.pos[0].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLT().y * k;
 
-        k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRT().z;
-        visRuntime.pos[1].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRT().x * k;
-        visRuntime.pos[1].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRT().y * k;
+            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRT().z;
+            visRuntime.pos[1].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRT().x * k;
+            visRuntime.pos[1].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRT().y * k;
 
-        k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRB().z;
-        visRuntime.pos[2].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRB().x * k;
-        visRuntime.pos[2].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRB().y * k;
+            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumRB().z;
+            visRuntime.pos[2].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumRB().x * k;
+            visRuntime.pos[2].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumRB().y * k;
 
-        k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLB().z;
-        visRuntime.pos[3].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLB().x * k;
-        visRuntime.pos[3].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLB().y * k;
+            k = (m_minz - m_Camera.GetFrustumCenter().z) / m_Camera.GetFrustumLB().z;
+            visRuntime.pos[3].x = m_Camera.GetFrustumCenter().x + m_Camera.GetFrustumLB().x * k;
+            visRuntime.pos[3].y = m_Camera.GetFrustumCenter().y + m_Camera.GetFrustumLB().y * k;
 
-        if (m_Camera.GetFrustPlaneB().norm.z > 0) {
-            D3DXVECTOR2 disp(*(D3DXVECTOR2 *)&m_Camera.GetFrustumCenter() -
-                             (visRuntime.pos[2] + visRuntime.pos[3]) * 0.5f);
-            visRuntime.pos[2] += disp;
-            visRuntime.pos[3] += disp;
+            if (m_Camera.GetFrustPlaneB().norm.z > 0) {
+                D3DXVECTOR2 disp(*(D3DXVECTOR2 *)&m_Camera.GetFrustumCenter() -
+                                 (visRuntime.pos[2] + visRuntime.pos[3]) * 0.5f);
+                visRuntime.pos[2] += disp;
+                visRuntime.pos[3] += disp;
+            }
         }
+    }
+
+    if (visRuntime.frustum_only) {
+        // A ground intersection is not a conservative footprint when looking up: lower rays
+        // can meet the ground behind the eye, excluding tall objects still on screen.
+        // Bound the full view pyramid in XY, then test each group's 3D bounds below.
+        const auto &eye = m_Camera.GetFrustumCenter();
+        const auto view = m_Camera.GetDir();
+        D3DXVECTOR2 mins(eye.x, eye.y), maxs(mins);
+        for (const auto &ray : {m_Camera.GetFrustumLT(), m_Camera.GetFrustumRT(),
+                               m_Camera.GetFrustumLB(), m_Camera.GetFrustumRB()}) {
+            const auto corner = eye + ray * (float(MAX_VIEW_DISTANCE) / std::max(0.05f, D3DXVec3Dot(&ray, &view)));
+            mins.x = std::min(mins.x, corner.x);
+            mins.y = std::min(mins.y, corner.y);
+            maxs.x = std::max(maxs.x, corner.x);
+            maxs.y = std::max(maxs.y, corner.y);
+        }
+        visRuntime.pos[0] = mins;
+        visRuntime.pos[1] = D3DXVECTOR2(maxs.x, mins.y);
+        visRuntime.pos[2] = maxs;
+        visRuntime.pos[3] = D3DXVECTOR2(mins.x, maxs.y);
     }
 
     bool no_info_about_visibility = true;

@@ -19,8 +19,9 @@ if(CMAKE_TOOLCHAIN_FILE)
   list(APPEND DEPENDENCY_CMAKE_ARGS "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}")
 endif()
 if(MINGW)
+  # CMAKE_C_FLAGS is parsed again by each dependency; preserve this option as one argument.
   list(APPEND DEPENDENCY_CMAKE_ARGS
-    "-DCMAKE_C_FLAGS:STRING=${CMAKE_C_FLAGS} -ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
+    "-DCMAKE_C_FLAGS:STRING=${CMAKE_C_FLAGS} \"-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=\"")
 else()
   list(APPEND DEPENDENCY_CMAKE_ARGS "-DCMAKE_C_FLAGS:STRING=${CMAKE_C_FLAGS}")
 endif()

@@ -3,6 +3,7 @@
 // and the cel bands, the water's reflections, a soft glow of what is bright, the sun's rays in the haze. The camera's
 // effects and the colours: post.hlsl.
 #include "common.hlsl"
+#include "surface.hlsl"
 
 // Half's lights and shade here: of its 4 nearest, those about as far away as this pixel.
 float4 HalfAt(float2 uv, float z) {
@@ -35,10 +36,11 @@ float Caustic(float2 p, float t) {
 #if LABPBR
 // What a smooth surface reflects here (srefl.hlsl): rgb, a how much was met on the screen. A rougher surface's
 // reflection blurred (5 reads up to 8 pixels apart; a smooth one's as sharp as the screen).
+// The preceding pass is srefl.hlsl; PrevTex carries its result without occupying another sampler.
 float4 SurfaceSeen(float2 uv, float4 surface) {
     float2 px = SceneSize.zw * (1.0 + Rough(surface) * 24.0);
-    return tex2D(SRefl, uv) * 0.4 + (tex2D(SRefl, uv + float2(px.x, 0)) + tex2D(SRefl, uv - float2(px.x, 0)) +
-                                     tex2D(SRefl, uv + float2(0, px.y)) + tex2D(SRefl, uv - float2(0, px.y))) * 0.15;
+    return tex2D(PrevTex, uv) * 0.4 + (tex2D(PrevTex, uv + float2(px.x, 0)) + tex2D(PrevTex, uv - float2(px.x, 0)) +
+                                     tex2D(PrevTex, uv + float2(0, px.y)) + tex2D(PrevTex, uv - float2(0, px.y))) * 0.15;
 }
 #endif
 
@@ -70,6 +72,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         // The rest of the pack's surface (world.hlsl's WorldS): the picture where the parallax met the relief (each
         // colour there over here: WorldS's blue and alpha, WorldN's alpha).
         float4 surface = reach <= water ? tex2D(WorldS, uv) : float4(0, 0, 0, 0);
+        float coverage = SpecularCoverage(uv);
         if (surface.b > 0.001) {
             picture *= float3(surface.ba, tex2D(WorldN, uv).a) * 4.0;
             col = picture;
@@ -117,7 +120,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         // The shine of the sun and of the battle's lights on what a resource pack's _s makes smooth: the smoother,
         // the smaller and brighter; a metal's in its own colour, and its own light under it darker (what it
         // reflects gives it the rest, below).
-        if (surface.r > 0.004 && SPECULAR > 0) {
+        if (surface.r > 0.004 && SPECULAR > 0 && coverage > 0) {
             float3 n = normalize(tex2D(WorldN, uv).rgb * 2.0 - 1.0), v = -dir;
             float rough = Rough(surface), metal = Metal(surface);
             float3 f0 = Reflectance(surface, picture);
@@ -133,8 +136,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
                     lit += LightColor[i].rgb * Shine(n, v, to / max(len, 0.001), rough, f0) * (fall * fall * k);
                 }
             }
-            col *= 1.0 - metal * 0.45;
-            col += (shine + Soft(lit * FIRELIGHT)) * SPECULAR * near;
+            col *= 1.0 - metal * 0.45 * coverage;
+            col += (shine + Soft(lit * FIRELIGHT)) * SPECULAR * near * coverage;
         }
 #endif
         // Cel shading: the brightness in 4 bands.
@@ -160,7 +163,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     // A smooth surface of a resource pack's _s: what its ray met on the screen (srefl.hlsl), the map's sky where it
     // went off it; by Fresnel (a metal's in its own colour), the clearer the smoother.
     float4 smooth = tex2D(WorldS, uv);
-    if (smooth.r >= 0.45 && SURFREFL > 0 && d < 1) {
+    float coverage = SpecularCoverage(uv);
+    if (smooth.r >= 0.45 && SURFREFL > 0 && d < 1 && coverage > 0) {
         float3 n = normalize(tex2D(WorldN, uv).rgb * 2.0 - 1.0);
         float3 f0 = Reflectance(smooth, solid);
         float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(n, -dir)), 5.0);
@@ -168,7 +172,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         float4 met = SurfaceSeen(uv, smooth);
         float3 seen = lerp(sky, met.rgb, saturate(met.a));
         // (what it reflects takes the place of as much of its own light: a metal's mostly)
-        float clear = saturate((smooth.r - 0.45) * 2.5) * SURFREFL;
+        float clear = saturate((smooth.r - 0.45) * 2.5) * SURFREFL * coverage;
         col = col * (1.0 - Luma(fresnel) * clear) + seen * fresnel * clear;
         refl = 0;
     }

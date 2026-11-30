@@ -1633,6 +1633,10 @@ void CMatrixSideUnit::ExecuteTurretDrive(const Commands::Command &command, CMatr
             }
             if (m_Arcaded)
                 LeaveRobot();
+            // The local selection may have changed while the enter command was in transit.
+            // Clear the old panel before ARCADE installs the turret as the active object.
+            if (IsLocalSide())
+                Select(TURRET, cannon);
             SetArcadedObject(cannon);
             if (IsLocalSide() && g_IFaceList)
                 g_IFaceList->RobotEntered();
