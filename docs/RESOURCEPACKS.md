@@ -46,6 +46,8 @@ music (Music). The game takes nothing else from it (models, maps, texts, setting
 - Make a picture the original's size times a power of two: ×2, ×4, ×8, ×16 (or ½, ¼… down to 1/16).
 - The land, robots, buildings and effects are drawn at the pack's size. A side over 4096 is halved until it fits. A
   picture with a side over 1024 is kept compressed (DXT) in memory.
+- The land is built from the `Matrix\Ter\*.png` tiles (64×64 in the game): if the pack gives them 128×128 or 256×256, the land is drawn at that size (the largest
+  tile of the pack decides, the other tiles and the masks that mix them are made that size; the land's picture is at most 4096 a side).
 - A picture of another size is stretched to the nearest such multiple: 100×100 for a 1024×1024 original becomes
   128×128, 155×104 for a 50×33 one 200×132. A picture whose original's sides are not powers of two is never made
   smaller than the original.
@@ -61,10 +63,10 @@ reads them: only a shader pack's world pass does ([SHADERS.md](SHADERS.md), `Wor
 (the land, the map's things, robots, buildings, turrets, flyers). Without shaders, or with a pack that does not read
 them, they cost nothing.
 
-- `_n`, as LabPBR's: red and green the normal's x and y (DirectX's way: green 0 up the picture, 255 down; z from them),
+- `_n`, as LabPBR's: red and green the normal's x and y (Spooky and Vanilla + default to OpenGL and can flip green for DirectX maps; green 0 points up the picture and 255 down in DirectX; z comes from x and y),
   blue the occlusion (255 none), alpha the height (255 the top).
 - `_s`, as LabPBR's: red the smoothness, green F0 (0–229) or a metal (230–255), blue the porosity (0–64) or
-  subsurface scattering (65–255), alpha the emission (0–254; 255: none). What glows takes the picture's colour.
+  subsurface scattering (65–255), alpha the emission (0–254; 255: none). What glows takes the picture's colour. The associated picture's alpha scales the `_s` contribution: 0 removes it, 255 gives full strength, and intermediate values fade it linearly. Spooky and Vanilla + apply this to highlights, metal darkening and surface reflections; `_s` emission is masked as well. Smoothness and metal codes retain their meaning.
 - `_e`: what glows over the picture, as OptiFine's: its colour, alpha where (0: nothing).
 - `_e_s`: `_e`'s own `_s`: its alpha how strongly `_e` glows (0–254; 255: not at all). Without it `_e` glows whole.
 
