@@ -324,7 +324,10 @@ void CFormMatrixGame::Draw(void) {
             );
     }
 
+    ShaderRender::timing_frame_begin();
+    ShaderRender::time_begin(ShaderRender::Part::Preparation);
     g_MatrixMap->BeforeDraw();
+    ShaderRender::time_end(ShaderRender::Part::Preparation);
     ShaderRender::begin_frame();  // a shader pack's: the 3D into its texture (the clear below clears that)
 
     if (FLAG(g_Flags, GFLAG_STENCILAVAILABLE))
@@ -366,6 +369,7 @@ void CFormMatrixGame::Draw(void) {
     ShaderRender::finish_interface();  // (as that: Draw has done it before the cursor)
 
     ASSERT_DX(g_D3DD->EndScene());
+    ShaderRender::timing_frame_end();
     if (m_ScreenshotPending) {
         m_ScreenshotPending = false;
         // Capture a complete frame before DISCARD presentation invalidates it.

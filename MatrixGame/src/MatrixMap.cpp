@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <unordered_set>
 
 #include <windows.h>
 #include "MatrixMap.hpp"
@@ -2660,6 +2661,70 @@ float DrawShadowsDistanceSq() {
     return distance * distance;
 }
 
+void CMatrixMap::DrawReflectionScene() {
+    std::unordered_set<CMatrixMapStatic *> prepared;
+    for (int i = 0; i < CMatrixMapStatic::GetVisObjCnt(); ++i)
+        prepared.insert(CMatrixMapStatic::GetVisObj(i));
+    std::unordered_set<CMatrixMapStatic *> included;
+    std::vector<CMatrixMapStatic *> objects;
+    std::vector<CMatrixMapGroup *> land;
+    const auto collect = [&](CMatrixMapStatic *object) {
+        if (object->IsVisible() && ShaderRender::reflection_keeps(object->GetGeoCenter(), object->GetRadius()) &&
+            included.insert(object).second)
+            objects.push_back(object);
+    };
+    for (int i = 0; i < m_GroupSize.x * m_GroupSize.y; ++i) {
+        auto *group = GetGroupByIndex(i);
+        if (!group) continue;
+        const auto &lo = group->GetPos0(), &hi = group->GetPos1();
+        const float low = group->GetMinZ(), high = group->GetMaxZLand();
+        const D3DXVECTOR3 half{(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (high - low) * 0.5f};
+        const D3DXVECTOR3 center{lo.x + half.x, lo.y + half.y, low + half.z};
+        if (high > WATER_LEVEL && ShaderRender::reflection_keeps(center, D3DXVec3Length(&half)))
+            land.push_back(group);
+        for (int j = 0; j < group->ObjectsCnt(); ++j) collect(group->GetObject(j));
+    }
+    for (int i = 0; i < m_AD_Obj_cnt; ++i) {
+        auto *object = m_AD_Obj[i];
+        collect(object);
+        if (object->IsFlyer() && static_cast<CMatrixFlyer *>(object)->CarryingRobot())
+            collect(static_cast<CMatrixFlyer *>(object)->GetCarryingRobot());
+    }
+
+    const DWORD flags = m_Flags;
+    SETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN | MMFLAG_DISABLE_DRAW_OBJECT_LIGHTS);
+    for (auto *object : objects)
+        if (!prepared.contains(object)) object->BeforeDraw();
+    const auto draw_objects = [&] {
+        CVectorObject::DrawBegin();
+        g_D3DD->SetRenderState(D3DRS_LIGHTING, TRUE);
+        g_D3DD->SetRenderState(D3DRS_AMBIENT, m_AmbientColorObj);
+        g_D3DD->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffff);
+        for (auto *object : objects) object->Draw();
+        CVectorObject::DrawEnd();
+    };
+    draw_objects();
+
+    CMatrixMapGroup::BeforeDrawAll();
+    g_D3DD->SetFVF(MATRIX_MAP_BOTTOM_VERTEX_FORMAT);
+    g_D3DD->SetRenderState(D3DRS_LIGHTING, FALSE);
+    for (auto *group : land) {
+        group->BeforeDraw();
+        group->Draw();
+    }
+    if (CTerSurface::IsSurfacesPresent()) {
+        CTerSurface::BeforeDrawAll();
+        for (auto *group : land) group->BeforeDrawSurfaces();
+        DrawLandscapeSurfaces();
+        CTerSurface::ForgetStreams();
+    }
+    if (ShaderRender::begin_reflection_materials()) {
+        draw_objects();
+        CVectorObject::m_SetupReflectionStages = nullptr;
+    }
+    m_Flags = flags;
+}
+
 void CMatrixMap::Draw(void) {
     DTRACE();
 
@@ -2703,14 +2768,15 @@ void CMatrixMap::Draw(void) {
     if (ShaderRender::shadow_begin()) {
         const DWORD kept = m_Flags & (MMFLAG_OBJECTS_DRAWN | MMFLAG_DISABLE_DRAW_OBJECT_LIGHTS);
         SETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN | MMFLAG_DISABLE_DRAW_OBJECT_LIGHTS);
-        // (a thing outside what the map covers: drawn there for nothing, and the map's own things are thousands)
-        DrawObjects([](const CMatrixMapStatic &object) {
-            const D3DXVECTOR3 &at = object.GetGeoCenter();
-            return ShaderRender::shadow_keeps(at.x, at.y, at.z, object.GetRadius());
-        });
+        {
+            const CSkinManager::DepthOnlyPass depth_only;
+            DrawObjects([](const CMatrixMapStatic &object) {
+                const D3DXVECTOR3 &at = object.GetGeoCenter();
+                return ShaderRender::shadow_keeps(at.x, at.y, at.z, object.GetRadius());
+            });
+        }
+        // Terrain overlays blend over the ground with depth writes disabled.
         DrawLandscape();
-        if (CTerSurface::IsSurfacesPresent())
-            DrawLandscapeSurfaces();
         RESETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN | MMFLAG_DISABLE_DRAW_OBJECT_LIGHTS);
         SETFLAG(m_Flags, kept);
         ShaderRender::shadow_end();
@@ -2764,32 +2830,24 @@ void CMatrixMap::Draw(void) {
     ASSERT_DX(g_D3DD->SetTransform(D3DTS_VIEW, &m_Camera.GetViewMatrix()));
     ASSERT_DX(g_D3DD->SetTransform(D3DTS_PROJECTION, &m_Camera.GetProjMatrix()));
 
-    // DrawObjects();
-    // DrawLandscape();
-
     RESETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN);
-    if (FLAG(g_Flags, GFLAG_STENCILAVAILABLE) && g_Config.m_IzvratMS) {
-        bool domask = CMultiSelection::DrawAllPass1Begin();
+    const bool selection_mask = FLAG(g_Flags, GFLAG_STENCILAVAILABLE) && g_Config.m_IzvratMS &&
+                                CMultiSelection::DrawAllPass1Begin();
+    ShaderRender::time_begin(ShaderRender::Part::Objects);
+    DrawObjects();
+    ShaderRender::time_end(ShaderRender::Part::Objects);
+    ShaderRender::time_begin(ShaderRender::Part::Terrain);
+    DrawLandscape();
+    if (CTerSurface::IsSurfacesPresent())
+        DrawLandscapeSurfaces();
+    ShaderRender::time_end(ShaderRender::Part::Terrain);
+    if (selection_mask) {
+        ShaderRender::time_begin(ShaderRender::Part::SelectedObjects);
+        CMultiSelection::DrawAllPass2Begin();
+        SETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN);
         DrawObjects();
-        DrawLandscape();
-        if (CTerSurface::IsSurfacesPresent())
-            DrawLandscapeSurfaces();
-        if (domask) {
-            CMultiSelection::DrawAllPass2Begin();
-            SETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN);
-            DrawObjects();
-
-            // g_D3DD->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
-            // CMatrixMapGroup::BeforeDrawAll();
-            // DrawLandscape();
-            CMultiSelection::DrawAllPassEnd();
-        }
-    }
-    else {
-        DrawObjects();
-        DrawLandscape();
-        if (CTerSurface::IsSurfacesPresent())
-            DrawLandscapeSurfaces();
+        CMultiSelection::DrawAllPassEnd();
+        ShaderRender::time_end(ShaderRender::Part::SelectedObjects);
     }
 
     for (int i = 0; i < 4; i++) {
@@ -2808,6 +2866,7 @@ void CMatrixMap::Draw(void) {
     for (int i = 0; i < 4; i++) {
         ASSERT_DX(g_D3DD->SetSamplerState(i, D3DSAMP_MIPMAPLODBIAS, *((LPDWORD)(&(fBias)))));
     }
+    ShaderRender::time_begin(ShaderRender::Part::GameShadows);
     auto shadows = shadow_passes(g_Config);
 #ifndef RENDER_PROJ_SHADOWS_IN_STENCIL_PASS
     if (shadows.projected) {
@@ -2818,6 +2877,7 @@ void CMatrixMap::Draw(void) {
     if (shadows.stencil_pass()) {
         DrawShadows(shadows);
     }
+    ShaderRender::time_end(ShaderRender::Part::GameShadows);
 
     ShaderRender::before_effects();  // a shader pack's SolidTex: the picture without the effects
     ShaderRender::time_begin(ShaderRender::Part::Effects);  // (the pack's or the game's)
@@ -2830,6 +2890,7 @@ void CMatrixMap::Draw(void) {
         }
     }
 
+    ShaderRender::draw_water_reflections(*this);
     // The 3D is drawn: a shader pack's passes put it on the screen, under the bars, the interface and the cursor.
     ShaderRender::finish_scene();
 

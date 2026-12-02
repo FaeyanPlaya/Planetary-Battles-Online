@@ -12,6 +12,7 @@
 
 #include "MatrixEffectLightening.hpp"
 #include "../ShaderLights.hpp"
+#include "ShaderRender.hpp"
 #include "CosmeticRandom.hpp"  // visual-only effects: last include
 
 CMatrixEffectLightening::CMatrixEffectLightening(const D3DXVECTOR3 &pos0, const D3DXVECTOR3 &pos1, float ttl,
@@ -167,6 +168,8 @@ void CMatrixEffectLightening::Draw(void) const
 
         // CHelper::Create(1,0)->Line(m_BL[i].GetPos0(), m_BL[i].GetPos1());
     }
+    if (m_BL_cnt > 0)
+        ShaderRender::reflect_lightning(m_BL, m_BL_cnt, GetBBTexI(BBT_GLOWBEAM));
 }
 
 void CMatrixEffectLightening::Takt(float step) {

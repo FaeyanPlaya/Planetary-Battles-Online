@@ -242,9 +242,14 @@ struct Inputs {
     bool relief = false;
     // Where the game's water shows on the screen (WaterMask or WaterSeen named), after that.
     bool water = false;
+    // Screen-space bolt color and encoded depth, or the mirrored scene with opaque coverage.
+    bool water_lightning = false;
+    bool mirror_scene = false;  // sampleable mirrored depth and separate emissive color
+    bool mirror_history = false;
+    bool effect_coverage = false;  // the alpha of SceneTex holds the coverage of transparent effects
     std::size_t size() const {
         return targets.size() + textures.size() + (shadow ? 1 : 0) + (voxels ? 1 : 0) + (relief ? 1 : 0) +
-               (water ? 1 : 0);
+               (water ? 1 : 0) + (water_lightning ? 1 : 0) + (mirror_scene ? 2 : 0) + (mirror_history ? 1 : 0);
     }
     bool operator==(const Inputs &) const = default;
 };

@@ -1539,6 +1539,33 @@ static bool obj_ord2(const SSkin *sk, uintptr_t user_param, int pass) {
     return false;
 }
 
+namespace {
+
+bool setup_depth_only(const SSkin *skin, uintptr_t user_param, int pass) {
+    if (pass || user_param || (skin->m_SetupStages != obj_ord4 && skin->m_SetupStages != obj_ord2))
+        return false;
+
+    const auto *material = static_cast<const SMatrixSkin *>(skin);
+    if (!material->m_Tex || (material->m_Tex->Flags() & (TF_ALPHATEST | TF_ALPHABLEND)) ||
+        material->m_TexGloss || material->m_TexMask || material->m_TexBack)
+        return false;
+
+    // The target has color writes disabled. Sample no texture for this opaque surface.
+    SetAlphaOpDisable(0);
+    SetColorOpDisable(0);
+    return true;
+}
+
+}
+
+CSkinManager::DepthOnlyPass::DepthOnlyPass() {
+    CVectorObject::m_SetupDepthOnly = setup_depth_only;
+}
+
+CSkinManager::DepthOnlyPass::~DepthOnlyPass() {
+    CVectorObject::m_SetupDepthOnly = nullptr;
+}
+
 void SMatrixSkin::Prepare6Side(void) {
     if (m_TexGloss && m_TexMask)
     // if (0)

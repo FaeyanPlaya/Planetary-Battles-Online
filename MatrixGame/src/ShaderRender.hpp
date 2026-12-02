@@ -5,7 +5,11 @@
 
 struct IDirect3DTexture9;
 struct _D3DMATRIX;
+struct D3DXVECTOR3;
+class CMatrixMap;
 class CMatrixMapStatic;
+class CBillboardLine;
+class CTextureManaged;
 
 // The chosen shader pack (ShaderPacks) over the battle's picture: the frame's 3D is drawn into a texture of its own
 // with a depth the passes can read, then the pack's passes draw it onto the screen, and the interface comes on top.
@@ -55,6 +59,10 @@ void water_mask_end();
 // sets each up from the game's texture stages; one the code cannot do stays the game's).
 void effects_begin();
 void effects_end();
+void reflect_lightning(const CBillboardLine *lines, int count, CTextureManaged *texture);
+bool reflection_keeps(const D3DXVECTOR3 &p, float radius);
+bool begin_reflection_materials();
+void draw_water_reflections(CMatrixMap &map);
 // The 3D without the effects is drawn (CMatrixMap::Draw, before DrawEffects): kept for the passes' SolidTex, its
 // alpha 0 where the game's volumetric shadows fell (from the stencil they were drawn with).
 void before_effects();
@@ -73,9 +81,10 @@ void finish_interface();
 // A thing of the map is being deleted: a pack's voxel copy (its Voxels= line) lets go of it.
 void voxels_forget(const CMatrixMapStatic *object);
 // Measuring (PBO_SHADER_TIMING=1 in the environment: the lab's runs): the video card's time for each part of a
-// frame the pack draws, averaged over 120 frames into test.log, with the frame's own time; the voxel copy's build
-// and the textures' memory. Nothing without it.
-enum class Part { Shadow, World, Water, Effects, Passes, Frame, Count };
+// battle frame, even without a pack, and the time spent submitting its commands. Averages go into test.log.
+enum class Part { Preparation, Objects, SelectedObjects, Terrain, GameShadows, Shadow, World, Water, Effects, Passes, Frame, Count };
+void timing_frame_begin();
+void timing_frame_end();
 void time_begin(Part part);
 void time_end(Part part);
 // Lost device: the default pool's textures go (made again on the next frame).

@@ -833,6 +833,7 @@ public:
     void DrawShadowsProjFast(void);
     void DrawShadows(const ShadowPasses &passes);
     void DrawEffects(void);
+    void DrawReflectionScene();
     void DrawSky(void);
 
 private:

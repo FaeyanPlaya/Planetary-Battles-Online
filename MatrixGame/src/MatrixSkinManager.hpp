@@ -69,6 +69,13 @@ public:
     }
 
     static const SSkin *GetSkin(const wchar *tex, DWORD param);
+    class DepthOnlyPass {
+    public:
+        DepthOnlyPass();
+        ~DepthOnlyPass();
+        DepthOnlyPass(const DepthOnlyPass &) = delete;
+        DepthOnlyPass &operator=(const DepthOnlyPass &) = delete;
+    };
 
     static void Clear(void);
     static void Takt(float cms);

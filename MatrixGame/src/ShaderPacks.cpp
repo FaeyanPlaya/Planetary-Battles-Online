@@ -57,7 +57,8 @@ bool code_name(const std::string &name) {
             "PBO_MapPicture", "PBO_MapBackE", "PBO_MapBackMask", "PBO_BackMaps", "PBO_BackUV0", "PBO_BackUV1",
             "VoxelTex",     "VoxelAt",      "VoxelOrigin", "VoxelScale",   "VoxelExtent",
             "Water",        "WaterTex",     "ReflTex",     "UnderTex",     "PBO_WATER",    "MAT_WATER",   "pbo_water",
-            "WaterMask",    "WaterSeen",    "ModValues",
+            "WaterMask",    "WaterSeen",    "WaterLightning", "ReflectionInfo", "ReflectionBounds", "ModValues", "EffectCoverage",
+            "MirrorDepth", "MirrorEmission", "MirrorViewProj", "InvMirrorViewProj", "MirrorHistory", "MirrorHistoryInfo",
             "Effect",       "PBO_EFFECT",   "pbo_effect",  "EffectInfo",   "Faded",        "PBO_TFactor",
             "PROFILE"};
     return std::ranges::none_of(taken, [&](const char *t) { return name == t; });
@@ -267,6 +268,10 @@ Inputs pass_inputs(const Pack &pack, const Files &files, const Pass &pass) {
     inputs.voxels = pack.voxels.size > 0 && (names.contains("VoxelTex") || names.contains("VoxelAt"));
     inputs.relief = names.contains("SceneHeight") || names.contains("ReliefSlope") || names.contains("GeneratedNormal");
     inputs.water = names.contains("WaterMask") || names.contains("WaterSeen");
+    inputs.water_lightning = names.contains("WaterLightning");
+    inputs.mirror_scene = names.contains("MirrorDepth");
+    inputs.mirror_history = names.contains("MirrorHistory");
+    inputs.effect_coverage = names.contains("EffectCoverage");
     return inputs;
 }
 
@@ -1324,6 +1329,19 @@ std::string prelude(const Pack &pack, const Mods::SettingValues &values, const I
     // Where the game's water shows on the screen: 0 none (land, or a road or a base's floor over land under the water),
     // 1 all of it, the game's own mask between (a shallow flood, nearly clear).
     if (inputs.water) code += "sampler2D WaterMask : register(s" + std::to_string(slot++) + ");\n";
+    if (inputs.water_lightning)
+        code += "sampler2D WaterLightning : register(s" + std::to_string(slot++) +
+                ");\nfloat4 ReflectionInfo : register(c145);\nfloat4 ReflectionBounds : register(c146);\n";
+    if (inputs.mirror_scene) {
+        code += "sampler2D MirrorDepth : register(s" + std::to_string(slot++) + ");\n";
+        code += "sampler2D MirrorEmission : register(s" + std::to_string(slot++) + ");\n";
+        code += "row_major float4x4 MirrorViewProj : register(c147);\n"
+                "row_major float4x4 InvMirrorViewProj : register(c151);\n"
+                "float4 MaterialMirror : register(c155);\n";
+    }
+    if (inputs.mirror_history)
+        code += "sampler2D MirrorHistory : register(s" + std::to_string(slot++) +
+                ");\nfloat4 MirrorHistoryInfo : register(c156);\n";
     code +=
         "float4 VoxelOrigin : register(c139);\n"
         "float4 VoxelScale : register(c140);\n"
@@ -1345,6 +1363,7 @@ std::string prelude(const Pack &pack, const Mods::SettingValues &values, const I
                 "}\n";
     else
         code += "float VoxelAt(float3 p) { return 0; }\n";
+    if (inputs.effect_coverage) code += "float EffectCoverage : register(c144);\n";
     code +=
         "float4 ScreenSize : register(c0);\n"
         "float4 SceneSize : register(c1);\n"

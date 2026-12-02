@@ -678,7 +678,7 @@ CMatrixCamera::~CMatrixCamera(void) {
 }
 
 float CMatrixCamera::MaxDistParam(int index) const {
-    const auto hook = ModHooks::hooks().max_zoom;  // ZoomFar (the interface fixes mod)
+    const auto hook = ModHooks::hooks().max_zoom;  // ZoomFar (the personal camera zoom mod)
     return Mods::switches().zoom_far && hook ? hook(index) : 4.0f;
 }
 

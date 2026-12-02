@@ -70,7 +70,7 @@ struct Switches {
     bool minimap_cursor = false;     // MinimapCursor: the pointing cross over the minimap instead of the arrow
     bool building_groups = false;    // BuildingGroups: Ctrl+digit keeps the selected building or turret, a digit selects it
     bool constructor_keys = false;   // ConstructorKeys: in the constructor up/down: how many, left/right: the design, Enter: build
-    bool zoom_far = false;           // ZoomFar: the wheel takes the camera twice as far out
+    bool zoom_far = false;           // ZoomFar (zoomfar): the wheel takes the camera twice as far out
     bool camera_shift = false;       // CameraShift: the camera moves over the map twice as fast while Shift is held
     bool chassis_motion = false;     // ChassisMotion: wheels and tracks drawn as each side moves (back, turning)
     bool hide_interface = false;     // HideInterface: its key (F1) hides the battle's interface (InterfaceHide)

@@ -13,6 +13,7 @@
 #include "StandaloneRuntime.hpp"
 #include "3g.hpp"
 #include "Cache.hpp"
+#include "CBillboard.hpp"
 #include "CBuf.hpp"
 #include "CFile.hpp"
 #include "TextureName.hpp"
@@ -52,6 +53,28 @@ constexpr D3DFORMAT null_format = D3DFORMAT(MAKEFOURCC('N', 'U', 'L', 'L'));  //
 constexpr int picture_sampler = 3;  // a pass's targets and textures from here on (ShaderPacks::Inputs)
 constexpr int solid_sampler = 15;
 constexpr int lights_register = 32;  // LightCount, then LightPos, LightColor, LightInfo: max_lights each
+
+// The bolt capture stores view depth as 128 / (128 + depth) in screen-space mode.
+constexpr const char *lightning_reflection_vs =
+    "row_major float4x4 ViewProj : register(c0);\n"
+    "void main(float3 pos : POSITION, float4 tint : COLOR0, float2 uv : TEXCOORD0,\n"
+    "          out float4 clipPos : POSITION, out float4 color : COLOR0,\n"
+    "          out float2 tex : TEXCOORD0, out float2 position : TEXCOORD1) {\n"
+    "    clipPos = mul(float4(pos, 1), ViewProj);\n"
+    "    color = tint;\n"
+    "    tex = uv;\n"
+    "    position = float2(pos.z, clipPos.w);\n"
+    "}\n";
+constexpr const char *lightning_reflection_ps =
+    "sampler2D Bolt : register(s0);\n"
+    "float2 Water : register(c0);\n"
+    "float4 main(float2 uv : TEXCOORD0, float2 position : TEXCOORD1, float4 tint : COLOR0) : COLOR {\n"
+    "    clip(position.x - Water.x);\n"
+    "    float4 bolt = tex2D(Bolt, uv) * tint;\n"
+    "    clip(bolt.a * max(bolt.r, max(bolt.g, bolt.b)) - 0.001);\n"
+    "    float depth = 128.0 / (128.0 + position.y);\n"
+    "    return float4(bolt.rgb * bolt.a, lerp(depth, 0.5 + depth * 0.5, Water.y));\n"
+    "}\n";
 
 // The full-screen quad's vertex shader: the pixel centres on the texels' (Direct3D 9's half pixel).
 constexpr const char *quad_vs =
@@ -166,6 +189,8 @@ struct State {
     IDirect3DSurface9 *scene_surface = nullptr, *depth_surface = nullptr, *solid_surface = nullptr;
     // ReliefTex (a pass reads the relief): SolidTex before the interface's marks are drawn into it.
     bool relief_wanted = false;
+    bool effect_coverage_wanted = false;
+    bool effect_coverage_drawn = false;
     IDirect3DTexture9 *relief = nullptr;
     IDirect3DSurface9 *relief_surface = nullptr;
     bool relief_taken = false;
@@ -197,6 +222,9 @@ struct State {
     DWORD world_write = 0x100;  // the further targets' colour writes as world_hook last set them
     const void *world_who = nullptr;  // the thing being drawn (null: the land, which does not move)
     int world_index = 0;              // its draws so far
+    // Consecutive surfaces of one model use the same transform and material.
+    std::optional<D3DXMATRIX> world_transform, world_transform_before;
+    std::optional<D3DXVECTOR4> world_material_constant;
     // The land's normals as the map keeps them at its points, a texel a point (managed): for the world pass.
     IDirect3DTexture9 *land = nullptr;
     const void *land_map = nullptr;
@@ -211,6 +239,7 @@ struct State {
     struct Seen {
         bool picture = false;  // a picture's own texture (not a gloss, not unnamed)
         bool atlas = false;    // the land's atlas: no picture's name, the maps of its tiles are laid out as it is
+        bool back = false;     // the picture is a back overlay
         const std::array<IDirect3DTexture9 *, 4> *maps = nullptr;
     };
     std::unordered_map<IDirect3DBaseTexture9 *, Seen> maps_seen;
@@ -218,6 +247,10 @@ struct State {
     // The maps of the land's atlases, as this frame found them (their textures belong to CBottomTextureUnion).
     std::unordered_map<IDirect3DBaseTexture9 *, std::array<IDirect3DTexture9 *, 4>> atlas_maps;
     std::chrono::steady_clock::duration maps_spent{};
+    // The world pass owns these texture slots and constants until world_end.
+    std::array<IDirect3DBaseTexture9 *, 7> world_map_textures{};
+    std::array<DWORD, 2> world_map_address{};
+    std::optional<std::array<D3DXVECTOR4, 5>> world_map_constants;
     // The world shader reads a resource pack's _s (its smoothness, its metal): the pack lights the shine of a picture
     // that has one, and the game's own gloss is not drawn over it (gloss()). Which pictures have an _s, by name (kept)
     // and by texture (this frame's); black: the gloss's place then.
@@ -233,6 +266,51 @@ struct State {
     IDirect3DSurface9 *water_mask_before = nullptr;  // the target it stood in for
     D3DVIEWPORT9 water_mask_viewport{};
     bool water_mask_drawn = false;  // this frame
+    IDirect3DPixelShader9 *lightning_reflection = nullptr;
+    IDirect3DVertexShader9 *lightning_vertex = nullptr;
+    IDirect3DTexture9 *water_lightning = nullptr;
+    IDirect3DSurface9 *water_lightning_surface = nullptr;
+    struct MirrorView {
+        IDirect3DTexture9 *color = nullptr, *depth = nullptr, *emission = nullptr;
+        IDirect3DSurface9 *color_surface = nullptr, *depth_surface = nullptr, *emission_surface = nullptr;
+        D3DXMATRIX view_proj{}, inverse{};
+        float level = WATER_LEVEL;
+        bool drawn = false, emission_ready = false;
+    };
+    MirrorView water_mirror;
+    struct MaterialMirror {
+        MirrorView view;
+        float level = WATER_LEVEL;
+        std::optional<float> replacement;
+        unsigned missed = 0, absent = 0;
+        float weight = 0;
+        bool active = false;
+        const MirrorView *sample = nullptr;
+    };
+    std::array<MaterialMirror, 2> material_mirrors;
+    IDirect3DTexture9 *mirror_history = nullptr;
+    IDirect3DSurface9 *mirror_history_surface = nullptr;
+    bool mirror_history_ready = false;
+    MirrorView *drawing_mirror = nullptr;
+    IDirect3DSurface9 *mirror_survey = nullptr;
+    IDirect3DQuery9 *mirror_survey_ready = nullptr;
+    unsigned mirror_survey_cooldown = 0;
+    bool mirror_survey_pending = false;
+    bool mirror_water = false, mirror_materials = false;
+    bool mirrored_reflections = false;
+    D3DXMATRIX reflection_frustum{};
+    float reflection_clip_z = WATER_LEVEL;
+    D3DXVECTOR4 bolt_bounds{};
+    bool reflection_glow = false;
+    bool reflection_metal = false;
+    struct ReflectionMaterial {
+        IDirect3DTexture9 *shine = nullptr, *emission = nullptr;
+    };
+    std::unordered_map<std::wstring, ReflectionMaterial> reflection_maps;
+    std::unordered_map<IDirect3DBaseTexture9 *, ReflectionMaterial> reflection_maps_seen;
+    bool water_lightning_drawn = false;
+    CTextureManaged *lightning_texture = nullptr;
+    std::vector<SBillboardVertex> lightning_vertices;
     bool world_plane_set = false;
     // The water by the pack (Water=): the engine's vertex shader for the water's vertices and the pack's pixel
     // shader; the picture and the depth just before it (UnderTex, DepthTex: copies, the picture's own are drawn into).
@@ -284,14 +362,19 @@ struct TimingSet {
     IDirect3DQuery9 *begin[timing_parts]{}, *end[timing_parts]{};
     bool used[timing_parts]{};
     bool issued = false;
+    std::chrono::steady_clock::time_point started[timing_parts];
+    double submit_ms[timing_parts]{};
+    unsigned world_draw_setups = 0;
 };
 struct Timing {
     TimingSet sets[timing_sets];
     int now = 0;  // this frame's set
     double sums[timing_parts]{};
+    double submit_ms[timing_parts]{};
     int counts[timing_parts]{};
     int frames = 0;
     DWORD started = 0;  // timeGetTime() of the first frame summed
+    unsigned world_draw_setups = 0;
     bool broken = false;  // the card gives no timestamps
     // The lights over the same frames: the most a frame collected, of them the camera might see, frames that had
     // more than the collection keeps.
@@ -314,10 +397,12 @@ void timing_drop() {
         }
         set.issued = false;
     }
+    g_timing_state = {};
 }
 
 const char *part_name(int part) {
-    static const char *const names[timing_parts] = {"shadow map", "world pass", "water", "effects", "passes", "frame"};
+    static const char *const names[timing_parts] = {"preparation", "objects", "selection redraw", "terrain", "game shadows",
+                                                  "shadow map", "world pass", "water", "effects", "passes", "frame"};
     return names[part];
 }
 
@@ -389,8 +474,35 @@ void release_frame_surfaces() {
     g_state.waiting = false;
 }
 
+void release_mirror(State::MirrorView &view) {
+    drop(view.color_surface);
+    drop(view.depth_surface);
+    drop(view.emission_surface);
+    drop(view.color);
+    drop(view.depth);
+    drop(view.emission);
+}
+
+void reset_material_mirrors() {
+    for (auto &plane : g_state.material_mirrors) {
+        plane.active = false;
+        plane.weight = 0;
+        plane.missed = 0;
+        plane.absent = 0;
+        plane.replacement.reset();
+        plane.sample = nullptr;
+    }
+    g_state.mirror_survey_pending = false;
+    g_state.mirror_survey_cooldown = 0;
+    g_state.mirror_history_ready = false;
+}
+
 void release_default() {
-    timing_drop();
+    reset_material_mirrors();
+    drop(g_state.mirror_survey_ready);
+    drop(g_state.mirror_survey);
+    drop(g_state.mirror_history_surface);
+    drop(g_state.mirror_history);
     release_frame_surfaces();
     drop(g_state.scene_surface);
     drop(g_state.depth_surface);
@@ -399,6 +511,10 @@ void release_default() {
     drop(g_state.relief);
     drop(g_state.water_mask_surface);
     drop(g_state.water_mask);
+    release_mirror(g_state.water_mirror);
+    for (auto &plane : g_state.material_mirrors) release_mirror(plane.view);
+    drop(g_state.water_lightning_surface);
+    drop(g_state.water_lightning);
     drop(g_state.scene);
     drop(g_state.depth);
     drop(g_state.solid);
@@ -432,17 +548,11 @@ void release_code() {
     drop(g_state.white);
     drop(g_state.black);
     g_state.world_shine = false;
-    g_state.shine_of.clear();
-    g_state.shine_seen.clear();
     drop(g_state.world);
     drop(g_state.land);
     g_state.land_map = nullptr;
     g_state.world_maps = false;
-    for (auto &[name, maps] : g_state.maps)
-        for (auto *&map : maps) drop(map);
-    g_state.maps.clear();
-    g_state.maps_seen.clear();
-    g_state.atlas_maps.clear();
+    forget_pack_maps();
     g_state.world_now.clear();
     g_state.world_before.clear();
     for (auto &[format, shader] : g_state.world_vertices) drop(shader);
@@ -450,6 +560,8 @@ void release_code() {
     g_state.world_outputs.clear();
     drop(g_state.water_vertex);
     drop(g_state.water);
+    drop(g_state.lightning_reflection);
+    drop(g_state.lightning_vertex);
     drop(g_state.copy);
     if (g_state.effects_build.valid()) g_state.effects_build.wait();
     g_state.effects_build = {};
@@ -603,7 +715,43 @@ bool build() {
         g_state.passes.push_back(built);
     }
     g_state.relief_wanted = std::ranges::any_of(g_state.passes, [](const PassCode &p) { return p.inputs.relief; });
-    g_state.water_wanted = std::ranges::any_of(g_state.passes, [](const PassCode &p) { return p.inputs.water; });
+    const bool water_lightning =
+            std::ranges::any_of(g_state.passes, [](const PassCode &p) { return p.inputs.water_lightning; });
+    const auto setting = [&](std::string_view id) {
+        const auto line = std::ranges::find(pack->settings, id, &Mods::SettingLine::id);
+        return line == pack->settings.end() ? std::wstring{} : ShaderPacks::setting_value(*pack, *line, choice.settings);
+    };
+    const auto number = [&](std::string_view id) { return std::wcstof(setting(id).c_str(), nullptr); };
+    const bool water_reflections = number("REFLECT") > 0;
+    const bool lab_pbr = setting("MATERIALS") == L"2" || setting("PBR") == L"2";
+    const bool metal_reflections = lab_pbr && number("SURFREFL") > 0;
+    g_state.mirrored_reflections = water_lightning && setting("REFLSYSTEM") == L"Mirrored";
+    g_state.mirror_water = g_state.mirrored_reflections && water_reflections;
+    g_state.mirror_materials = g_state.mirrored_reflections && metal_reflections;
+    g_state.reflection_glow = g_state.mirrored_reflections && lab_pbr && number("PACKGLOW") > 0;
+    g_state.reflection_metal = g_state.mirrored_reflections && lab_pbr && number("NIGHT") > 0 &&
+                               (g_D3DDCaps.TextureOpCaps & D3DTEXOPCAPS_DOTPRODUCT3) &&
+                               (g_D3DDCaps.PrimitiveMiscCaps & D3DPMISCCAPS_PERSTAGECONSTANT);
+    D3DCAPS9 caps{};
+    const bool separate_alpha = SUCCEEDED(g_D3DD->GetDeviceCaps(&caps)) &&
+                                (caps.PrimitiveMiscCaps & D3DPMISCCAPS_SEPARATEALPHABLEND);
+    g_state.effect_coverage_wanted = separate_alpha &&
+            std::ranges::any_of(g_state.passes, [](const PassCode &p) { return p.inputs.effect_coverage; });
+    g_state.water_wanted = water_lightning ||
+                          std::ranges::any_of(g_state.passes, [](const PassCode &p) { return p.inputs.water; });
+    if (water_lightning && water_reflections) {
+        if (g_state.mirrored_reflections || (separate_alpha && (caps.PrimitiveMiscCaps & D3DPMISCCAPS_BLENDOP))) {
+            std::wstring optional_problem;
+            const auto code = compile(lightning_reflection_ps, "lightning reflection", "main", "ps_3_0", nullptr,
+                                      optional_problem);
+            if (code)
+                g_D3DD->CreatePixelShader(reinterpret_cast<const DWORD *>(code->data()), &g_state.lightning_reflection);
+            const auto vcode = compile(lightning_reflection_vs, "lightning reflection vertex", "main", "vs_3_0",
+                                       nullptr, optional_problem);
+            if (vcode)
+                g_D3DD->CreateVertexShader(reinterpret_cast<const DWORD *>(vcode->data()), &g_state.lightning_vertex);
+        }
+    }
     g_state.split = pack->interface_from >= 0 ? std::size_t(pack->interface_from) : g_state.passes.size();
     g_state.over_interface = ShaderPacks::interface_on(*pack, choice.settings);
     // The world pass: the pack's code between the engine's prelude and the entry that calls its main.
@@ -818,6 +966,8 @@ void make_shadow() {
 }
 
 // The textures of the screen's size; false (and problem) when the card cannot make them.
+constexpr UINT mirror_survey_width = 48, mirror_survey_height = 27;
+
 bool make_surfaces(UINT width, UINT height) {
     release_default();
     // The picture in half floats where the card blends into them: what the effects add over a bright place (a day's
@@ -855,6 +1005,38 @@ bool make_surfaces(UINT width, UINT height) {
         drop(g_state.water_mask);
         lgr.warning("Shaders: no texture for where the water shows: all at the water's level counts as water");
     }
+    if (!g_state.mirrored_reflections && g_state.water_mask && g_state.lightning_reflection && g_state.lightning_vertex &&
+        (FAILED(g_D3DD->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, picture,
+                                     D3DPOOL_DEFAULT, &g_state.water_lightning, nullptr)) ||
+         FAILED(g_state.water_lightning->GetSurfaceLevel(0, &g_state.water_lightning_surface)))) {
+        drop(g_state.water_lightning);
+        lgr.warning("Shaders: no render target for screen-space lightning reflections");
+    }
+    const auto make_mirror = [&](State::MirrorView &view) {
+        const UINT w = std::max(width / 2, 1u), h = std::max(height / 2, 1u);
+        const auto texture = [&](DWORD usage, D3DFORMAT format, auto *&out, auto *&surface) {
+            return SUCCEEDED(g_D3DD->CreateTexture(w, h, 1, usage, format, D3DPOOL_DEFAULT, &out, nullptr)) &&
+                   SUCCEEDED(out->GetSurfaceLevel(0, &surface));
+        };
+        if (!supported(intz, D3DUSAGE_DEPTHSTENCIL) ||
+            !texture(D3DUSAGE_RENDERTARGET, picture, view.color, view.color_surface) ||
+            !texture(D3DUSAGE_DEPTHSTENCIL, intz, view.depth, view.depth_surface) ||
+            !texture(D3DUSAGE_RENDERTARGET, picture, view.emission, view.emission_surface)) {
+            release_mirror(view);
+            lgr.warning("Shaders: no target for a mirrored view");
+        }
+    };
+    if (g_state.mirror_water) make_mirror(g_state.water_mirror);
+    if (g_state.mirror_materials) {
+        for (auto &plane : g_state.material_mirrors) make_mirror(plane.view);
+        if (FAILED(g_D3DD->CreateRenderTarget(mirror_survey_width, mirror_survey_height, D3DFMT_A8R8G8B8,
+                                               D3DMULTISAMPLE_NONE, 0, TRUE, &g_state.mirror_survey, nullptr)) ||
+            FAILED(g_D3DD->CreateQuery(D3DQUERYTYPE_EVENT, &g_state.mirror_survey_ready))) {
+            drop(g_state.mirror_survey);
+            drop(g_state.mirror_survey_ready);
+            lgr.warning("Shaders: no readback target for LabPBR reflection planes");
+        }
+    }
     // The depth the passes read (INTZ: every card of the last 15 years); without it a depth surface of our own.
     if (supported(intz, D3DUSAGE_DEPTHSTENCIL) &&
         SUCCEEDED(g_D3DD->CreateTexture(width, height, 1, D3DUSAGE_DEPTHSTENCIL, intz, D3DPOOL_DEFAULT, &g_state.depth,
@@ -872,7 +1054,9 @@ bool make_surfaces(UINT width, UINT height) {
     for (const auto &target : g_state.pack.targets) {
         // (read smoothly by the passes: a format the card cannot filter would read as nothing)
         D3DFORMAT format = d3d_format(target.format);
-        if (!supported(format, D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_FILTER)) format = D3DFMT_A8R8G8B8;
+        DWORD usage = D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_FILTER;
+        if (g_state.mirror_materials && target.name == "SRefl") usage |= D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING;
+        if (!supported(format, usage)) format = D3DFMT_A8R8G8B8;
         const UINT w = target.width ? UINT(target.width) : std::max(1u, UINT(float(width) * target.scale + 0.5f));
         const UINT h = target.height ? UINT(target.height) : std::max(1u, UINT(float(height) * target.scale + 0.5f));
         IDirect3DTexture9 *texture = nullptr;
@@ -885,6 +1069,13 @@ bool make_surfaces(UINT width, UINT height) {
         }
         g_state.targets.push_back(texture);
         g_state.target_surfaces.push_back(surface);
+        if (g_state.mirror_materials && target.name == "SRefl" &&
+            std::ranges::any_of(g_state.passes, [](const PassCode &pass) { return pass.inputs.mirror_history; }) &&
+            (FAILED(g_D3DD->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT,
+                                          &g_state.mirror_history, nullptr)) ||
+             FAILED(g_state.mirror_history->GetSurfaceLevel(0, &g_state.mirror_history_surface)))) {
+            drop(g_state.mirror_history);
+        }
         // Black at first: a pass that reads what a target kept from the previous frame finds nothing there.
         g_D3DD->SetRenderTarget(0, surface);
         g_D3DD->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
@@ -946,6 +1137,15 @@ bool make_surfaces(UINT width, UINT height) {
         if (g_state.world_depth) bytes += pixels * 4;
         if (g_state.under) bytes += pixels * format_bytes(picture);
         if (g_state.depth_copy) bytes += pixels * 4;
+        if (g_state.water_lightning) bytes += pixels * 8;
+        if (g_state.water_mirror.color) bytes += pixels * 5;
+        if (g_state.mirror_history) {
+            D3DSURFACE_DESC desc{};
+            g_state.mirror_history->GetLevelDesc(0, &desc);
+            bytes += std::size_t(desc.Width) * desc.Height * format_bytes(desc.Format);
+        }
+        for (const auto &plane : g_state.material_mirrors)
+            if (plane.view.color) bytes += pixels * 5;
         if (g_state.overlay) bytes += pixels * 4;
         lgr.notice("Shaders: {}x{}: the pack's textures {:.1f} MB of video memory")(width, height,
                                                                                    double(bytes) / (1024.0 * 1024.0));
@@ -1417,9 +1617,21 @@ void begin_frame() {
     g_state.taken = true;
     g_state.shine_seen.clear();
     g_state.solid_taken = false;
+    g_state.effect_coverage_drawn = false;
     g_state.relief_taken = false;
     g_state.water_mask_drawn = false;
+    g_state.water_lightning_drawn = false;
+    g_state.water_mirror.drawn = false;
+    for (auto &plane : g_state.material_mirrors) {
+        plane.view.drawn = false;
+        plane.sample = nullptr;
+    }
+    g_state.lightning_vertices.clear();
+    g_state.lightning_texture = nullptr;
     g_state.shadow_drawn = false;
+}
+
+void timing_frame_begin() {
     if (g_timing && !g_timing_state.broken) {
         auto &t = g_timing_state;
         t.now = (t.now + 1) % timing_sets;
@@ -1446,21 +1658,24 @@ void begin_frame() {
 }
 
 void time_begin(Part part) {
-    if (!g_timing || g_timing_state.broken || !g_state.taken) return;
+    if (!g_timing || g_timing_state.broken) return;
     TimingSet &set = g_timing_state.sets[g_timing_state.now];
     if (!set.issued || !set.begin[int(part)]) return;
+    if (part == Part::World) set.world_draw_setups = 0;
+    set.started[int(part)] = std::chrono::steady_clock::now();
     set.begin[int(part)]->Issue(D3DISSUE_END);
 }
 
 void time_end(Part part) {
-    if (!g_timing || g_timing_state.broken || !g_state.taken) return;
+    if (!g_timing || g_timing_state.broken) return;
     TimingSet &set = g_timing_state.sets[g_timing_state.now];
     if (!set.issued || !set.end[int(part)]) return;
     set.end[int(part)]->Issue(D3DISSUE_END);
     set.used[int(part)] = true;
+    set.submit_ms[int(part)] = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - set.started[int(part)]).count();
 }
 
-namespace {
 // The frame's last timestamps, then the oldest set's (issued some frames ago) into the sums; every 120 frames the
 // averages into test.log.
 void timing_frame_end() {
@@ -1487,25 +1702,36 @@ void timing_frame_end() {
         if (old.begin[i]->GetData(&a, sizeof(a), 0) != S_OK || old.end[i]->GetData(&b, sizeof(b), 0) != S_OK || b < a)
             continue;
         t.sums[i] += double(b - a) * 1000.0 / double(frequency);
+        t.submit_ms[i] += old.submit_ms[i];
         t.counts[i] += 1;
+        if (i == int(Part::World)) t.world_draw_setups += old.world_draw_setups;
     }
     if (t.frames == 0) t.started = timeGetTime();
     if (++t.frames < 120) return;
-    std::string line;
-    for (int i = timing_parts - 1; i >= 0; --i)
-        if (t.counts[i]) line += std::format("{} {:.2f}, ", part_name(i), t.sums[i] / t.counts[i]);
+    std::string line, submission;
+    for (int i = timing_parts - 1; i >= 0; --i) {
+        if (!t.counts[i]) continue;
+        line += std::format("{} {:.2f}, ", part_name(i), t.sums[i] / t.counts[i]);
+        if (!submission.empty()) submission += ", ";
+        submission += std::format("{} {:.2f}", part_name(i), t.submit_ms[i] / t.counts[i]);
+    }
     const double wall = double(timeGetTime() - t.started) / double(t.frames - 1);
     lgr.notice("Shaders: the card's ms a frame over {} frames: {}a frame every {:.1f} ms; lights at most {} ({} seen), "
                "{} frames had more than kept; water parts at most {}")(t.frames, line, wall, t.lights_most, t.lights_seen_most,
                                                          t.lights_full, t.water_parts_most);
+    lgr.notice("Shaders: CPU submission ms a frame over {} frames: {}")(t.frames, submission);
+    if (const int count = t.counts[int(Part::World)]; count != 0)
+        lgr.notice("Shaders: world submission {:.2f} ms wall time and {:.1f} draw setups per frame over {} frames")(
+                t.submit_ms[int(Part::World)] / count, double(t.world_draw_setups) / count, count);
+    t.world_draw_setups = 0;
     t.water_parts_most = 0;
     t.lights_most = t.lights_seen_most = 0;
     t.lights_full = 0;
     std::fill(std::begin(t.sums), std::end(t.sums), 0.0);
+    std::fill(std::begin(t.submit_ms), std::end(t.submit_ms), 0.0);
     std::fill(std::begin(t.counts), std::end(t.counts), 0);
     t.frames = 0;
 }
-}  // namespace
 
 // The map light's view over what the camera sees (ShaderShadow::fit), into the shadow map's depth. The engine then
 // draws what casts shadows with its own code (the fixed pipeline: only the view and the projection are other).
@@ -1715,13 +1941,14 @@ void bind_maps() {
             const std::wstring picture = picture_name(texture);
             State::Seen now;
             now.picture = !picture.empty() && !picture.ends_with(L"_gloss");
+            now.back = now.picture && picture.ends_with(L"_back");
             if (now.picture) {
                 if (const auto kept = g_state.maps.find(picture); kept != g_state.maps.end()) now.maps = &kept->second;
-                else if (g_state.maps_spent < std::chrono::milliseconds(4) || picture.ends_with(L"_back")) {
+                else if (g_state.maps_spent < std::chrono::milliseconds(4) || now.back) {
                     const auto from = std::chrono::steady_clock::now();
                     std::array<IDirect3DTexture9 *, 4> read{};
                     static const wchar_t *const suffixes[] = {L"_n", L"_s", L"_e", L"_e_s"};
-                    if (picture.ends_with(L"_back")) {
+                    if (now.back) {
                         read[2] = pack_map(picture, suffixes[2]);
                     } else {
                         for (int i = 0; i < 4; ++i) read[i] = pack_map(picture, suffixes[i]);
@@ -1754,12 +1981,11 @@ void bind_maps() {
             }
             continue;
         }
-        const bool is_back = seen->second.picture && picture_name(texture).ends_with(L"_back");
-        if (seen->second.picture && !is_back && !own) {
+        if (seen->second.picture && !seen->second.back && !own) {
             own = texture;
             own_stage = stage;
             found = seen->second.maps;
-        } else if (is_back) {
+        } else if (seen->second.back) {
             back = seen->second.maps;
             back_stage = stage;
             if (stage > 0 && stage_reads(stage - 1)) {
@@ -1770,46 +1996,52 @@ void bind_maps() {
             }
         }
     }
-    D3DXVECTOR4 has{0, 0, 0, 0};
-    for (int i = 0; i < 4; ++i) {
-        IDirect3DTexture9 *map = found ? (*found)[i] : nullptr;
-        g_D3DD->SetTexture(9 + i, map);
-        (&has.x)[i] = map ? 1.0f : 0.0f;
+    IDirect3DTexture9 *back_e = back ? (*back)[2] : nullptr;
+    std::array<IDirect3DBaseTexture9 *, 7> textures{nullptr, nullptr, nullptr, nullptr, own, back_e, back_mask};
+    if (found) std::copy(found->begin(), found->end(), textures.begin());
+    for (DWORD i = 0; i < textures.size(); ++i) {
+        auto *&bound = g_state.world_map_textures[i];
+        if (bound != textures[i] && SUCCEEDED(g_D3DD->SetTexture(9 + i, textures[i]))) bound = textures[i];
     }
-    g_D3DD->SetPixelShaderConstantF(139, &has.x, 1);
-    g_D3DD->SetTexture(13, own);
+
     // Material maps must use the picture's edge addressing, including clamped TerTop cutouts.
-    for (const auto state : {D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV}) {
+    constexpr D3DSAMPLERSTATETYPE address_states[] = {D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV};
+    for (std::size_t axis = 0; axis < std::size(address_states); ++axis) {
+        const auto state = address_states[axis];
         DWORD address = D3DTADDRESS_WRAP;
         g_D3DD->GetSamplerState(own_stage, state, &address);
-        for (DWORD slot = 9; slot <= 13; ++slot) g_D3DD->SetSamplerState(slot, state, address);
+        auto &bound = g_state.world_map_address[axis];
+        if (bound == address) continue;
+        bool applied = true;
+        for (DWORD slot = 9; slot <= 13; ++slot)
+            if (FAILED(g_D3DD->SetSamplerState(slot, state, address))) applied = false;
+        bound = applied ? address : 0;
     }
-    DWORD zwrite = TRUE, src = D3DBLEND_ONE, dst = D3DBLEND_ZERO;
-    g_D3DD->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite);
-    g_D3DD->GetRenderState(D3DRS_SRCBLEND, &src);
-    g_D3DD->GetRenderState(D3DRS_DESTBLEND, &dst);
-    const bool terrain_layer = g_state.world_land && !zwrite;
-    const bool extra_pass = terrain_layer && ((src == D3DBLEND_ZERO && dst == D3DBLEND_SRCCOLOR) ||
-                                              (src == D3DBLEND_ONE && dst == D3DBLEND_ONE));
+    DWORD zwrite = TRUE;
+    if (g_state.world_land) g_D3DD->GetRenderState(D3DRS_ZWRITEENABLE, &zwrite);
+    const bool terrain_layer = !zwrite;
+    bool extra_pass = false;
     float opacity = 1.0f;
-    DWORD alpha_op = D3DTOP_DISABLE, alpha1 = 0, alpha2 = 0;
-    g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAOP, &alpha_op);
-    g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAARG1, &alpha1);
-    g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAARG2, &alpha2);
-    if (terrain_layer && alpha_op == D3DTOP_MODULATE &&
-        ((alpha1 & D3DTA_SELECTMASK) == D3DTA_TFACTOR || (alpha2 & D3DTA_SELECTMASK) == D3DTA_TFACTOR)) {
-        DWORD factor = 0xffffffff;
-        g_D3DD->GetRenderState(D3DRS_TEXTUREFACTOR, &factor);
-        opacity = float(factor >> 24) / 255.0f;
+    if (terrain_layer) {
+        DWORD src = D3DBLEND_ONE, dst = D3DBLEND_ZERO;
+        g_D3DD->GetRenderState(D3DRS_SRCBLEND, &src);
+        g_D3DD->GetRenderState(D3DRS_DESTBLEND, &dst);
+        extra_pass = (src == D3DBLEND_ZERO && dst == D3DBLEND_SRCCOLOR) ||
+                     (src == D3DBLEND_ONE && dst == D3DBLEND_ONE);
+        DWORD alpha_op = D3DTOP_DISABLE;
+        g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAOP, &alpha_op);
+        if (alpha_op == D3DTOP_MODULATE) {
+            DWORD alpha1 = 0, alpha2 = 0;
+            g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAARG1, &alpha1);
+            g_D3DD->GetTextureStageState(own_stage, D3DTSS_ALPHAARG2, &alpha2);
+            if ((alpha1 & D3DTA_SELECTMASK) == D3DTA_TFACTOR || (alpha2 & D3DTA_SELECTMASK) == D3DTA_TFACTOR) {
+                DWORD factor = 0xffffffff;
+                g_D3DD->GetRenderState(D3DRS_TEXTUREFACTOR, &factor);
+                opacity = float(factor >> 24) / 255.0f;
+            }
+        }
     }
-    const D3DXVECTOR4 picture{own ? 1.0f : 0.0f, terrain_layer ? 1.0f : 0.0f,
-                              extra_pass ? 1.0f : 0.0f, opacity};
-    g_D3DD->SetPixelShaderConstantF(140, &picture.x, 1);
-    IDirect3DTexture9 *back_e = back ? (*back)[2] : nullptr;
-    g_D3DD->SetTexture(14, back_e);
-    g_D3DD->SetTexture(15, back_mask);
-    const D3DXVECTOR4 back_maps{back_e ? 1.0f : 0.0f, back_e && back_mask ? 1.0f : 0.0f, 0, 0};
-    g_D3DD->SetPixelShaderConstantF(141, &back_maps.x, 1);
+
     D3DXMATRIX back_transform;
     D3DXMatrixIdentity(&back_transform);
     DWORD transform_flags = D3DTTFF_DISABLE;
@@ -1818,10 +2050,17 @@ void bind_maps() {
         if (transform_flags & D3DTTFF_COUNT2)
             g_D3DD->GetTransform(D3DTRANSFORMSTATETYPE(D3DTS_TEXTURE0 + back_stage), &back_transform);
     }
-    const D3DXVECTOR4 back_uv0{back_transform._11, back_transform._21, back_transform._31, 0};
-    const D3DXVECTOR4 back_uv1{back_transform._12, back_transform._22, back_transform._32, 0};
-    g_D3DD->SetPixelShaderConstantF(142, &back_uv0.x, 1);
-    g_D3DD->SetPixelShaderConstantF(143, &back_uv1.x, 1);
+    const std::array<D3DXVECTOR4, 5> constants{{
+            {float(textures[0] != nullptr), float(textures[1] != nullptr),
+             float(textures[2] != nullptr), float(textures[3] != nullptr)},
+            {float(own != nullptr), float(terrain_layer), float(extra_pass), opacity},
+            {float(back_e != nullptr), float(back_e && back_mask), 0, 0},
+            {back_transform._11, back_transform._21, back_transform._31, 0},
+            {back_transform._12, back_transform._22, back_transform._32, 0},
+    }};
+    if (g_state.world_map_constants != constants &&
+        SUCCEEDED(g_D3DD->SetPixelShaderConstantF(139, &constants.front().x, UINT(constants.size()))))
+        g_state.world_map_constants = constants;
 }
 
 // Before a draw of the world pass (g_WorldDrawHook): the game has set the draw's states and textures for its fixed
@@ -1829,6 +2068,7 @@ void bind_maps() {
 // by the pixel wrapper, since target alpha channels contain unrelated material data. The game's clip
 // plane (a robot's chassis by halves) is moved into the shader's space, where a vertex shader's planes are.
 void world_hook(bool visible) {
+    if (g_timing && !g_timing_state.broken) ++g_timing_state.sets[g_timing_state.now].world_draw_setups;
     DWORD format = 0;
     g_D3DD->GetFVF(&format);
     IDirect3DVertexShader9 *vertex = world_vertex(format);
@@ -1836,7 +2076,8 @@ void world_hook(bool visible) {
     g_D3DD->SetPixelShader(vertex ? g_state.world : nullptr);
     D3DXMATRIX world;
     g_D3DD->GetTransform(D3DTS_WORLD, &world);
-    g_D3DD->SetVertexShaderConstantF(0, &world._11, 4);
+    if (g_state.world_transform != world && SUCCEEDED(g_D3DD->SetVertexShaderConstantF(0, &world._11, 4)))
+        g_state.world_transform = world;
     // Where this draw's vertices were a frame ago: the same draw of the same thing then (a thing not drawn then,
     // and the land: where they are).
     const D3DXMATRIX *before = &world;
@@ -1846,7 +2087,8 @@ void world_hook(bool visible) {
             before = &found->second;
         g_state.world_now[key] = world;
     }
-    g_D3DD->SetVertexShaderConstantF(8, &before->_11, 4);
+    if (g_state.world_transform_before != *before && SUCCEEDED(g_D3DD->SetVertexShaderConstantF(8, &before->_11, 4)))
+        g_state.world_transform_before = *before;
     const bool material_visible = visible || g_state.world_land;
     if (g_state.world_maps && material_visible && vertex) bind_maps();
     g_state.overlay_material.clear();
@@ -1914,6 +2156,12 @@ void forget_pack_maps() {
     g_state.atlas_maps.clear();
     g_state.shine_of.clear();
     g_state.shine_seen.clear();
+    for (auto &[picture, material] : g_state.reflection_maps) {
+        drop(material.shine);
+        drop(material.emission);
+    }
+    g_state.reflection_maps.clear();
+    g_state.reflection_maps_seen.clear();
 }
 
 bool world_begin() {
@@ -1957,6 +2205,9 @@ bool world_begin() {
     // The packs' maps: tiled as the textures are, smooth, with their small copies far off.
     if (g_state.world_maps) {
         for (int i = 9; i <= 15; ++i) sampler(i, nullptr, false, false);
+        g_state.world_map_textures.fill(nullptr);
+        g_state.world_map_address.fill(D3DTADDRESS_WRAP);
+        g_state.world_map_constants.reset();
         set(139, {0, 0, 0, 0});
         set(140, {0, 0, 0, 0});
         set(141, {0, 0, 0, 0});
@@ -1964,6 +2215,9 @@ bool world_begin() {
         g_state.atlas_maps.clear();
         g_state.maps_spent = {};
     }
+    g_state.world_transform.reset();
+    g_state.world_transform_before.reset();
+    g_state.world_material_constant.reset();
     world_material(0, nullptr);
     g_state.world_plane_set = false;
     g_state.world_write = 0x100;  // (none set yet)
@@ -1977,7 +2231,8 @@ void world_material(int material, const void *who) {
     g_state.world_index = 0;
     g_state.world_land = material == int(ShaderPacks::Material::Land);
     const D3DXVECTOR4 info{float(material), g_state.land ? 1.0f : 0.0f, 0, 0};
-    g_D3DD->SetPixelShaderConstantF(137, &info.x, 1);
+    if (g_state.world_material_constant != info && SUCCEEDED(g_D3DD->SetPixelShaderConstantF(137, &info.x, 1)))
+        g_state.world_material_constant = info;
 }
 
 // The game's fixed pipeline and the picture again.
@@ -2007,8 +2262,9 @@ bool shadow_keeps(float x, float y, float z, float radius) {
 
 bool world_keeps(float x, float y, float z, float radius) {
     if (!g_MatrixMap) return true;
-    // Its radius in the screen's pixels at least this: smaller, the lights' half size pass reads a pixel or two of it.
-    constexpr float least = 4.0f;
+    // Small scenery still draws in the main scene. Skip its extra material draw when the half-size lighting
+    // pass would see a radius of fewer than four samples.
+    constexpr float least = 8.0f;
     const auto &camera = g_MatrixMap->m_Camera;
     const D3DXMATRIX &view = camera.GetViewMatrix(), &proj = camera.GetProjMatrix();
     const float depth = x * view._13 + y * view._23 + z * view._33 + view._43;
@@ -2228,6 +2484,14 @@ namespace {
 // facing: the effect is turned to the camera (sprites, smoke, fire, beams, booms); false: laid in the world (the light
 // spots on the land, the capture spots, the rings on the ground and the water).
 void effect_hook(bool facing) {
+    DWORD dest = 0;
+    if (g_state.effect_coverage_drawn) {
+        g_D3DD->GetRenderState(D3DRS_DESTBLEND, &dest);
+        const bool over = dest == D3DBLEND_INVSRCALPHA;
+        g_D3DD->SetRenderState(D3DRS_SRCBLENDALPHA, over ? D3DBLEND_ONE : D3DBLEND_ZERO);
+        g_D3DD->SetRenderState(D3DRS_DESTBLENDALPHA, over ? D3DBLEND_INVSRCALPHA : D3DBLEND_ONE);
+    }
+    if (!g_state.effects_profile) return;
     IDirect3DVertexShader9 *vertex = nullptr;
     g_D3DD->GetVertexShader(&vertex);
     if (vertex) {
@@ -2317,12 +2581,12 @@ void effect_hook(bool facing) {
         }
     }
     if (shader) {
-        DWORD format = 0, factor = 0, blend = FALSE, source = 0, dest = 0;
+        DWORD format = 0, factor = 0, blend = FALSE, source = 0;
         g_D3DD->GetFVF(&format);
         g_D3DD->GetRenderState(D3DRS_TEXTUREFACTOR, &factor);
         g_D3DD->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
         g_D3DD->GetRenderState(D3DRS_SRCBLEND, &source);
-        g_D3DD->GetRenderState(D3DRS_DESTBLEND, &dest);
+        if (!g_state.effect_coverage_drawn) g_D3DD->GetRenderState(D3DRS_DESTBLEND, &dest);
         const D3DXVECTOR4 tfactor = color(factor, float((factor >> 24) & 0xff) / 255.0f);
         g_D3DD->SetPixelShaderConstantF(0, &tfactor.x, 1);
         // What Faded scales: the alpha where the game lays it by its alpha, the colour (and the alpha) where it adds
@@ -2340,19 +2604,26 @@ void effect_hook(bool facing) {
 }  // namespace
 
 void effects_begin() {
-    if (!g_state.taken || !g_state.effects_profile || !g_MatrixMap) return;
-    g_state.saved->Capture();
-    const bool depth = copy_depth();
-    g_state.saved->Apply();
-    view_constants(*g_MatrixMap);
-    sampler(14, depth ? static_cast<IDirect3DBaseTexture9 *>(g_state.depth_copy) : g_state.white, true, true);
-    sampler(15, g_state.solid_taken ? static_cast<IDirect3DBaseTexture9 *>(g_state.solid) : g_state.white, true, false);
-    // Where on the screen a pixel of an effect is: the camera's projection of its place in the camera's space, as the
-    // eighth stage's coordinates (no stage of the game's uses it).
-    const D3DXMATRIX &proj = g_MatrixMap->m_Camera.GetProjMatrix();
-    g_D3DD->SetTransform(D3DTS_TEXTURE7, &proj);
-    g_D3DD->SetTextureStageState(7, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEPOSITION | 7);
-    g_D3DD->SetTextureStageState(7, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT4);
+    if (!g_state.taken || !g_MatrixMap || (!g_state.effects_profile && !g_state.effect_coverage_drawn)) return;
+    if (g_state.effects_profile) {
+        g_state.saved->Capture();
+        const bool depth = copy_depth();
+        g_state.saved->Apply();
+        view_constants(*g_MatrixMap);
+        sampler(14, depth ? static_cast<IDirect3DBaseTexture9 *>(g_state.depth_copy) : g_state.white, true, true);
+        sampler(15, g_state.solid_taken ? static_cast<IDirect3DBaseTexture9 *>(g_state.solid) : g_state.white, true, false);
+        // Use the last fixed-function texture coordinate for the effect's projected position.
+        const D3DXMATRIX &proj = g_MatrixMap->m_Camera.GetProjMatrix();
+        g_D3DD->SetTransform(D3DTS_TEXTURE7, &proj);
+        g_D3DD->SetTextureStageState(7, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEPOSITION | 7);
+        g_D3DD->SetTextureStageState(7, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT4);
+    }
+    if (g_state.effect_coverage_drawn) {
+        g_D3DD->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+        g_D3DD->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+        g_D3DD->SetRenderState(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+        g_D3DD->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+    }
     g_state.effects_drawing = true;
     g_WorldDrawHook = effect_hook;
 }
@@ -2361,11 +2632,448 @@ void effects_end() {
     if (!g_state.effects_drawing) return;
     g_state.effects_drawing = false;
     g_WorldDrawHook = nullptr;
+    if (g_state.effect_coverage_drawn) {
+        g_D3DD->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+        // Keep the coverage when the world-space UI marks and propellers are drawn.
+        g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 7);
+    }
+    if (!g_state.effects_profile) return;
     g_D3DD->SetPixelShader(nullptr);
     g_D3DD->SetTexture(14, nullptr);
     g_D3DD->SetTexture(15, nullptr);
     g_D3DD->SetTextureStageState(7, D3DTSS_TEXCOORDINDEX, 7);
     g_D3DD->SetTextureStageState(7, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+}
+
+void reflect_lightning(const CBillboardLine *lines, int count, CTextureManaged *texture) {
+    if (!g_state.taken || !g_state.water_mask_drawn ||
+        (!g_state.water_lightning_surface && !g_state.water_mirror.color_surface) || !texture)
+        return;
+    D3DXVECTOR3 eye = g_MatrixMap->m_Camera.GetFrustumCenter();
+    if (eye.z <= WATER_LEVEL)
+        return;
+    if (g_state.mirrored_reflections) eye.z = 2 * WATER_LEVEL - eye.z;
+    // Both lightning variants share the same beam texture.
+    g_state.lightning_texture = texture;
+    for (int i = 0; i < count; ++i) {
+        SBillboardVertex quad[4];
+        lines[i].UpdateVBSlot(quad, eye);
+        if (std::ranges::all_of(quad, [](const auto &vertex) { return vertex.p.z <= WATER_LEVEL; }))
+            continue;
+        for (const int index : {0, 1, 2, 2, 1, 3})
+            g_state.lightning_vertices.push_back(quad[index]);
+    }
+}
+
+namespace {
+
+void reflection_stage_texture(int stage, IDirect3DTexture9 *texture) {
+    g_D3DD->SetTexture(stage, texture);
+    g_D3DD->SetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, 0);
+    g_D3DD->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    g_D3DD->SetTextureStageState(stage, D3DTSS_RESULTARG, D3DTA_CURRENT);
+}
+
+CVectorObject::ReflectionStages planar_material_stages(int pass) {
+    if (pass != 0) return {};
+    const int stages = int(std::min({g_D3DDCaps.MaxTextureBlendStages, g_D3DDCaps.MaxSimultaneousTextures, DWORD(8)}));
+    int next = 0;
+    DWORD op = 0;
+    for (; next < stages; ++next) {
+        g_D3DD->GetTextureStageState(next, D3DTSS_COLOROP, &op);
+        if (op == D3DTOP_DISABLE) break;
+    }
+    if (next == 0 || next >= stages) return {};
+    State::ReflectionMaterial material;
+    for (int i = 0; i < next; ++i) {
+        if (!stage_reads(i)) continue;
+        IDirect3DBaseTexture9 *texture = nullptr;
+        g_D3DD->GetTexture(i, &texture);
+        if (!texture) continue;
+        texture->Release();
+        auto [seen, new_texture] = g_state.reflection_maps_seen.try_emplace(texture);
+        if (new_texture) {
+            const auto picture = picture_name(texture);
+            if (!picture.empty() && !picture.ends_with(L"_gloss")) {
+                if (auto found = g_state.maps.find(picture); found != g_state.maps.end()) {
+                    if (g_state.reflection_metal) seen->second.shine = found->second[1];
+                    if (g_state.reflection_glow) seen->second.emission = found->second[2];
+                }
+                else {
+                    auto [maps, inserted] = g_state.reflection_maps.try_emplace(picture);
+                    if (inserted) {
+                        if (g_state.reflection_metal) maps->second.shine = pack_map(picture, L"_s");
+                        if (g_state.reflection_glow) maps->second.emission = pack_map(picture, L"_e");
+                    }
+                    seen->second = maps->second;
+                }
+            }
+        }
+        if (!material.shine) material.shine = seen->second.shine;
+        if (!material.emission) material.emission = seen->second.emission;
+        if (material.emission && (material.shine || !g_state.reflection_metal)) break;
+    }
+    if (!material.emission && !material.shine) return {};
+    CVectorObject::ReflectionStages result{next};
+    DWORD alpha_test = FALSE, alpha_blend = FALSE;
+    g_D3DD->GetRenderState(D3DRS_ALPHATESTENABLE, &alpha_test);
+    g_D3DD->GetRenderState(D3DRS_ALPHABLENDENABLE, &alpha_blend);
+    if (material.shine && !alpha_test && !alpha_blend && next + int(material.emission != nullptr) < stages) {
+        // DOTPRODUCT3 replicates the signed green channel of _s at half scale to all channels.
+        // Retain its alpha for the metal tag and let the next stage supply the RGB emission.
+        reflection_stage_texture(next, material.shine);
+        g_D3DD->SetTextureStageState(next, D3DTSS_CONSTANT, D3DCOLOR_ARGB(0, 128, 191, 128));
+        SetColorOp(next, D3DTOP_DOTPRODUCT3, D3DTA_TEXTURE, D3DTA_CONSTANT);
+        SetAlphaOp(next, D3DTOP_DOTPRODUCT3, D3DTA_TEXTURE, D3DTA_CONSTANT);
+        ++next;
+        ++result.count;
+        result.channels = D3DCOLORWRITEENABLE_ALPHA;
+    }
+    if (material.emission) {
+        reflection_stage_texture(next, material.emission);
+        // Match the world shader's _e.rgb * _e.a so transparent RGB cannot light up opaque metal.
+        SetColorOp(next, D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTA_TEXTURE | D3DTA_ALPHAREPLICATE);
+        SetAlphaOpSelect(next, D3DTA_CURRENT);
+        ++result.count;
+        result.channels |= D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE;
+    }
+    return result;
+}
+
+void draw_reflection_bolts(const D3DXMATRIX &projection, bool planar) {
+    if (g_state.lightning_vertices.empty() || !g_state.lightning_vertex || !g_state.lightning_reflection)
+        return;
+    if (!planar) {
+        D3DXVECTOR4 bounds{1, 1, 0, 0};
+        for (const auto &vertex : g_state.lightning_vertices) {
+            D3DXVECTOR4 clip;
+            D3DXVec3Transform(&clip, &vertex.p, &projection);
+            if (clip.w <= 0.001f) {
+                bounds = {0, 0, 1, 1};  // A triangle may cross the near plane.
+                break;
+            }
+            const float u = 0.5f + 0.5f * clip.x / clip.w;
+            const float v = 0.5f - 0.5f * clip.y / clip.w;
+            bounds.x = std::min(bounds.x, u);
+            bounds.y = std::min(bounds.y, v);
+            bounds.z = std::max(bounds.z, u);
+            bounds.w = std::max(bounds.w, v);
+        }
+        if (bounds.z <= 0 || bounds.w <= 0 || bounds.x >= 1 || bounds.y >= 1) return;
+        const float dx = 1.0f / float(g_state.width), dy = 1.0f / float(g_state.height);
+        g_state.bolt_bounds = {std::max(0.0f, bounds.x - dx), std::max(0.0f, bounds.y - dy),
+                               std::min(1.0f, bounds.z + dx), std::min(1.0f, bounds.w + dy)};
+    }
+    g_D3DD->SetVertexShader(g_state.lightning_vertex);
+    g_D3DD->SetPixelShader(g_state.lightning_reflection);
+    g_D3DD->SetFVF(BILLBOARD_FVF);
+    g_D3DD->SetVertexShaderConstantF(0, &projection._11, 4);
+    for (const auto &[state, value] : std::initializer_list<std::pair<D3DRENDERSTATETYPE, DWORD>>{
+             {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZFUNC, D3DCMP_LESSEQUAL}, {D3DRS_ZWRITEENABLE, FALSE},
+             {D3DRS_STENCILENABLE, FALSE},
+             {D3DRS_LIGHTING, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE},
+             {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_ALPHABLENDENABLE, TRUE}, {D3DRS_BLENDOP, D3DBLENDOP_ADD},
+             {D3DRS_SRCBLEND, D3DBLEND_ONE}, {D3DRS_DESTBLEND, D3DBLEND_ONE}, {D3DRS_COLORWRITEENABLE, 0xfu},
+             {D3DRS_SEPARATEALPHABLENDENABLE, TRUE}, {D3DRS_SRCBLENDALPHA, D3DBLEND_ONE},
+             {D3DRS_DESTBLENDALPHA, D3DBLEND_ONE}, {D3DRS_BLENDOPALPHA, D3DBLENDOP_MAX},
+             {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_CLIPPLANEENABLE, 0}}) {
+        g_D3DD->SetRenderState(state, value);
+    }
+    sampler(0, g_state.lightning_texture->Tex(), true, false);
+    const D3DXVECTOR4 params{WATER_LEVEL, float(planar), 0, 0};
+    g_D3DD->SetPixelShaderConstantF(0, &params.x, 1);
+    g_state.water_lightning_drawn = SUCCEEDED(
+            g_D3DD->DrawPrimitiveUP(D3DPT_TRIANGLELIST, UINT(g_state.lightning_vertices.size() / 3),
+                                   g_state.lightning_vertices.data(), sizeof(SBillboardVertex)));
+}
+
+// Mark texels covered by opaque geometry, retaining the native water's sky in the rest of the texture.
+bool mark_reflection_coverage() {
+    g_D3DD->SetVertexShader(nullptr);
+    g_D3DD->SetPixelShader(nullptr);
+    g_D3DD->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    for (const auto &[state, value] : std::initializer_list<std::pair<D3DRENDERSTATETYPE, DWORD>>{
+             {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZFUNC, D3DCMP_GREATER}, {D3DRS_ZWRITEENABLE, FALSE},
+             {D3DRS_STENCILENABLE, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_ALPHABLENDENABLE, FALSE},
+             {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_CLIPPLANEENABLE, 0},
+             {D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALPHA}})
+        g_D3DD->SetRenderState(state, value);
+    SetColorOpSelect(0, D3DTA_DIFFUSE);
+    SetAlphaOpSelect(0, D3DTA_DIFFUSE);
+    SetColorOpDisable(1);
+    D3DVIEWPORT9 vp{};
+    g_D3DD->GetViewport(&vp);
+    struct Corner { float x, y, z, w; DWORD color; };
+    const float w = float(vp.Width) - 0.5f, h = float(vp.Height) - 0.5f;
+    const Corner points[] = {{-0.5f, h, 1, 1, ~0u}, {-0.5f, -0.5f, 1, 1, ~0u},
+                             {w, h, 1, 1, ~0u}, {w, -0.5f, 1, 1, ~0u}};
+    return SUCCEEDED(g_D3DD->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, points, sizeof(Corner)));
+}
+
+}  // namespace
+
+bool begin_reflection_materials() {
+    auto &view = *g_state.drawing_mirror;
+    view.emission_ready =
+            SUCCEEDED(g_D3DD->SetRenderTarget(0, view.emission_surface)) &&
+            SUCCEEDED(g_D3DD->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1, 0));
+    if (!view.emission_ready || (!g_state.reflection_glow && !g_state.reflection_metal))
+        return false;
+    g_state.reflection_maps_seen.clear();
+    CVectorObject::m_SetupReflectionStages = planar_material_stages;
+    g_D3DD->SetRenderState(D3DRS_ZFUNC, D3DCMP_EQUAL);
+    g_D3DD->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    return true;
+}
+
+bool reflection_keeps(const D3DXVECTOR3 &p, float radius) {
+    const auto &m = g_state.reflection_frustum;
+    const D3DXVECTOR4 w{m._14, m._24, m._34, m._44};
+    for (const D3DXVECTOR4 &axis : {D3DXVECTOR4{m._11, m._21, m._31, m._41},
+                                   D3DXVECTOR4{m._12, m._22, m._32, m._42}}) {
+        for (float sign : {-1.0f, 1.0f}) {
+            const auto plane = w + axis * sign;
+            const D3DXVECTOR3 normal{plane.x, plane.y, plane.z};
+            if (D3DXVec3Dot(&normal, &p) + plane.w < -radius * D3DXVec3Length(&normal)) return false;
+        }
+    }
+    return p.z + radius > g_state.reflection_clip_z &&
+           p.x * w.x + p.y * w.y + p.z * w.z + w.w <= MAX_VIEW_DISTANCE + radius;
+}
+
+namespace {
+
+float fallback_material_mirror_level(CMatrixMap &map) {
+    const auto &camera = map.m_Camera;
+    const auto eye = camera.GetFrustumCenter();
+    // Sample the floor near the point of interest. Three agreeing hits keep posts and units from setting its height.
+    const int x = g_state.width / 2, y = g_state.height / 2;
+    const int dx = std::max(x / 8, 1), dy = std::max(y / 8, 1);
+    std::array<float, 5> heights{eye.z, eye.z, eye.z, eye.z, eye.z};
+    std::size_t count = 0;
+    for (const CPoint &pixel : {CPoint(x, y), CPoint(x - dx, y), CPoint(x + dx, y),
+                                CPoint(x, y - dy), CPoint(x, y + dy)}) {
+        D3DXVECTOR3 dir, hit;
+        camera.CalcPickVector(pixel, dir);
+        if (dir.z < 0 && map.Trace(&hit, eye, eye + dir * MAX_VIEW_DISTANCE, TRACE_LANDSCAPE | TRACE_OBJECT, nullptr) &&
+            hit.z > WATER_LEVEL + 2.0f && hit.z < eye.z - 1.0f)
+            heights[count++] = hit.z;
+    }
+    std::sort(heights.begin(), heights.end());
+    for (std::size_t i = 1; i + 1 < count; ++i) {
+        if (heights[i + 1] - heights[i - 1] < 2.0f)
+            return heights[i];
+    }
+    return WATER_LEVEL;
+}
+
+constexpr unsigned mirror_hold_surveys = 5, mirror_replace_surveys = 7, mirror_absent_surveys = 12;
+
+void update_material_mirrors(std::array<std::optional<float>, 2> candidates) {
+    auto &planes = g_state.material_mirrors;
+    std::array<bool, 2> retained{};
+    const auto select = [&](State::MaterialMirror &plane, float level) {
+        plane.active = true;
+        plane.level = level;
+        plane.replacement.reset();
+        plane.missed = 0;
+        plane.absent = 0;
+        g_state.mirror_history_ready = false;
+        if (g_timing)
+            lgr.notice("Shaders: LabPBR mirror {} selected at height {:.2f}")(&plane - planes.data() + 1, level);
+    };
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+        auto &plane = planes[i];
+        if (!plane.active) continue;
+        const auto same = std::ranges::find_if(candidates, [&](const auto &height) {
+            return height && std::abs(*height - plane.level) <= 1.0f;
+        });
+        if (same != candidates.end()) {
+            plane.missed = 0;
+            plane.absent = 0;
+            plane.replacement.reset();
+            retained[i] = true;
+            same->reset();
+        }
+    }
+    for (auto &candidate : candidates) {
+        if (!candidate) continue;
+        const auto slot = std::ranges::find_if(planes, [&](const auto &plane) {
+            return !plane.active && (plane.view.color_surface ||
+                   (g_state.water_mirror.color_surface && *candidate == WATER_LEVEL));
+        });
+        if (slot == planes.end()) break;
+        select(*slot, *candidate);
+        retained[slot - planes.begin()] = true;
+        candidate.reset();
+    }
+    // A replacement must persist. A different challenger or a brief occlusion keeps the current plane.
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+        auto &plane = planes[i];
+        if (!plane.active || retained[i]) continue;
+        const auto next = std::ranges::find_if(candidates, [](const auto &height) { return height.has_value(); });
+        const auto replacement = next != candidates.end() ? *next : std::nullopt;
+        if (next != candidates.end()) next->reset();
+        // A sparse survey can briefly miss a floor. Give it longer to return when no other floor needs the slot.
+        if (!replacement) {
+            plane.replacement.reset();
+            plane.missed = 0;
+            if (plane.absent < mirror_absent_surveys) ++plane.absent;
+            if (plane.absent >= mirror_absent_surveys && plane.weight <= 0) plane.active = false;
+            continue;
+        }
+        plane.absent = 0;
+        if (!plane.replacement || std::abs(*replacement - *plane.replacement) > 1.0f) {
+            plane.missed = 0;
+            plane.replacement = replacement;
+        }
+        if (!plane.view.color_surface && !(g_state.water_mirror.color_surface && *replacement == WATER_LEVEL))
+            continue;
+        if (plane.missed < mirror_replace_surveys) ++plane.missed;
+        if (plane.missed >= mirror_replace_surveys && plane.weight <= 0)
+            select(plane, *replacement);
+    }
+}
+
+void read_material_mirror_survey(CMatrixMap &map) {
+    if (!g_state.mirror_survey) {
+        update_material_mirrors({fallback_material_mirror_level(map), std::nullopt});
+        return;
+    }
+    if (!g_state.mirror_survey_pending) return;
+    const HRESULT ready = g_state.mirror_survey_ready->GetData(nullptr, 0, 0);
+    if (ready == S_FALSE) return;
+    g_state.mirror_survey_pending = false;
+    if (ready != S_OK) return;
+
+    D3DLOCKED_RECT locked{};
+    if (FAILED(g_state.mirror_survey->LockRect(&locked, nullptr, D3DLOCK_READONLY))) return;
+    std::array<float, mirror_survey_width * mirror_survey_height> heights;
+    auto end = heights.begin();
+    for (UINT y = 0; y < mirror_survey_height; ++y) {
+        const auto *pixels = reinterpret_cast<const DWORD *>(static_cast<const char *>(locked.pBits) + y * locked.Pitch);
+        for (UINT x = 0; x < mirror_survey_width; ++x) {
+            if (pixels[x] >> 24)
+                *end++ = (float((pixels[x] >> 8) & 0xffff) - 32768.0f) / 16.0f;
+        }
+    }
+    g_state.mirror_survey->UnlockRect();
+    std::sort(heights.begin(), end);
+
+    // Every sample covers the same screen area. Find dense bands of nearly equal height,
+    // with an area bonus for established planes so small changes in coverage keep their slot.
+    std::array<std::optional<float>, 2> candidates;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        std::ptrdiff_t best_score = 0;
+        auto last = heights.begin();
+        for (auto first = heights.begin(); first != end; ++first) {
+            while (last != end && *last - *first <= 1.0f) ++last;
+            const auto count = last - first;
+            if (count < 4) continue;
+            const float height = first[count / 2];
+            if (i != 0 && candidates[0] && std::abs(height - *candidates[0]) < 2.75f) continue;
+            const bool established = std::ranges::any_of(g_state.material_mirrors, [&](const auto &plane) {
+                return plane.active && std::abs(height - plane.level) <= 1.0f;
+            });
+            const auto score = count * (established ? 5 : 4);
+            if (score > best_score) {
+                best_score = score;
+                candidates[i] = std::abs(height - WATER_LEVEL) <= 0.35f ? WATER_LEVEL : height;
+            }
+        }
+    }
+    update_material_mirrors(candidates);
+}
+
+void draw_mirror(CMatrixMap &map, State::MirrorView &mirror, float level, bool water) {
+    if (!mirror.color_surface || FAILED(g_D3DD->SetRenderTarget(0, mirror.color_surface)) ||
+        FAILED(g_D3DD->SetDepthStencilSurface(mirror.depth_surface)) ||
+        FAILED(g_D3DD->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1, 0)))
+        return;
+    const auto &camera = map.m_Camera;
+    D3DXMATRIX reflect;
+    const D3DXPLANE plane{0, 0, 1, -level};
+    D3DXMatrixReflect(&reflect, &plane);
+    const D3DXMATRIX view = reflect * camera.GetViewMatrix();
+    D3DXMATRIX proj = camera.GetProjMatrix(), inverse;
+    // The X flip preserves triangle winding. Give materials a wider view beyond the screen.
+    const bool water_plane = level == WATER_LEVEL;
+    proj._11 *= water_plane ? -1.0f : -0.75f;
+    if (!water_plane) proj._22 *= 0.75f;
+    g_state.reflection_frustum = view * proj;
+    if (!D3DXMatrixInverse(&inverse, nullptr, &g_state.reflection_frustum)) return;
+    const float clip_z = water_plane ? level : level + 0.35f;
+    float scale = 0;
+    for (float x : {-1.0f, 1.0f}) for (float y : {-1.0f, 1.0f}) {
+        const D3DXVECTOR4 corner{x, y, 1, 1};
+        D3DXVECTOR4 world;
+        D3DXVec4Transform(&world, &corner, &inverse);
+        scale = std::max(scale, world.z - clip_z * world.w);
+    }
+    if (scale <= 0.00001f) return;
+    // Make the reflection plane the near clip plane, including for objects with their own user clip planes.
+    const D3DXVECTOR4 clip{0, 0, 1.0f / scale, -clip_z / scale};
+    D3DXVECTOR4 in_view;
+    D3DXMatrixInverse(&inverse, nullptr, &view);
+    D3DXMatrixTranspose(&inverse, &inverse);
+    D3DXVec4Transform(&in_view, &clip, &inverse);
+    proj._13 = in_view.x; proj._23 = in_view.y; proj._33 = in_view.z; proj._43 = in_view.w;
+    mirror.view_proj = view * proj;
+    if (!D3DXMatrixInverse(&mirror.inverse, nullptr, &mirror.view_proj)) return;
+    mirror.level = level;
+    g_state.reflection_clip_z = clip_z;
+    g_D3DD->SetTransform(D3DTS_VIEW, &view);
+    g_D3DD->SetTransform(D3DTS_PROJECTION, &proj);
+    for (const auto &[state, value] : std::initializer_list<std::pair<D3DRENDERSTATETYPE, DWORD>>{
+             {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZFUNC, D3DCMP_LESSEQUAL}, {D3DRS_ZWRITEENABLE, TRUE},
+             {D3DRS_STENCILENABLE, FALSE}, {D3DRS_CLIPPLANEENABLE, 0}, {D3DRS_COLORWRITEENABLE, 7},
+             {D3DRS_CULLMODE, D3DCULL_CCW}, {D3DRS_ALPHABLENDENABLE, FALSE}})
+        g_D3DD->SetRenderState(state, value);
+    g_state.drawing_mirror = &mirror;
+    map.DrawReflectionScene();
+    g_state.drawing_mirror = nullptr;
+    if (water && mirror.emission_ready) draw_reflection_bolts(mirror.view_proj, true);
+    if (SUCCEEDED(g_D3DD->SetRenderTarget(0, mirror.color_surface)))
+        mirror.drawn = mark_reflection_coverage();
+}
+
+}  // namespace
+
+void draw_water_reflections(CMatrixMap &map) {
+    const auto &camera = map.m_Camera;
+    if (!g_state.taken) return;
+    const float eye_z = camera.GetFrustumCenter().z;
+    const bool water_visible = g_state.water_mask_drawn && eye_z > WATER_LEVEL;
+    const bool water = g_state.water_mirror.color_surface && water_visible;
+    const bool materials = g_state.mirror_materials && (water || std::ranges::any_of(
+            g_state.material_mirrors, [](const auto &plane) { return plane.view.color_surface != nullptr; }));
+    const bool bolts = !g_state.mirrored_reflections && g_state.water_lightning_surface &&
+                       water_visible && !g_state.lightning_vertices.empty();
+    if ((!water && !materials && !bolts) || FAILED(g_state.saved->Capture())) return;
+    if (bolts && SUCCEEDED(g_D3DD->SetRenderTarget(0, g_state.water_lightning_surface)) &&
+        SUCCEEDED(g_D3DD->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1, 0)))
+        draw_reflection_bolts(camera.GetViewMatrix() * camera.GetProjMatrix(), false);
+    if (materials) read_material_mirror_survey(map);
+    if (water) draw_mirror(map, g_state.water_mirror, WATER_LEVEL, true);
+    if (materials) {
+        for (auto &plane : g_state.material_mirrors) {
+            if (!plane.active) continue;
+            const bool fading = plane.missed >= mirror_hold_surveys || plane.absent >= mirror_absent_surveys;
+            plane.weight = std::clamp(plane.weight + (fading ? -0.25f : 0.25f), 0.0f, 1.0f);
+            if (plane.weight <= 0 || eye_z <= plane.level + 1.0f) continue;
+            if (plane.level == WATER_LEVEL && g_state.water_mirror.drawn) {
+                plane.sample = &g_state.water_mirror;
+            } else if (plane.view.color_surface) {
+                g_state.saved->Apply();
+                draw_mirror(map, plane.view, plane.level, false);
+                if (plane.view.drawn) plane.sample = &plane.view;
+            }
+        }
+    }
+    g_D3DD->SetRenderTarget(0, g_state.scene_surface);
+    g_D3DD->SetDepthStencilSurface(g_state.depth_surface);
+    g_state.saved->Apply();
 }
 
 // SolidTex's alpha: 0 where the game's volumetric shadows fell, 1 elsewhere. They were just drawn by the stencil
@@ -2409,6 +3117,11 @@ void mark_shadows() {
             g_D3DD->SetRenderState(state, value);
         quad(0x00000000);
     }
+    if (SUCCEEDED(g_D3DD->SetRenderTarget(0, g_state.scene_surface)) && g_state.effect_coverage_wanted) {
+        g_D3DD->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+        quad(0x00000000);
+        g_state.effect_coverage_drawn = true;
+    }
     g_state.saved->Apply();
     g_D3DD->SetRenderTarget(0, g_state.scene_surface);
 }
@@ -2436,7 +3149,7 @@ bool solid_target() {
 void scene_target() {
     if (!g_state.taken) return;
     g_D3DD->SetRenderTarget(0, g_state.scene_surface);
-    g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+    g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, g_state.effect_coverage_drawn ? 7 : 0xf);
 }
 
 namespace {
@@ -2455,16 +3168,30 @@ void draw_passes(std::size_t first, std::size_t last, IDirect3DTexture9 *scene, 
         g_D3DD->SetRenderState(state, value);
     g_D3DD->SetVertexShader(g_state.vertex);
     g_D3DD->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+    const auto &camera = g_MatrixMap->m_Camera;
+    const bool stationary = fresh && g_state.mirror_history_ready && g_state.has_previous &&
+                            camera.GetViewMatrix() * camera.GetProjMatrix() == g_state.previous_view_proj;
     if (fresh) constants(*g_MatrixMap);
     else again_constants();
+    const D3DXVECTOR4 coverage{fresh && g_state.effect_coverage_drawn ? 1.0f : 0.0f, 0, 0, 0};
+    g_D3DD->SetPixelShaderConstantF(144, &coverage.x, 1);
     sampler(0, scene, true, false);
     sampler(1, g_state.depth ? static_cast<IDirect3DBaseTexture9 *>(g_state.depth) : g_state.white, true, true);
     // Without before_effects (a frame of no effects' drawing): the picture as it is.
     sampler(solid_sampler, g_state.solid_taken ? g_state.solid : g_state.scene, true, false);
     IDirect3DTexture9 *previous = scene;
+    bool history_available = false;
     int bound = 0;  // the pack's pictures the pass before left in the samplers
     for (std::size_t i = first; i < last; ++i) {
         const auto &pass = g_state.passes[i];
+        const bool material_pass = pass.output >= 0 && g_state.pack.targets[pass.output].name == "SRefl";
+        const bool keep_history = fresh && material_pass && g_state.mirror_history_surface;
+        if (keep_history) {
+            std::swap(g_state.mirror_history, g_state.targets[pass.output]);
+            std::swap(g_state.mirror_history_surface, g_state.target_surfaces[pass.output]);
+            history_available = stationary;
+            g_state.mirror_history_ready = false;
+        }
         IDirect3DSurface9 *output = pass.output < 0 ? g_state.screen : g_state.target_surfaces[pass.output];
         g_D3DD->SetRenderTarget(0, output);
         D3DSURFACE_DESC desc{};
@@ -2498,11 +3225,85 @@ void draw_passes(std::size_t first, std::size_t last, IDirect3DTexture9 *scene, 
             sampler(slot++,
                     g_state.water_mask_drawn ? static_cast<IDirect3DBaseTexture9 *>(g_state.water_mask) : g_state.white,
                     true, false);
+        const int mirror_slot = slot;
+        const auto bind_mirror = [&](const State::MirrorView &mirror, float weight) {
+            int index = mirror_slot;
+            if (pass.inputs.water_lightning) {
+                const bool planar = mirror.drawn;
+                const bool bolts = !g_state.mirrored_reflections && g_state.water_lightning_drawn;
+                sampler(index++, planar ? mirror.color : bolts ? g_state.water_lightning : g_state.black, true, !planar);
+                const D3DXVECTOR4 reflection{float(bolts), float(planar), mirror.level, weight};
+                g_D3DD->SetPixelShaderConstantF(145, &reflection.x, 1);
+                g_D3DD->SetPixelShaderConstantF(146, &g_state.bolt_bounds.x, 1);
+            }
+            if (pass.inputs.mirror_scene) {
+                sampler(index++, mirror.drawn ? static_cast<IDirect3DBaseTexture9 *>(mirror.depth) : g_state.white,
+                        true, true);
+                sampler(index++, mirror.drawn && mirror.emission_ready ? mirror.emission : g_state.black, true, false);
+                if (mirror.drawn) {
+                    g_D3DD->SetPixelShaderConstantF(147, &mirror.view_proj._11, 4);
+                    g_D3DD->SetPixelShaderConstantF(151, &mirror.inverse._11, 4);
+                }
+            }
+            return index;
+        };
+        std::array<const State::MaterialMirror *, 2> planes{};
+        unsigned plane_count = 0;
+        if (material_pass && g_state.mirror_materials)
+            for (const auto &plane : g_state.material_mirrors)
+                if (plane.sample) planes[plane_count++] = &plane;
+
+        const auto draw_quad = [] {
+            return SUCCEEDED(g_D3DD->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad.data(), sizeof(Vertex)));
+        };
+        const auto set_mirror_pass = [](const D3DXVECTOR4 &control) {
+            g_D3DD->SetPixelShaderConstantF(155, &control.x, 1);
+        };
+        slot = plane_count ? bind_mirror(*planes[0]->sample, planes[0]->weight)
+                           : bind_mirror(g_state.water_mirror, material_pass ? 0.0f : 1.0f);
+        if (pass.inputs.mirror_history) {
+            sampler(slot++, history_available ? g_state.mirror_history : nullptr, true, false);
+            const D3DXVECTOR4 control{float(history_available), 0, 0, 0};
+            g_D3DD->SetPixelShaderConstantF(156, &control.x, 1);
+        }
         const int now = slot - picture_sampler;
         for (; slot < picture_sampler + bound; ++slot) g_D3DD->SetTexture(slot, nullptr);
         bound = now;
         g_D3DD->SetPixelShader(pass.shader);
-        g_D3DD->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad.data(), sizeof(Vertex));
+        float side = 0, midpoint = 0;
+        if (plane_count == 2) {
+            side = planes[0]->sample->level < planes[1]->sample->level ? -1.0f : 1.0f;
+            midpoint = (planes[0]->sample->level + planes[1]->sample->level) * 0.5f;
+        }
+        if (pass.inputs.mirror_scene)
+            set_mirror_pass({0, side, midpoint, plane_count == 2 ? planes[1]->weight : 0.0f});
+        bool drawn = draw_quad();
+        if (plane_count == 2) {
+            // Sum the premultiplied reflections. Complementary height weights keep coverage at or below one.
+            g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            g_D3DD->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            g_D3DD->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            g_D3DD->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+            g_D3DD->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+            bind_mirror(*planes[1]->sample, planes[1]->weight);
+            set_mirror_pass({0, -side, midpoint, planes[0]->weight});
+            drawn = draw_quad() && drawn;
+            g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        }
+        if (keep_history) g_state.mirror_history_ready = drawn;
+        if (fresh && material_pass && pass.inputs.mirror_scene && g_state.mirror_survey) {
+            if (g_state.mirror_survey_cooldown) {
+                --g_state.mirror_survey_cooldown;
+            } else if (!g_state.mirror_survey_pending && SUCCEEDED(g_D3DD->SetRenderTarget(0, g_state.mirror_survey))) {
+                const D3DXVECTOR4 survey_half{1.0f / mirror_survey_width, 1.0f / mirror_survey_height, 0, 0};
+                g_D3DD->SetVertexShaderConstantF(0, &survey_half.x, 1);
+                set_mirror_pass({1, 0, 0, 0});
+                g_state.mirror_survey_pending = draw_quad() &&
+                        SUCCEEDED(g_state.mirror_survey_ready->Issue(D3DISSUE_END));
+                g_state.mirror_survey_cooldown = 3;
+                g_D3DD->SetRenderTarget(0, output);
+            }
+        }
         if (pass.output >= 0) previous = g_state.targets[pass.output];
     }
     g_D3DD->SetRenderTarget(0, g_state.screen);
@@ -2523,13 +3324,13 @@ void draw_late() {
 void end_frame() {
     g_state.frame += 1;
     g_state.history += 1;
-    timing_frame_end();
     release_frame_surfaces();
 }
 }  // namespace
 
 void finish_scene() {
     if (!g_state.taken || g_state.waiting) return;
+    if (g_state.effect_coverage_drawn) g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
     time_begin(Part::Passes);
     draw_passes(0, g_state.split, g_state.scene, true);
     g_D3DD->Clear(0, nullptr, D3DCLEAR_ZBUFFER | (FLAG(g_Flags, GFLAG_STENCILAVAILABLE) ? D3DCLEAR_STENCIL : 0), 0,
@@ -2552,11 +3353,13 @@ void finish_interface() {
 }
 
 void release() {
+    timing_drop();
     release_default();
     ShaderLights::clear();
 }
 
 void shutdown() {
+    timing_drop();
     release_code();
     release_default();
     g_voxels.wanted = 0;
@@ -2567,6 +3370,7 @@ void shutdown() {
 
 void map_changed() {
     if (++g_map_generation == 0) g_map_generation = 1;
+    reset_material_mirrors();
     if (g_voxels.map) voxels_drop();  // (its queue holds the cleared map's things)
 }
 
