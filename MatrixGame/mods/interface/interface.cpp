@@ -1,7 +1,7 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 // Исправления интерфейса (Interface fixes), a personal mod: interface.dll in mods\interface. SelectAll (F2 by default,
 // mod.txt's Key.SelectAll): all the person's robots on the map selected; and the hooks of its switches (ModHooks.hpp):
-// DriveAimFar, TurretLaserGlow, DialogEsc, MinimapCursor, BuildingGroups, ConstructorKeys, ZoomFar, CameraShift,
+// DriveAimFar, TurretLaserGlow, DialogEsc, MinimapCursor, BuildingGroups, ConstructorKeys, CameraShift,
 // ChassisMotion. The tests build this file into themselves (PBO_MOD_STATIC).
 #include "ModApi.hpp"
 #include "ModHooks.hpp"
@@ -129,14 +129,6 @@ bool constructor_key(CMatrixSideUnit &side, int vk) {
     return true;
 }
 
-// ZoomFar: the wheel takes the camera out to twice the original's farthest distance (at 4):
-// min + p * (max - min) = 2 * (min + 4 * (max - min)).
-float max_zoom(int mode) {
-    const SCamParam &cp = g_Config.m_CamParams[mode];
-    const float span = cp.m_CamDistMax - cp.m_CamDistMin;
-    return span > 0.001f ? 8.0f + cp.m_CamDistMin / span : 8.0f;
-}
-
 // CameraShift: twice as fast while Shift is held (by the keys or the screen's edge).
 float camera_speed() { return Input::isKeyPressed(KA_SHIFT) ? 2.0f : 1.0f; }
 
@@ -203,7 +195,6 @@ void init(ModApi::Context &mod) {
     hooks.assign_building_group = assign_building_group;
     hooks.building_in_group = building_in_group;
     hooks.constructor_key = constructor_key;
-    hooks.max_zoom = max_zoom;
     hooks.camera_speed = camera_speed;
     hooks.chassis_sides = chassis_sides;
 }

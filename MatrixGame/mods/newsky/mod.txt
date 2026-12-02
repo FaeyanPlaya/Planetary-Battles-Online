@@ -12,6 +12,6 @@ DescriptionEn=- Read from the game's folder when the mod is there; without it, t
 DescriptionEn=- Only the picture.
 Author=Planetary Battles Online; небо: PBNewSky для Universe (Klaxons)
 Kind=personal
-Default=on
+Default=off
 Dll=newsky.dll
 Switches=NewSky

@@ -7,7 +7,6 @@
 #   does; the original ignored it there.
 # MinimapCursor: over the minimap's picture (not its buttons) the cursor is the blue cross a Move order shows
 #   instead of the arrow; the game has no cursor picture of its own for it.
-# ZoomFar: the wheel takes the camera out to twice the original's farthest distance.
 # CameraShift: while Shift is held the camera moves over the map (the arrows, the screen's edge) twice as fast.
 # ChassisMotion: wheels and tracks are drawn turning as each side of the chassis goes: back when backing, one
 #   side forward and the other back when turning in place; only the drawing, the battle's frame stays.
@@ -21,7 +20,6 @@ Description=- Esc закрывает окна до и после боя (ито�
 Description=- Над миникартой курсор — синий крестик.
 Description=- Ctrl+цифра запоминает выбранную базу, завод или турель, цифра выбирает их снова.
 Description=- В конструкторе стрелки вверх и вниз меняют число роботов, влево и вправо — шаблон, Enter строит.
-Description=- Колесом камеру можно отдалить вдвое дальше.
 Description=- С зажатым Shift камера движется по карте вдвое быстрее.
 Description=- Колёса и гусеницы крутятся по ходу: назад на заднем ходу, в разные стороны при развороте на месте.
 Description=- F2 выделяет всех своих роботов (клавиша меняется на странице «Клавиши»).
@@ -33,7 +31,6 @@ DescriptionEn=- Esc closes the dialogs before and after the battle (the result, 
 DescriptionEn=- Over the minimap the cursor is a blue cross.
 DescriptionEn=- Ctrl+digit keeps the selected base, factory or turret; the digit selects it again.
 DescriptionEn=- In the constructor up and down change how many robots, left and right the design, Enter builds.
-DescriptionEn=- The wheel takes the camera out twice as far.
 DescriptionEn=- While Shift is held the camera moves over the map twice as fast.
 DescriptionEn=- Wheels and tracks turn as they go: back when backing, each side its own way when turning in place.
 DescriptionEn=- F2 selects all your robots (the key can be changed on the Keys page).
@@ -42,6 +39,6 @@ Author=Planetary Battles Online
 Kind=personal
 Default=on
 Dll=interface.dll
-Switches=DriveAimFar,TurretLaserGlow,DialogEsc,MinimapCursor,BuildingGroups,ConstructorKeys,ZoomFar,CameraShift,ChassisMotion,HideInterface
+Switches=DriveAimFar,TurretLaserGlow,DialogEsc,MinimapCursor,BuildingGroups,ConstructorKeys,CameraShift,ChassisMotion,HideInterface
 Key.SelectAll=KEY_F2|Все роботы (мод)|All robots (mod)|Orders
 Key.HideUI=KEY_F1|Скрыть интерфейс (мод)|Hide the interface (mod)|Camera

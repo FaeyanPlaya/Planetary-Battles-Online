@@ -21,6 +21,6 @@ DescriptionEn=- Shadows no longer show through the water as dark outlines of bui
 DescriptionEn=- Only the picture: the battle is not changed.
 Author=Planetary Battles Online
 Kind=personal
-Default=on
+Default=off
 Dll=farview.dll
 Switches=FarView

@@ -1,0 +1,9 @@
+Name=Отдаление камеры x2
+NameEn=Camera zoom x2
+Description=Колесом камеру можно отдалить вдвое дальше.
+DescriptionEn=The wheel takes the camera out twice as far.
+Author=Planetary Battles Online
+Kind=personal
+Default=off
+Dll=zoomfar.dll
+Switches=ZoomFar
