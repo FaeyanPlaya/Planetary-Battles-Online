@@ -350,6 +350,14 @@ public:
     }
     static void DrawEnd(void) {}
 
+    // Optional material setup for a pass that writes depth only. Returning true replaces the skin callbacks.
+    static inline bool (*m_SetupDepthOnly)(const SSkin *, uintptr_t, int) = nullptr;
+    struct ReflectionStages {
+        int first = 0, count = 0;
+        DWORD channels = 0;
+    };
+    static inline ReflectionStages (*m_SetupReflectionStages)(int pass) = nullptr;
+
     static void MarkAllBuffersNoNeed(void) {
         if (m_VB)
             m_VB->ReleaseBuffers();

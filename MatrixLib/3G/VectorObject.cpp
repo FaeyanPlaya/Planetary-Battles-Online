@@ -1537,10 +1537,23 @@ void CVectorObject::Draw(int noframe, DWORD user_param, const SSkin *ds) {
             if (ss == NULL)
                 ss = ds;
 
-            again |= (nextpass[surf] = ss->m_SetupStages(ss, user_param, pass));
-            ss->m_SetupTex(ss, user_param, pass);
+            const bool depth_only = m_SetupDepthOnly && m_SetupDepthOnly(ss, user_param, pass);
+            if (depth_only) {
+                nextpass[surf] = false;
+            }
+            else {
+                again |= (nextpass[surf] = ss->m_SetupStages(ss, user_param, pass));
+                ss->m_SetupTex(ss, user_param, pass);
+            }
             if (g_WorldDrawHook)
                 g_WorldDrawHook(true);
+            const auto reflection = m_SetupReflectionStages ? m_SetupReflectionStages(pass) : ReflectionStages{};
+            if (m_SetupReflectionStages && reflection.count == 0) {
+                ss->m_SetupClear(ss, user_param);
+                continue;
+            }
+            if (reflection.count)
+                g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, reflection.channels);
 
             SVOKadr *k = m_Geometry.m_Frames + noframe;
             for (int i = 0; i < k->m_UnionCnt; ++i) {
@@ -1579,7 +1592,16 @@ void CVectorObject::Draw(int noframe, DWORD user_param, const SSkin *ds) {
 #endif
             }
 
-            ss->m_SetupClear(ss, user_param);
+            if (reflection.count) {
+                g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+                for (int stage = reflection.first; stage < reflection.first + reflection.count; ++stage) {
+                    SetColorOpDisable(stage);
+                    SetAlphaOpDisable(stage);
+                    g_D3DD->SetTexture(stage, nullptr);
+                }
+            }
+            if (!depth_only)
+                ss->m_SetupClear(ss, user_param);
         }
     }
     while (again);
