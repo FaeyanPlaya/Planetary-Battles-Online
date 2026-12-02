@@ -51,6 +51,16 @@ float3 SkyNight(float3 c) {
 // it out on a bright map), so the far land, the water and the sky meet in one colour.
 float3 Haze() { return lerp(Night(SkyHorizon.rgb), FogTint, 0.35); }
 
+float GroundFog(float3 from, float3 to, float dist) {
+    const float h = FOGHEIGHT;
+    float hc = max(from.z - GroundZ, 0.0), hp = max(to.z - GroundZ, 0.0);
+    float ec = exp(-hc / h), ep = exp(-hp / h), dh = hp - hc;
+    float column = abs(dh) > 0.01 ? h * (ec - ep) / dh : ec;
+    float2 at = to.xy * 0.01 + Time.y * float2(0.02, 0.013);
+    float drift = Noise2(at) * 0.6 + Noise2(at * 2.7 + 5.1) * 0.4;
+    return 1.0 - exp(-dist * column * FOG * 0.0025 * lerp(0.5, 1.5, drift));
+}
+
 // Where the view meets the water (the game draws it without depth: the bottom under it is what the depth holds).
 // dir: the view's, the camera above the water; far when it never does.
 float WaterAt(float3 dir) { return CameraPos.z > GroundZ && dir.z < -1e-4 ? (GroundZ - CameraPos.z) / dir.z : 1e9; }

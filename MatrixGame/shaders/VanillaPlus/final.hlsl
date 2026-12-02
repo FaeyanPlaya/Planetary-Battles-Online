@@ -45,9 +45,9 @@ float4 SurfaceSeen(float2 uv, float4 surface) {
 #endif
 
 float4 main(float2 uv : TEXCOORD0) : COLOR {
-    float3 scene = tex2D(SceneTex, uv).rgb;
+    float4 scene = tex2D(SceneTex, uv);
     float3 solid = tex2D(SolidTex, uv).rgb;
-    float3 fx = scene - solid;  // what the effects added (smoke: below 0 too)
+    float opacity = saturate(scene.a * EffectCoverage);
     float d = SceneDepth(uv);
     float3 col = solid;
     float3 dir = normalize(WorldPos(uv, 1) - CameraPos.xyz);
@@ -170,19 +170,17 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(n, -dir)), 5.0);
         float3 sky = SkyHorizon.w > 0.5 ? SkyHorizon.rgb : FogColor.rgb;
         float4 met = SurfaceSeen(uv, smooth);
-        float3 seen = lerp(sky, met.rgb, saturate(met.a));
+        float3 seen = sky * (1.0 - saturate(met.a)) + met.rgb;
         // (what it reflects takes the place of as much of its own light: a metal's mostly)
         float clear = saturate((smooth.r - 0.45) * 2.5) * SURFREFL * coverage;
         col = col * (1.0 - Luma(fresnel) * clear) + seen * fresnel * clear;
         refl = 0;
     }
 #endif
-    col = lerp(col, refl.rgb, saturate(refl.a));
-    // The effects as the game drew them.
-    col += fx;
+    col = col * (1.0 - saturate(refl.a)) + refl.rgb;
     // The glow: around what is bright, not over it again.
     float3 glow = tex2D(GlowB, uv).rgb * 0.8 + WideAt(uv) * 0.8;
-    col += max(glow - Hot(scene, solid) * 1.2, 0) * GLOW;
+    col += max(glow - Hot(scene.rgb, solid) * 1.2, 0) * GLOW;
 #if SHAFTS
     // The sun's rays in the haze: the shade of what stands in its way, its light where it gets through, the more
     // looking towards the sun.
@@ -192,5 +190,6 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     col += SunColor.rgb * max(rays.r - rays.g, 0) * phase * RAYS * 0.35;
 #endif
     col += tex2D(WorldG, uv).rgb * PACKGLOW;  // what a resource pack's maps make glow
+    col = col * (1.0 - opacity) + scene.rgb - solid * (1.0 - opacity);
     return float4(max(col, 0), 1);
 }

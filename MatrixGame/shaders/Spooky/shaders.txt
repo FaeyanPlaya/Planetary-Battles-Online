@@ -58,6 +58,10 @@ Setting.SOFTFX=0,5,10,15,20,30,40|15|Мягкие эффекты|Soft effects
 Value.SOFTFX.0=Как в игре|As in the game
 Setting.REFLECT=0,0.25,0.5,0.75,1|1|Отражения в воде|Water reflections
 Value.REFLECT.0=Выкл|Off
+Setting.REFLSYSTEM=ScreenSpace,Mirrored|ScreenSpace|Система отражений|Reflection system
+Value.REFLSYSTEM.ScreenSpace=Экранные (SSR)|Screen space (SSR)
+Value.REFLSYSTEM.Mirrored=Зеркальная камера|Mirrored camera
+Info.REFLSYSTEM=SSR использует видимое в кадре. Зеркальная камера рисует отражённый вид для воды и гладких участков LabPBR на плоскости площадки возле центра кадра. Остальные поверхности LabPBR отражают небо.|SSR uses the visible frame. The mirrored camera renders a reflected view for water and smooth LabPBR surfaces on the plane of the platform near the center of the frame. Other LabPBR surfaces reflect the sky.
 Setting.WAVING=0,0.25,0.5,0.75,1,1.5,2|1|Колыхание листвы|Waving foliage
 Value.WAVING.0=Выкл|Off
 Setting.TAA=On,Off|On|Временной фильтр|Temporal filter|cycle
@@ -124,7 +128,7 @@ Info.GEOMETRY=Свет огня и вспышек ложится по насто
 Info.SHAFTS=Лунный свет в тумане: тени роботов, деревьев и зданий встают от земли столбами к луне. Выкл — без них, и видеокарте легче.|The moonlight in the fog: the shadows of robots, trees and buildings rise from the ground in columns towards the moon. Off: none, and easier on the video card.
 Info.RAYS=Насколько заметны объёмные лучи.|How strong the light shafts are.
 Info.VIGNETTE=Края экрана темнее.|The screen's edges darker.
-Info.REFLECT=Вода отражает берега, роботов и здания, видные на экране (то, чего нет на экране, отражает сама игра: небо). «Выкл» — только отражения игры.|The water reflects the shores, robots and buildings seen on the screen (what is off it the game's own reflection gives: the sky). Off: the game's reflections only.
+Info.REFLECT=Сила отражений берега, объектов и молний. «Выкл» оставляет штатное отражение неба.|Strength of reflections of shores, objects and lightning. Off keeps the game's sky reflection.
 Info.WAVING=Листья пальм и трава покачиваются на ветру. «Выкл» — неподвижны.|Palm leaves and grass sway in the wind. Off: still.
 Info.TAA=Кадр смешивается с предыдущим: края ровнее, мерцание мелких деталей меньше.|The frame is mixed with the one before: smoother edges, less flicker of fine detail.
 Info.FXAA=Быстрое сглаживание лесенок на краях.|Fast smoothing of jagged edges.
@@ -154,7 +158,7 @@ Screen.Grading=Цветокоррекция|Colour grading|GRADING - MIX_RR MIX_
 Screen.Blur=Размытие мира|World blur|DOF DOFSTRENGTH - MBLUR MBLURSTRENGTH
 Screen.Lighting=Освещение|Lighting|FIRELIGHT FLICKER GLOW FLARES FLARE AO SHADOWS
 Screen.Atmosphere=Атмосфера|Atmosphere|NIGHT FOG FOGHEIGHT SHAFTS RAYS
-Screen.Materials=Материалы|Materials|MATERIALS - [Integrated] [LabPBR] - GEOMETRY REFLECT WAVING SOFTFX
+Screen.Materials=Материалы|Materials|MATERIALS - [Integrated] [LabPBR] - GEOMETRY REFLECT REFLSYSTEM WAVING SOFTFX
 Screen.Integrated=Встроенные материалы|Integrated materials|NORMALS
 Screen.LabPBR=Материалы LabPBR|LabPBR materials|NORMALMAP NORMALDIRECTION PACKGLOW SPECULAR OCCLUSION SURFREFL - POM POMDEPTH POMSTEPS
 
@@ -170,7 +174,7 @@ Target.WorldS=1|rgba16f
 World=world.hlsl|WorldN WorldM WorldG WorldS|GEOMETRY+MATERIALS=2
 
 # The effects drawn by its own shader in the game's place.
-Effects=effects.hlsl|SOFTFX
+Effects=effects.hlsl
 
 Target.Half=0.5|rgba16f
 Target.HalfDir=0.5|rgba16f

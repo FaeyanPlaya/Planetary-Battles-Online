@@ -1,4 +1,4 @@
-// Spooky: the night, the lights, the fog and the haze far away; the effects on top.
+// Spooky: the night, the lights, the fog and the haze far away.
 #include "common.hlsl"
 #include "surface.hlsl"
 
@@ -119,13 +119,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         }
 #endif
         // The ground fog: its thickness along the view (as much at a high camera as at a low one), drifting.
-        const float H = FOGHEIGHT;  // how high it reaches (it thins out upwards: a third of it at this height)
-        float hc = max(CameraPos.z - GroundZ, 0.0), hp = max(p.z - GroundZ, 0.0);
-        float ec = exp(-hc / H), ep = exp(-hp / H), dh = hp - hc;
-        float column = abs(dh) > 0.01 ? H * (ec - ep) / dh : ec;
-        float2 at = p.xy * 0.01 + Time.y * float2(0.02, 0.013);
-        float drift = Noise2(at) * 0.6 + Noise2(at * 2.7 + 5.1) * 0.4;
-        float fog = 1.0 - exp(-dist * column * FOG * 0.0025 * lerp(0.5, 1.5, drift));
+        float fog = GroundFog(CameraPos.xyz, p, dist);
         // The far end of the view goes into the haze, wherever the view ends (the far view mod moves it): the
         // game's own fog is off (Game.Fog), this is its place.
         float far = smoothstep(FogRange.z * 0.45, FogRange.z * 0.93, dist);
@@ -134,17 +128,5 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         col = lerp(moon * s + fire + shine, haze * s + light * 0.1, saturate(fog));
         air = saturate(fog);
     }
-    // The effects: what glows as it is, the rest (smoke, dust) in the night's light; what they darken grey. What they
-    // add: its own colour where it stands out from what is behind it (a shot: green over a bright sky as over the
-    // ground); a faint difference from a bright place in the picture's colour there (a flame drawn over an orange sky
-    // differs from it by a green: added so to the night's sky it would turn the flame's edge green).
-    float3 up = max(fx, 0), down = min(fx, 0);
-    float top = max(up.r, max(up.g, up.b));
-    float3 hue = scene / max(max(scene.r, max(scene.g, scene.b)), 1e-3);
-    float behind = max(solid.r, max(solid.g, solid.b));
-    float own = saturate(top / max(behind, 0.05) * 1.5 - 0.2);
-    float3 added = lerp(hue * top, up, own) + Luma(down).xxx;
-    float hot = saturate((top - 0.08) * 3.0);
-    col += lerp(added * (1.0 - NIGHT), added, hot);
     return float4(min(max(col, 0), 64.0), air);
 }

@@ -40,7 +40,7 @@ float Bayer4(float2 a) { return Bayer2(a * 0.5) * 0.25 + Bayer2(a) + 0.03125; }
 #define FOGHEIGHT 60.0
 // LabPBR materials: a resource pack's maps (world.hlsl's WorldS, the shine, the surfaces' reflections).
 #define LABPBR (PBR == 2)
-#define REFL_SOURCE SceneTex
+#define REFL_SOURCE SolidTex
 
 // The words of the settings that choose (the engine writes `#define TONEMAP ACES`).
 #define None 0
