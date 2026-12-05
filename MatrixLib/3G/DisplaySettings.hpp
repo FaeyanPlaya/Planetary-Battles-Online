@@ -11,11 +11,13 @@ namespace Base { class CBlockPar; }
 namespace Display {
 
 enum class Mode { Windowed, Borderless, Exclusive };
+inline constexpr int minimum_width = 1280;
+inline constexpr int minimum_height = 720;
 struct Settings {
-    int width = 1024;
-    int height = 768;
-    Mode mode = Mode::Windowed;
-    Mode fullscreen = Mode::Borderless;
+    int width = minimum_width;
+    int height = minimum_height;
+    Mode mode = Mode::Exclusive;
+    Mode fullscreen = Mode::Exclusive;
     bool operator==(const Settings &) const = default;
 };
 struct Selection {

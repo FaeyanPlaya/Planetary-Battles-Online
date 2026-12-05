@@ -149,7 +149,7 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
     g_WndExtern = false;
 
     auto selection = Display::load();
-    if (!selection.valid) lgr.error("Invalid display settings in CFG/standalone.txt; using 1024x768 Windowed");
+    if (!selection.valid) lgr.error("Invalid display settings in CFG/standalone.txt; using 1280x720 Exclusive");
     if (selection.settings.width == 0 || selection.settings.height == 0) {  // Auto
         MONITORINFO info{};
         info.cbSize = sizeof(info);
@@ -203,8 +203,8 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
 
     auto startup_mode = Display::current_mode();
     if (startup_mode == Display::Mode::Exclusive && !Display::supports_exclusive()) {
-        lgr.error("Exclusive display mode {}x{} is unavailable; starting Windowed")(g_ScreenX, g_ScreenY);
-        startup_mode = Display::Mode::Windowed;
+        lgr.warning("Exclusive display mode {}x{} is unavailable; starting Borderless")(g_ScreenX, g_ScreenY);
+        startup_mode = Display::Mode::Borderless;
     }
     Display::apply_window(startup_mode);
     lgr.notice("Display mode: {}; rendering {}x{}")(Display::name(startup_mode), g_ScreenX, g_ScreenY);

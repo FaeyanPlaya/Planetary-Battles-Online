@@ -98,6 +98,8 @@ void request(Mode target, Mode fullscreen) {
 
 void request_size(int width, int height) {
     if (!active) return;
+    width = std::max(width, minimum_width);
+    height = std::max(height, minimum_height);
     if (width == options.width && height == options.height)
         requested_size.reset();
     else
@@ -162,7 +164,11 @@ void configure_parameters(D3DPRESENT_PARAMETERS &parameters) {
     parameters.Windowed = mode != Mode::Exclusive;
     parameters.BackBufferWidth = options.width;
     parameters.BackBufferHeight = options.height;
-    parameters.BackBufferFormat = D3DFMT_X8R8G8B8;
+    // In windowed and borderless modes Direct3D requires the back buffer to match
+    // the desktop format. Let it choose that format: HDR desktops can use a
+    // different format than X8R8G8B8, which makes CreateDevice fail with
+    // D3DERR_INVALIDCALL. Exclusive fullscreen still requests the game's format.
+    parameters.BackBufferFormat = mode == Mode::Exclusive ? D3DFMT_X8R8G8B8 : D3DFMT_UNKNOWN;
     parameters.BackBufferCount = 1;
     parameters.FullScreen_RefreshRateInHz = D3DPRESENT_RATE_DEFAULT;
     parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;

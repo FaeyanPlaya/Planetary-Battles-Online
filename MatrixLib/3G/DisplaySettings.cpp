@@ -17,7 +17,7 @@ bool read(const Base::CBlockPar &options, const wchar_t *key, std::wstring &valu
 }
 
 // A number of pixels, or "auto" (0): the primary display's size fitted into 1920x1080 (auto_size).
-bool dimension(const std::wstring &value, int minimum, int &result) {
+bool dimension(const std::wstring &value, int legacy_minimum, int minimum, int &result) {
     if (value == L"auto") {
         result = 0;
         return true;
@@ -28,8 +28,8 @@ bool dimension(const std::wstring &value, int minimum, int &result) {
         if (ch < L'0' || ch > L'9') return false;
         number = number * 10 + (ch - L'0');
     }
-    if (number < minimum || number > 8192) return false;
-    result = number;
+    if (number < legacy_minimum || number > 8192) return false;
+    result = std::max(number, minimum);
     return true;
 }
 
@@ -46,9 +46,9 @@ Selection resolve(const Base::CBlockPar &options) {
     Settings settings;
     std::wstring value;
     if (options.ParCount(L"ResolutionWidth") &&
-        (!read(options, L"ResolutionWidth", value) || !dimension(value, 640, settings.width))) return {{}, false};
+        (!read(options, L"ResolutionWidth", value) || !dimension(value, 640, minimum_width, settings.width))) return {{}, false};
     if (options.ParCount(L"ResolutionHeight") &&
-        (!read(options, L"ResolutionHeight", value) || !dimension(value, 480, settings.height))) return {{}, false};
+        (!read(options, L"ResolutionHeight", value) || !dimension(value, 480, minimum_height, settings.height))) return {{}, false};
     if (options.ParCount(L"WindowMode") &&
         (!read(options, L"WindowMode", value) || !mode_value(value, settings.mode))) return {{}, false};
     if (options.ParCount(L"FullscreenMode") &&
@@ -74,10 +74,10 @@ Size auto_size(Size screen) {
     constexpr int most_width = 1920, most_height = 1080;
     if (screen.width <= 0 || screen.height <= 0) return {most_width, most_height};
     if (screen.width <= most_width && screen.height <= most_height)
-        return {std::max(screen.width, 640), std::max(screen.height, 480)};
+        return {std::max(screen.width, minimum_width), std::max(screen.height, minimum_height)};
     // A larger screen: its shape, as large as fits (2560x1440 and 3840x2160 give 1920x1080).
     const double k = std::min(double(most_width) / screen.width, double(most_height) / screen.height);
-    return {std::max(int(screen.width * k), 640), std::max(int(screen.height * k), 480)};
+    return {std::max(int(screen.width * k), minimum_width), std::max(int(screen.height * k), minimum_height)};
 }
 
 const char *name(Mode mode) {
