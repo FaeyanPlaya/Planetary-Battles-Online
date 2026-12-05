@@ -2511,6 +2511,10 @@ void draw_pilot_names() {
     if (g_pilot_names.empty() || !StandaloneSettings::current().show_pilot_names)
         return;
 
+    auto *player_side = g_MatrixMap->GetPlayerSide();
+    if (!player_side)
+        return;
+
     const auto &camera = g_MatrixMap->m_Camera;
     constexpr float label_height = 11.f;
     constexpr D3DTRANSFORMSTATETYPE transforms[] = {D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION};
@@ -2525,8 +2529,9 @@ void draw_pilot_names() {
         const int pilot = object->Pilot();
         const int side = object->GetSide();
         const bool turret = object->IsLiveCannon();
-        if (pilot < 0 || !(object->IsLiveRobot() || turret) || side < 1 || side > BattleRules::side_count ||
-            (camera.FirstPerson() && object == g_MatrixMap->GetPlayerSide()->GetArcadedObject()))
+        if (side != player_side->m_Id || side < 1 || side > BattleRules::side_count ||
+            pilot < 0 || !(object->IsLiveRobot() || turret) ||
+            (camera.FirstPerson() && object == player_side->GetArcadedObject()))
             continue;
         const auto &name = pilot > 0 && std::size_t(pilot) <= g_pilot_names.size()
                                ? g_pilot_names[pilot - 1].second : g_side_pilot_names[side - 1];
