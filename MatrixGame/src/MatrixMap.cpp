@@ -3056,6 +3056,7 @@ void CMatrixMap::Draw(void) {
     m_DI.Draw();  // debug info
 
     if (interface_shown) {
+        NetBattle::draw_pilot_names();  // Over the scene, below the HUD and dialogs.
         if (m_DialogModeName) {
             if (wcscmp(m_DialogModeName, TEMPLATE_DIALOG_MENU) == 0) {
                 m_DialogModeHints[0]->DrawNow();
@@ -3965,7 +3966,7 @@ static void OkSurrenderHandler(void) {
         FinishSurrender();
 }
 
-void CMatrixMap::SurrenderSide(int side, int how) {
+void CMatrixMap::SurrenderSide(int side, int how, bool shared) {
     const DWORD bit = 1u << side;
     if (!(m_HumanSides & bit))
         return;
@@ -3974,18 +3975,27 @@ void CMatrixMap::SurrenderSide(int side, int how) {
             return;
         m_AbsentSides &= ~bit;  // kicked out (4): the AI plays the side from now on, though it stood without orders
     }
-    if ((how == 2 || how == 3 || how == 5) && !BattleRules::dropped_ai()) {
+    if ((shared || how == 2 || how == 3 || how == 5) && !BattleRules::dropped_ai()) {
         // Away with no orders: the driven robot stops being driven, the rest finish what they were told.
         m_AbsentSides |= bit;
-        GetSideById(side)->LeaveRobot();
+        GetSideById(side)->ReleasePilots();
         return;
     }
     SetHumanSides(m_HumanSides & ~bit);
-    GetSideById(side)->LeaveRobot();  // the AI plays its robots from above
-    if (side != PLAYER_SIDE || m_CatchingUp)
+    GetSideById(side)->ReleasePilots();  // the AI plays its robots from above
+    if (side != PLAYER_SIDE || m_CatchingUp || shared)
         return;
     GetPlayerSide()->PLDropAllActions();
     if (how >= 1)
+        FinishExit();
+    else
+        m_Spectating = true;
+}
+
+void CMatrixMap::FinishPersonalDeparture(int how) {
+    GetPlayerSide()->PLDropAllActions();
+    Commands::set_interface_input(false);
+    if (how == 1)
         FinishExit();
     else
         m_Spectating = true;
@@ -4098,6 +4108,12 @@ void CMatrixMap::EnterDialogMode(const wchar *hint_i) {
     Pause(true);
     SETFLAG(m_Flags, MMFLAG_DIALOG_MODE);
     m_DialogModeName = hint_i;
+
+    if (wcscmp(hint_i, TEMPLATE_DIALOG_WIN) == 0 || wcscmp(hint_i, TEMPLATE_DIALOG_LOOSE) == 0) {
+        m_ResultTimes.resize(m_SideCnt);
+        for (int i = 0; i < m_SideCnt; ++i)
+            m_ResultTimes[i] = m_Side[i].GetStatValue(STAT_TIME);
+    }
 
     if (0 != wcscmp(hint_i, TEMPLATE_DIALOG_BEGIN)) {
         g_MatrixMap->GetPlayerSide()->PLDropAllActions();

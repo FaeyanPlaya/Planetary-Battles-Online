@@ -22,33 +22,36 @@ using SettingsModel::Language;
 struct Layout {
     static constexpr int width = 1070;
     static constexpr int content_height = 600;
-    static constexpr int title_y = 24;
+    static constexpr int row_height = 22;
+    static constexpr int first_row_y = 76;
+    static constexpr int title_y = first_row_y - 2 * row_height;
     static constexpr int list_x = 40;
     static constexpr int list_width = 300;
     static constexpr int capacity_width = 30;  // the map's people, right of its name
-    static constexpr int header_y = 52;   // "Map" and "People" over the list
-    static constexpr int first_row_y = 76;
-    static constexpr int row_height = 22;
+    static constexpr int header_y = first_row_y - row_height;
     static constexpr int visible_rows = 18;
-    static constexpr int pager_y = 476;
+    static constexpr int pager_y = first_row_y + visible_rows * row_height;
     static constexpr int pager_width = 24;
     static constexpr int preview_x = 365;
-    static constexpr int preview_y = 76;
+    static constexpr int preview_y = first_row_y;
     static constexpr int preview_width = 245;
-    static constexpr int preview_height = 220;
-    static constexpr int caption_y = 302;  // the map's whole name, in two lines when it needs them
-    static constexpr int map_info_y = 346;
-    // Under the preview: the host's switches of direct robot control and its bonus, and what the bonus is.
-    static constexpr int manual_y = 374;
-    static constexpr int manual_bonus_y = 396;
-    static constexpr int manual_note_y = 418;
-    static constexpr int dropped_y = 458;  // the host's switch: a dropped person's side to the AI or without orders
-    static constexpr int resync_y = 478;   // the host's switch: a desync repaired (the person's battle replayed) or reported
+    static constexpr int caption_y = first_row_y + 10 * row_height;
+    static constexpr int preview_height = caption_y - preview_y - 4;
+    static constexpr int map_info_y = caption_y + 2 * row_height;
+    static constexpr int manual_y = map_info_y + row_height;
+    static constexpr int manual_bonus_y = manual_y + row_height;
+    static constexpr int dropped_y = manual_bonus_y + row_height;
+    static constexpr int resync_y = dropped_y + row_height;
     static constexpr int people_x = 640;
     static constexpr int people_width = 390;
-    static constexpr int people_title_y = 52;
-    static constexpr int people_y = 76;
-    static constexpr int person_height = 24;
+    static constexpr int people_title_y = header_y;
+    static constexpr int people_y = first_row_y;
+    static constexpr int people_visible_rows = 4;
+    static constexpr int people_pager_width = 22;
+    static constexpr int people_pager_x = people_x + people_width + 4;
+    static constexpr int people_pager_down_y = people_y + (people_visible_rows - 1) * row_height;
+    static constexpr int player_limit_y = people_y + people_visible_rows * row_height;
+    static constexpr int cooperative_y = player_limit_y + row_height;
     // People columns from people_x: name, side (this person's has < > to change it), bonus, ping, ready.
     static constexpr int side_column = 110;
     static constexpr int side_width = 112;
@@ -58,19 +61,18 @@ struct Layout {
     static constexpr int ping_column = 292;
     static constexpr int ping_width = 52;
     static constexpr int ready_column = 344;
-    static constexpr int bonus_title_y = 192;
-    static constexpr int bonus_y = 214;
-    static constexpr int ai_y = 298;
-    static constexpr int delay_y = 322;   // the battle's delay: the host's < >
-    static constexpr int follow_y = 344;  // the host's switch: the delay follows the pings in the battle or stays
-    static constexpr int address_y = 366;  // "Host:" and the address right of it; the host's further ones under it
+    static constexpr int bonus_title_y = cooperative_y + row_height;
+    static constexpr int bonus_y = bonus_title_y + row_height;
+    static constexpr int ai_y = bonus_y + 4 * row_height;
+    static constexpr int delay_y = ai_y + row_height;
+    static constexpr int follow_y = delay_y + row_height;
+    static constexpr int address_y = follow_y + row_height;
     static constexpr int address_label_width = 96;
-    // Under the addresses, past a line: the host's switch "only built-in personal mods", then a row per person with
-    // their own mods (the rows that fit above the status' line).
-    static constexpr int personal_bottom = 500;
-    static constexpr int status_y = 508;
-    static constexpr int legend_y = 532;
-    static constexpr int buttons_y = 566;
+    static constexpr int address_rows = 3;
+    static constexpr int personal_y = address_y + address_rows * row_height;
+    static constexpr int status_y = personal_y + 3 * row_height;
+    static constexpr int legend_y = status_y + row_height;
+    static constexpr int buttons_y = legend_y + row_height;
     static constexpr int button_step = 250;  // the bottom buttons' centres, around the window's middle
     static constexpr int button_width = 160;
     static constexpr int mod_rows = 1;  // a mod in the list: its name, its "i" and its switch (SR HD's mods menu)
@@ -142,6 +144,9 @@ struct Screen {
     MapProblem map_problem{};  // the map's map mod or files, on this PC
     int page = 0;
     std::vector<Lobby::Person> people;
+    int player_limit = 4;
+    bool cooperative = false;
+    int people_page = 0;
     int you = 0;
     int ai_resources = 0;
     bool manual_control = true;
@@ -188,9 +193,7 @@ bool map_fine(const Screen &screen);
 int mods_page_count(const Screen &screen);
 // The battle mods' rows: the first of Screen::mods.
 int battle_rows(const Screen &screen);
-// The personal block under the addresses (none without a network): the line over it, and its rows, each a row of
-// Screen::mods (mod) at y.
-int personal_line_y(const Screen &screen);
+// The personal block under the addresses (none without a network): each row of Screen::mods (mod) at y.
 struct PersonalRow {
     int mod, y;
 };
@@ -220,8 +223,12 @@ struct Hit {
     int person = -1; // the host: a client's name (asks whether to send them away)
     int kick = 0;    // the host, in the asking row: 1 send away, -1 not
     int delay = 0;   // -1 or +1: a delay arrow
+    int player_limit = 0;  // -1 or +1: host's lobby size
+    bool cooperative = false;  // host's cooperative switch
+    int people_page = 0; // -1 or +1: the people list
 };
 Hit hit(const Screen &screen, int x, int y);
+int people_page_count(const Screen &screen);
 // The window a mod's "i" opens (Screen::mods[mod]).
 ModInfo::Info mod_info(const Screen &screen, int mod);
 

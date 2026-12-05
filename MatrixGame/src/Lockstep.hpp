@@ -101,6 +101,9 @@ public:
     std::vector<int> take_host_leads() { return std::exchange(m_HostLeads, {}); }
     bool is_host() const { return m_Host; }
     int side() const { return m_Side; }
+    int pilot() const { return m_Pilot; }
+    void set_pilot(int pilot) { m_Pilot = pilot; }
+    int peer_pilot(int peer) const { return m_Peers[peer].pilot; }
     bool alone() const;  // every other peer has gone
     bool peer_live(int peer) const;
     int peer_side(int peer) const;
@@ -123,7 +126,7 @@ public:
     // is looked for; play_alone ends that: the other people's sides (`others`, the host's among them) pass to the AI
     // and this person's orders run here.
     bool host_lost() const { return !m_Host && !m_Solo && !m_Peers[0].live && m_Dropped == 0 && m_Resync < 0; }
-    void play_alone(const std::vector<int> &others);
+    void play_alone(const std::vector<int> &others, const std::vector<int> &teammate_pilots = {});
     bool solo() const { return m_Solo; }
     // Client with the host lost: this peer is the relay of the people of `sides` (the old host's among them), the
     // battle holding; none is in until member().
@@ -157,6 +160,8 @@ public:
     // Client: the host has removed this person from the battle: 1 for not answering, 2 by its choice, 3 kicked out
     // for good; 0 not.
     int dropped() const { return m_Dropped; }
+    // A client left or surrendered while someone else still controls its side.
+    std::optional<int> take_personal_departure(int now);
 
     // Host: the peer's person may come back, however they went (left, lost the connection, did not answer, the host went
     // on without them), unless they gave up or the host kicked them out.
@@ -189,6 +194,7 @@ public:
 private:
     struct Peer {
         int side = 0;
+        int pilot = 0;
         bool live = true;
         bool ready = false;
         bool surrendered = false;  // this side's leaving Surrender is in a turn (its own or the host's)
@@ -229,8 +235,10 @@ private:
     Config m_Config;
     bool m_Host;
     int m_Side;
+    int m_Pilot = 0;
     bool m_Started = false;
     bool m_OwnReady = false;
+    bool m_OwnDeparted = false;
     int m_Closed;  // last own turn sent (host: collected)
     int m_Known;   // last turn whose commands are all scheduled here
     std::map<int, std::vector<Commands::Command>> m_Pending;  // own commands by turn, until known
@@ -238,6 +246,7 @@ private:
     std::vector<Commands::Command> m_Incoming;  // client: commands of the host turn being received
     std::optional<std::vector<std::pair<int, int>>> m_Waits;  // client: the host's latest W line
     int m_Dropped = 0;
+    std::optional<std::pair<int, int>> m_PersonalDeparture;  // simulation time, surrender reason
     std::vector<std::string> m_History;  // every whole turn so far (C and A lines; a client's as the host sent them)
     std::map<int, std::size_t> m_TurnEnd;  // turn -> m_History's size after its A line
     std::vector<std::string> m_IncomingLines;  // client: the C lines of m_Incoming

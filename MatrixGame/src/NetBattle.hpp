@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // A battle shared by several game processes: the host chooses the map, seed and rules (each
@@ -39,6 +40,7 @@
 //                        base's first free place as a click does (tests)
 //   --net-test-drive <ms>,<length>  enter this person's first robot at this game time and drive it for this
 //                        much game time (forward, turning, firing, back) through the keys' commands (tests)
+//   --net-test-drive-seed <n>  pick an available robot with a local random seed independent of the battle
 //   --net-manual <control>,<bonus>  host: direct robot control and its bonus, 0 or 1 each; default 1,1
 //   --net-rejoin [address:]port  come back to a battle under way after losing the connection (the key from
 //                        CFG\rejoin.txt, written when the battle started)
@@ -71,6 +73,7 @@
 //                        alone against the AI)
 //   --lobby-map <map>    host: the map chosen when the lobby opens
 //   --lobby-start <n>    host: start once n people are in and every client is ready
+//   --lobby-coop         host: enable co-op, including for automatic lobby tests
 //   --lobby-ready        client: ready as soon as it is in
 //   --lobby-bonus <name> this person's bonus (None, AirSupport, ReinforcedArmor)
 //   --lobby-side <n>     this person's side, chosen once the map's sides are known
@@ -90,6 +93,7 @@ struct Options {
     int port = 27960;
     std::wstring lobby_map;
     int lobby_start = 0;
+    bool lobby_coop = false;
     bool lobby_ready = false;
     std::optional<BattleChoice::Bonus> lobby_bonus;
     int lobby_side = 0;
@@ -113,6 +117,7 @@ struct Options {
     int test_hang_ms = -1, test_hang_length = 0;
     int test_turret_ms = -1, test_turret_length = 0;
     int test_drive_ms = -1, test_drive_length = 0;
+    int test_drive_seed = 0;
     int manual_control = 1, manual_bonus = 1;
     int wait_s = 300;  // how long the host waits for people and a client for the host
     bool rejoin = false;  // --net-rejoin
@@ -152,14 +157,17 @@ struct Start {
     BattleRules::Rules rules;
     int side = 1;              // this peer's side
     int host_side = 1;
+    int pilot = 0;             // this peer's participant slot, zero on a one-person side
     unsigned human_sides = 0;  // bit per side id
     Lockstep::Config config;
     std::array<std::wstring, BattleRules::side_count> names;  // the people's PlayerNames by side; empty: none
+    std::vector<std::pair<int, std::wstring>> players;  // all lobby players by side, including shared-side teammates
     std::string key;  // a client's: proves it is this side's person when coming back (rejoin); empty: none
     std::string map_hash;  // the host's map file (Lobby::State::map_hash): a client that lacks it reads its copy
                            // (MapShare); empty: not given
     // Host: the lobby's delay was Auto: in the battle it follows the pings both ways; else config.delay is the least.
     bool delay_auto = true;
+    std::vector<int> client_sides;  // host's connected clients, in lobby join order; sides may repeat in co-op
 };
 
 // A client's way back to its battle (CFG\rejoin.txt, written when the battle starts, forgotten when the
@@ -212,6 +220,7 @@ const std::wstring &restart_arguments();
 // again on its map, the clients join it), else at the startup menu. True when run asked for that;
 // restart_to_menu starts it.
 bool return_to_menu();
+void draw_pilot_names();
 bool restart_to_menu();
 
 // Before the battle loads. Host: waits for the other people and sends them the map, seed and rules.

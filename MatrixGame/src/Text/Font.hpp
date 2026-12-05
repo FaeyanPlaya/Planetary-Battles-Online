@@ -35,6 +35,7 @@ private:
 };
 
 Font& GetFont(IDirect3DDevice9* device, std::wstring_view font_name);
+LPD3DXSPRITE GetWorldTextSprite(IDirect3DDevice9* device);
 
 // Releases the fonts (and their hold on the device) before the device goes. The engine is a DLL: whatever is left
 // for its static destructors is released while Windows unloads it, after the driver's threads have stopped, and the

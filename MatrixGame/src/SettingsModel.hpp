@@ -48,6 +48,7 @@ enum class Row {
     ResourcePacks,   // opens the resource packs page (PackMenu): from the next start
     GameplayGroup,
     CameraSpeed,
+    PilotNames,
     RandomGenerator,
     DelayedDamage,
     Keys,            // opens the keys page (18, key rebinding)

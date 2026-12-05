@@ -12,6 +12,7 @@
 #include "MatrixFlyer.hpp"
 #include "Commands.hpp"
 
+#include <array>
 #include <vector>
 
 //#define MAX_ROBOTS_BUILD        10
@@ -416,13 +417,18 @@ private:
 
     int m_Statistic[MAX_STATISTICS];
 
-    CMatrixMapStatic *m_Arcaded;
-    int m_DriveKeys = 0;
-    D3DXVECTOR3 m_DriveAim{0, 0, 0};
-    // A shared battle's aim moves on between its commands at the rate of the last two (the hull would
-    // otherwise turn in steps of a turn): per ms in x and y, from the game time of the last command.
-    D3DXVECTOR2 m_DriveAimRate{0, 0};
-    int m_DriveAimTime = 0;
+    struct PilotState {
+        CMatrixMapStatic *object = nullptr;
+        int keys = 0;
+        D3DXVECTOR3 aim{0, 0, 0};
+        D3DXVECTOR2 aim_rate{0, 0};  // aim extrapolation between network inputs, in units per ms
+        int aim_time = 0;
+    };
+    std::array<PilotState, Commands::max_pilot + 1> m_Pilots;
+    CMatrixMapStatic *m_Arcaded;  // this process's camera and interface only
+    bool IsLocalPilot(int pilot) const;
+    void SetPilotObject(int pilot, CMatrixMapStatic *object);
+    void ApplyDriveInput(PilotState &pilot, const Commands::Command &command);
     // Interface: the input issued last and when; the robot whose leaving was asked (0 none).
     int m_DriveSentKeys = -1;
     D3DXVECTOR3 m_DriveSentAim{0, 0, 0};
@@ -595,10 +601,12 @@ public:
     CMatrixMapStatic *GetArcadedObject(void) { return m_Arcaded; }
     void SetArcadedObject(CMatrixMapStatic *o);
 
-    // Direct control: the person of this side "in" a robot (m_Arcaded) and what they hold. Both change
-    // only by drive commands, so every peer runs the driven robot alike.
-    int DriveKeys() const { return m_DriveKeys; }  // Commands::DRIVE_* bits
-    D3DXVECTOR3 DriveAim() const;
+    int DriveKeys(int pilot) const { return m_Pilots[pilot].keys; }  // Commands::DRIVE_* bits
+    int DriveKeys() const { return DriveKeys(Commands::local_pilot()); }
+    D3DXVECTOR3 DriveAim(int pilot) const;
+    D3DXVECTOR3 DriveAim() const { return DriveAim(Commands::local_pilot()); }
+    void TaktDrivenRobots(int step);
+    void ForgetDrivenObject(CMatrixMapStatic &object);
     // Interface (this client's side): asks to enter the robot or turret, leave it or blow the robot up.
     void RequestDrive(Commands::DriveAction action, CMatrixMapStatic *robot);
     // Interface, every frame in a robot: issues the held keys and the aim when they change.
@@ -618,7 +626,8 @@ public:
     void ExecuteTurretDrive(const Commands::Command &command, CMatrixCannon *cannon);
     // The side leaves its robot (a command, its death, the side passing to the AI); this client's
     // interface then shows the battle from above again.
-    void LeaveRobot();
+    void LeaveRobot(int pilot);
+    void ReleasePilots();
     static constexpr int drive_aim_period_ms = 100;  // a shared battle's aim: one a turn at most
 
     D3DXVECTOR3 CorrectArcadedRobotArmorP(D3DXVECTOR3 &p, CMatrixRobot *robot);

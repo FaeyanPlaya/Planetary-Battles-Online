@@ -115,7 +115,9 @@ bool needs_restart(int row) {
 int row_top(int place) { return Layout::first_row_y + place * Layout::row_height; }
 
 std::vector<Resolution> resolution_choices(std::vector<Resolution> modes, Resolution current) {
-    std::erase_if(modes, [](const Resolution &mode) { return mode.width < 640 || mode.height < 480; });
+    std::erase_if(modes, [](const Resolution &mode) {
+        return mode.width < Display::minimum_width || mode.height < Display::minimum_height;
+    });
     modes.push_back(current);
     std::ranges::sort(modes, [](const Resolution &a, const Resolution &b) {
         return a.width != b.width ? a.width < b.width : a.height < b.height;
@@ -190,7 +192,9 @@ std::string Window::row_mod(int row) const {
     }
 }
 
-bool Window::info_row(int row) const { return !row_mod(row).empty(); }
+bool Window::info_row(int row) const {
+    return !row_mod(row).empty();
+}
 
 bool Window::switch_row(int row) const { return info_row(row) && row != static_cast<int>(Row::FarView); }
 
@@ -473,6 +477,7 @@ bool Window::change(int row, int direction) {
         case Row::Skybox: values.skybox = cycle(skyboxes, values.skybox, direction); break;
         case Row::RobotShadows: values.robot_shadows = !values.robot_shadows; break;
         case Row::ShowFps: values.show_fps = !values.show_fps; break;
+        case Row::PilotNames: values.show_pilot_names = !values.show_pilot_names; break;
         case Row::FarView: {
             const int next = cycle(far_views, personal("farview") ? values.far_view_scale : 0, direction);
             set_personal("farview", next != 0);
@@ -632,6 +637,7 @@ std::wstring Window::label(int row) const {
         case Row::Mods: result = text(L"Mods", L"\u041c\u043e\u0434\u044b"); break;
         case Row::Shaders: result = text(L"Shaders", L"\u0428\u0435\u0439\u0434\u0435\u0440\u044b"); break;
         case Row::ResourcePacks: result = text(L"Resource packs", L"Ресурспаки"); break;
+        case Row::PilotNames: result = text(L"Player name in manual control", L"Ник игрока в ручном управлении"); break;
         case Row::CameraSpeed:
             result = text(L"Camera speed", L"\u0421\u043a\u043e\u0440\u043e\u0441\u0442\u044c \u043a\u0430\u043c"
                                            L"\u0435\u0440\u044b");
@@ -702,6 +708,7 @@ std::wstring Window::value(int row) const {
             return {};
         case Row::RobotShadows: return on_off(values.robot_shadows);
         case Row::ShowFps: return on_off(values.show_fps);
+        case Row::PilotNames: return on_off(values.show_pilot_names);
         case Row::FarView: {
             if (!personal("farview")) return on_off(false);
             const int scale = values.far_view_scale;
@@ -1170,7 +1177,7 @@ std::vector<Placed> pack_frames(const Window &window) {
             if (menu.packs()[shown[place]].icon.empty())
                 add(x + 2, y + 2, PL::icon, PL::icon, arrow_color(), with_alpha(text_color(), 0x14));
             if (menu.icon_hover(side, place))
-                add(x + 2, y + 2, PL::icon, PL::icon, selected_color(), with_alpha(0xFF000000, 0x80));
+                add(x + 2, y + 2, PL::icon, PL::icon, 0x80000000, 0x80000000);
         }
     }
     for (const auto &button : menu.buttons()) {
@@ -1284,7 +1291,7 @@ std::wstring options_text(const Window &window) {
         const uint32_t arrows = selected ? selected_color() : arrow_color();
         const int indent = window.nested_row(row) ? 2 * option_indent : option_indent;
         // A mod's row: its "i" left of the value; on or off, a switch in the value's place.
-        const bool info = window.mods_page() && window.info_row(row);
+        const bool info = window.info_row(row);
         const int label_right = info ? Layout::info_x - 4 : Layout::previous_x;
         result += text_element(window.label(row), L"Font.Heavy14", color, Layout::label_x + indent, y,
                                label_right - Layout::label_x - indent, 0);
@@ -1292,7 +1299,7 @@ std::wstring options_text(const Window &window) {
             result += L"|_POS:" + std::to_wstring(x) + L":" + std::to_wstring(y) + L"|_BITMAP:" + bitmap + L":B";
         };
         if (info) button(Layout::info_x, info_bitmap());
-        if (info && window.switch_row(row)) {
+        if (window.mods_page() && info && window.switch_row(row)) {
             button(Layout::switch_x, switch_bitmap(enabled && window.switched_on(row)));
             continue;
         }

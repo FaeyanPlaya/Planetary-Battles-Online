@@ -130,4 +130,9 @@ public:
     void DrawNow(void);
     static void DrawAll(void);
     static void ClearAll(void);
+    void SetDrawScale(float scale) { m_DrawScale = scale; }
+    int Scaled(int pixels) const { return Float2Int(pixels * m_DrawScale); }
+
+private:
+    float m_DrawScale = 1.0f;
 };

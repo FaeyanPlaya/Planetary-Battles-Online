@@ -33,6 +33,9 @@ public:
     // sides: the map's playable sides (MapSides), 0 while not read; choices it lacks are dropped.
     void set_map(const std::wstring &map, unsigned sides, const std::string &map_hash = {}, const std::string &map_pack = {});
     void set_map_sides(unsigned sides);
+    // Lobby options owned by the host. The limit includes the host.
+    void set_player_limit(int people);
+    void set_cooperative(bool on);
     // A person's side (0: any). Refused when the map lacks it; several people may choose one side
     // (MapSides::resolve draws among them at the start).
     bool choose_side(int person, int side);

@@ -39,6 +39,8 @@ Font &FontCache::Get(std::wstring_view name) {
     };
     if (const int px = sized(L"Font.Heavy"))
         return m_Made.try_emplace(std::wstring(name), m_Maker(m_Device, L"Verdana", size_t(px))).first->second;
+    if (m_Maker && name == L"Font.Pilot")
+        return m_Made.try_emplace(std::wstring(name), m_Maker(m_Device, L"Verdana", pilot_font_height)).first->second;
     if (const int px = sized(L"Font.Arrows"))  // Verdana has no arrows (the keys page's scroll marks)
         return m_Made.try_emplace(std::wstring(name), m_Maker(m_Device, L"Arial", size_t(px))).first->second;
     if (const int px = sized(L"Font.Title"))

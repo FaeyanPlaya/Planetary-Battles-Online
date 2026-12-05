@@ -30,8 +30,8 @@
 // (rules and start are NetBattle's, sent once the host has loaded the map.)
 namespace Lobby {
 
-constexpr int protocol_version = 12;
-constexpr int max_people = 4;
+constexpr int protocol_version = 14;
+constexpr int max_people = 16;
 constexpr int default_port = 27960;
 
 // A mod: its id and the fingerprint of the folder (Mods::Mod): a battle mod the host chose, a person's own mod.
@@ -66,6 +66,8 @@ struct State {
     std::vector<ModRef> mods{};  // the battle's mods (BattleRules::Rules::mods)
     std::string map_pack{};      // the map's map mod, "<id>:<fingerprint>" (MapPacks::ref); empty: the game's map
     bool verified_only = false;  // the host's: only verified personal mods play (BattleRules::Rules::verified_personal)
+    int player_limit = 4;        // host's lobby limit, including the host (2..max_people)
+    bool cooperative = false;    // shared-side control; only the host changes it
     bool operator==(const State &) const = default;
 };
 

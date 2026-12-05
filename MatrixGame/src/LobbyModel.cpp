@@ -1,13 +1,17 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "LobbyModel.hpp"
+#include "BattleRules.hpp"
 #include "UiTheme.hpp"
 #include "Factions.hpp"
 #include "Lockstep.hpp"
 #include "PlayerName.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cwctype>
+#include <optional>
 
 namespace LobbyModel {
 namespace {
@@ -37,36 +41,22 @@ int people(const Screen &s) { return int(s.people.size()); }
 
 int px(const Screen &s, int value) { return LobbyModel::px(s.scale, value); }
 
-// The font drawn at the screen's scale: the menu's Verdana, heavier, the title in the Rangers face (capitals only).
+int font_size(std::wstring_view font) {
+    if (font == L"Font.2Small") return 13;
+    if (font == L"Font.2Mini" || font == L"Font.2Ranger") return 12;
+    return 14;
+}
+
+// The font drawn at the screen's scale: heavier Verdana, with the title in the Rangers face (capitals only).
 std::wstring sized_font(double scale, const wchar_t *font) {
-    const std::wstring_view f = font;
-    const bool title = f == L"Font.2Ranger";
-    const int base = title ? 12 : f == L"Font.2Mini" ? 12 : f == L"Font.2Small" ? 13 : 14;
-    return (title ? L"Font.Title" : L"Font.Heavy") + std::to_wstring(std::max(6, LobbyModel::px(scale, base)));
+    const bool title = std::wstring_view(font) == L"Font.2Ranger";
+    return (title ? L"Font.Title" : L"Font.Heavy") + std::to_wstring(std::max(6, LobbyModel::px(scale, font_size(font))));
 }
 std::wstring sized_font(const Screen &s, const wchar_t *font) { return sized_font(s.scale, font); }
 
-// Lines of `text` broken at its spaces to fit `width` pixels of `font` (the drawing's own breaking also tears off a
-// punctuation mark that does not fit: "word\n; next"). Whole without a way to measure (tests).
-std::wstring wrapped(const Screen &s, const std::wstring &text, const wchar_t *font, int width) {
-    if (!s.text_width) return text;
-    std::wstring result, line;
-    for (std::size_t at = 0; at <= text.size();) {
-        const std::size_t end = std::min(text.find(L' ', at), text.size());
-        const std::wstring word = text.substr(at, end - at);
-        if (!line.empty() && s.text_width(line + L" " + word, font) > width) {
-            result += line + L"\n";
-            line = word;
-        }
-        else line += (line.empty() ? L"" : L" ") + word;
-        at = end + 1;
-    }
-    return result + line;
-}
-
-// A text in the grid's units (SettingsModel::text_element at the screen's scale), `height` tall.
+// Text in a single row of the grid (SettingsModel::text_element at the screen's scale).
 std::wstring el(double scale, const std::wstring &text, const wchar_t *font, uint32_t color, int x, int y, int width,
-                int align, int height = Layout::row_height - 1) {
+                int align) {
     const auto p = [scale](int value) { return LobbyModel::px(scale, value); };
     // The Rangers face has no Yo: a title's is drawn as Ye, as Russian print often does.
     std::wstring shown = text;
@@ -75,15 +65,20 @@ std::wstring el(double scale, const std::wstring &text, const wchar_t *font, uin
             if (ch == L'\u0451') ch = L'\u0435';
             else if (ch == L'\u0401') ch = L'\u0415';
     auto element = text_element(shown, sized_font(scale, font).c_str(), color, p(x), p(y), p(width), align);
-    // The settings' box height, whatever it is, becomes this one (a description takes two lines).
     const std::wstring key = L"|_HEIGHT:";
     if (const auto at = element.find(key); at != std::wstring::npos)
-        element.replace(at, element.find(L'|', at + 1) - at, key + std::to_wstring(p(height)));
+        element.replace(at, element.find(L'|', at + 1) - at, key + std::to_wstring(p(Layout::row_height - 1)));
     return element;
 }
 std::wstring el(const Screen &s, const std::wstring &text, const wchar_t *font, uint32_t color, int x, int y, int width,
-                int align, int height = Layout::row_height - 1) {
-    return el(s.scale, text, font, color, x, y, width, align, height);
+                int align) {
+    // Keep font sizes aligned within the same row.
+    return el(s.scale, text, font, color, x, y + 14 - font_size(font), width, align);
+}
+
+std::wstring row_button(const Screen &s, int x, int y, int size, const std::wstring &bitmap) {
+    return L"|_POS:" + std::to_wstring(px(s, x)) + L":" +
+           std::to_wstring(px(s, y + (Layout::row_height - size) / 2)) + L"|_BITMAP:" + bitmap + L":B";
 }
 
 std::wstring delay_label(Language l, int delay, int auto_ms) {
@@ -159,11 +154,24 @@ Fitted fit_row(const Screen &s, const std::wstring &text, int width) {
 }
 
 bool offered(const Screen &s, int index) {
-    return index >= 0 && index < int(s.maps.size()) && s.maps[index].capacity >= std::max(2, people(s));
+    int required = people(s);
+    if (s.cooperative && index >= 0 && index < int(s.maps.size()) && s.maps[index].capacity > 0) {
+        unsigned selected = 0;
+        int any = 0;
+        for (const Lobby::Person &person : s.people) {
+            if (!person.side) ++any;
+            else selected |= 1u << person.side;
+        }
+        const int chosen_teams = std::popcount(selected);
+        const int remaining = std::max(0, s.maps[index].capacity - chosen_teams);
+        required = chosen_teams + std::min(any, remaining);
+    }
+    return index >= 0 && index < int(s.maps.size()) && s.maps[index].capacity >= std::max(2, required);
 }
 
 bool can_start(const Screen &s) {
-    return s.host && people(s) >= (s.local ? 1 : 2) && offered(s, s.selected) && map_fine(s) && mods_fine(s) &&
+    return s.host && people(s) >= (s.local ? 1 : 2) && people(s) <= s.player_limit &&
+           (s.local || s.cooperative || people(s) <= 4) && offered(s, s.selected) && map_fine(s) && mods_fine(s) &&
            Lobby::clients_ready({{}, 0, s.people, {}});
 }
 
@@ -184,18 +192,12 @@ int battle_rows(const Screen &s) {
                s.mods.begin());
 }
 
-namespace {
-int address_lines(const Screen &s) { return 1 + int(std::count(s.address.begin(), s.address.end(), L',')); }
-}  // namespace
-
-int personal_line_y(const Screen &s) { return Layout::address_y + address_lines(s) * Layout::row_height + 4; }
-
 std::vector<PersonalRow> personal_rows(const Screen &s) {
     std::vector<PersonalRow> rows;
     if (s.local) return rows;
-    const int first = personal_line_y(s) + 6;
-    for (int i = battle_rows(s); i < int(s.mods.size()); ++i)
-        rows.push_back({i, first + (i - battle_rows(s)) * Layout::row_height});
+    const int first = battle_rows(s);
+    for (int i = first; i < int(s.mods.size()); ++i)
+        rows.push_back({i, Layout::personal_y + (i - first) * Layout::row_height});
     return rows;
 }
 
@@ -215,9 +217,26 @@ int page_count(const Screen &s) {
     return std::max(1, (int(s.maps.size()) + Layout::visible_rows - 1) / Layout::visible_rows);
 }
 
+int people_page_count(const Screen &s) {
+    const int slots = s.local ? people(s) : std::max(people(s), s.player_limit);
+    return std::max(1, (slots + Layout::people_visible_rows - 1) / Layout::people_visible_rows);
+}
+
 int page_of(int row) { return std::max(0, row) / Layout::visible_rows; }
 
 namespace {
+bool shared_bonus_choices_differ(const Screen &s) {
+    if (!s.cooperative) return false;
+    std::array<std::optional<BattleChoice::Bonus>, BattleRules::side_count> chosen;
+    for (const Lobby::Person &p : s.people) {
+        if (p.side < 1 || p.side > BattleRules::side_count) continue;
+        auto &bonus = chosen[p.side - 1];
+        if (bonus && *bonus != p.bonus) return true;
+        bonus = p.bonus;
+    }
+    return false;
+}
+
 std::wstring sort_key(const std::wstring &name) {
     std::wstring key = name;
     for (auto &ch : key) {
@@ -256,16 +275,18 @@ int row_of(const Screen &s, int index) {
 }
 
 const std::vector<Line> &separators() {
+    constexpr int gap = 4;
+    constexpr int column_end = Layout::pager_y + Layout::row_height;
     static const std::vector<Line> lines = {
-        {352, Layout::header_y, 440, true},                                       // maps | preview
-        {625, Layout::header_y, 440, true},                                       // preview | people
-        {Layout::preview_x, 372, Layout::preview_width, false},                   // map info | direct control
-        {Layout::people_x, 184, Layout::people_width, false},                     // people | bonus
-        {Layout::people_x, 290, Layout::people_width, false},                     // bonus | AI resources, delay
-        {Layout::people_x, Layout::address_y - 4, Layout::people_width, false},   // delay | address
-        {Layout::list_x, 500, Layout::width - 2 * Layout::list_x, false},         // over the status
-        {Layout::list_x, 558, Layout::width - 2 * Layout::list_x, false},         // over the buttons
-        {Layout::people_x, 0, Layout::people_width, false},                       // addresses | personal mods (y: personal_line_y)
+        {352, Layout::header_y, column_end - Layout::header_y, true},                   // maps | preview
+        {625, Layout::header_y, column_end - Layout::header_y, true},                   // preview | people
+        {Layout::preview_x, Layout::manual_y - gap, Layout::preview_width, false},      // map info | direct control
+        {Layout::people_x, Layout::bonus_title_y - gap, Layout::people_width, false},   // people | bonus
+        {Layout::people_x, Layout::ai_y - gap, Layout::people_width, false},            // bonus | AI resources, delay
+        {Layout::people_x, Layout::address_y - gap, Layout::people_width, false},       // delay | address
+        {Layout::list_x, Layout::status_y - gap, Layout::width - 2 * Layout::list_x, false},
+        {Layout::list_x, Layout::buttons_y - gap, Layout::width - 2 * Layout::list_x, false},
+        {Layout::people_x, Layout::personal_y - gap, Layout::people_width, false},      // addresses | personal mods
     };
     return lines;
 }
@@ -282,6 +303,13 @@ int button_x(const Screen &s, Button button) {
 }
 
 Hit hit(const Screen &s, int x, int y) {
+    if (!s.local && people_page_count(s) > 1 && x >= Layout::people_pager_x &&
+        x < Layout::people_pager_x + Layout::people_pager_width) {
+        if (y >= Layout::people_title_y && y < Layout::people_title_y + Layout::row_height)
+            return s.people_page > 0 ? Hit{.people_page = -1} : Hit{};
+        if (y >= Layout::people_pager_down_y && y < Layout::people_pager_down_y + Layout::row_height)
+            return s.people_page + 1 < people_page_count(s) ? Hit{.people_page = 1} : Hit{};
+    }
     if (y >= Layout::buttons_y && y < Layout::buttons_y + Layout::row_height) {
         const auto on = [&](Button b) { return x >= button_x(s, b) && x < button_x(s, b) + Layout::button_width; };
         if (on(Button::Primary)) return {.action = 1};
@@ -291,21 +319,29 @@ Hit hit(const Screen &s, int x, int y) {
         return {};
     }
     if (x >= Layout::people_x && x < Layout::people_x + Layout::people_width) {
+        if (s.host && !s.local && y >= Layout::player_limit_y && y < Layout::player_limit_y + Layout::row_height) {
+            if (x < Layout::people_x + Layout::people_pager_width) return {.player_limit = -1};
+            if (x >= Layout::people_x + Layout::people_width - Layout::people_pager_width) return {.player_limit = 1};
+        }
+        if (s.host && !s.local && y >= Layout::cooperative_y && y < Layout::cooperative_y + Layout::row_height)
+            return {.cooperative = true};
         for (const PersonalRow &row : personal_rows(s))
             if (y >= row.y && y < row.y + Layout::row_height) {
                 const int info_x = Layout::people_x + Layout::people_width - Layout::toggle_size - 6 - Layout::info_size;
                 return {.mod = row.mod, .info = x >= info_x && x < info_x + Layout::info_size};
             }
         // The host's: a client's name asks whether to send them away; that row then answers.
-        if (s.host && !s.local && y >= Layout::people_y + Layout::person_height && y < Layout::people_y + people(s) * Layout::person_height) {
-            const int person = (y - Layout::people_y) / Layout::person_height;
+        const int row = (y - Layout::people_y) / Layout::row_height;
+        const int person = s.people_page * Layout::people_visible_rows + row;
+        if (y >= Layout::people_y && row < Layout::people_visible_rows && person < people(s) && s.host && !s.local && person > 0) {
             if (person == s.kick_asked && x >= Layout::people_x + Layout::bonus_column)
                 return {.kick = x < Layout::people_x + Layout::ready_column ? 1 : -1};
             if (x < Layout::people_x + Layout::side_column) return {.person = person};
         }
-        const int own_y = Layout::people_y + s.you * Layout::person_height;
+        const int own_row = s.you - s.people_page * Layout::people_visible_rows;
+        const int own_y = Layout::people_y + own_row * Layout::row_height;
         const int side_x = Layout::people_x + Layout::side_column;
-        if (s.you >= 0 && s.you < people(s) && y >= own_y && y < own_y + Layout::person_height && x >= side_x &&
+        if (own_row >= 0 && own_row < Layout::people_visible_rows && s.you < people(s) && y >= own_y && y < own_y + Layout::row_height && x >= side_x &&
             x < side_x + Layout::side_width)
             return {.side = x < side_x + Layout::side_width / 2 ? -1 : 1};
         if (y >= Layout::bonus_y && y < Layout::bonus_y + 3 * Layout::row_height)
@@ -344,6 +380,7 @@ Hit hit(const Screen &s, int x, int y) {
     if (y >= Layout::header_y && y < Layout::first_row_y)
         return {.sort = int(x < Layout::list_x + Layout::list_width - 60 ? MapSort::Name : MapSort::People)};
     if (y >= Layout::pager_y && y < Layout::pager_y + Layout::row_height) {
+        if (!s.cooperative && people(s) > 4) return {};
         if (x < Layout::list_x + Layout::pager_width) return {.page = -1};
         if (x >= Layout::list_x + Layout::list_width - Layout::pager_width) return {.page = 1};
         return {};
@@ -402,6 +439,8 @@ std::wstring map_problem_text(const Screen &s) {
 std::wstring status(const Screen &s) {
     const Language l = s.language;
     const MapRow *map = selected_row(s);
+    const wchar_t *random_bonus = text(l, L" The shared bonus will be drawn at the start.",
+                                         L" Бонус стороны будет выбран случайно при старте.");
     if (!s.conflicts.empty() && !s.loading)
         return text(l, L"The mods ", L"Моды «") + s.conflicts[0].first + text(l, L" and ", L"» и «") +
                s.conflicts[0].second +
@@ -432,9 +471,14 @@ std::wstring status(const Screen &s) {
         if (map->capacity >= 0 && !offered(s, s.selected))
             return text(l, L"The map does not take everyone; the host is choosing another.",
                         L"\u041a\u0430\u0440\u0442\u0430 \u043d\u0435 \u0432\u043c\u0435\u0449\u0430\u0435\u0442 \u0432\u0441\u0435\u0445, \u0445\u043e\u0441\u0442 \u0432\u044b\u0431\u0438\u0440\u0430\u0435\u0442 \u0434\u0440\u0443\u0433\u0443\u044e.");
-        if (s.you > 0 && s.you < people(s) && s.people[s.you].ready)
+        const bool ready = s.you > 0 && s.you < people(s) && s.people[s.you].ready;
+        if (shared_bonus_choices_differ(s))
+            return std::wstring(ready ? text(l, L"You are ready.", L"Вы готовы.")
+                                      : text(l, L"Press Ready when you are.", L"Нажмите «Готов», когда будете готовы.")) +
+                   random_bonus;
+        if (ready)
             return text(l, L"You are ready. Waiting for the host to start.", L"\u0412\u044b \u0433\u043e\u0442\u043e\u0432\u044b. \u0416\u0434\u0451\u043c, \u043a\u043e\u0433\u0434\u0430 \u0445\u043e\u0441\u0442 \u043d\u0430\u0447\u043d\u0451\u0442.");
-        if (sides_coincide(s))
+        if (sides_coincide(s) && !s.cooperative)
             return text(l, L"Coinciding sides are drawn at the start. Press Ready when you are.",
                         L"\u0421\u043e\u0432\u043f\u0430\u0432\u0448\u0438\u0435 \u0441\u0442\u043e\u0440\u043e\u043d\u044b \u0440\u0430\u0441\u043f\u0440\u0435\u0434\u0435\u043b\u044f\u0442\u0441\u044f \u0441\u043b\u0443\u0447\u0430\u0439\u043d\u043e. \u041d\u0430\u0436\u043c\u0438\u0442\u0435 \"\u0413\u043e\u0442\u043e\u0432\".");
         return text(l, L"Press Ready when you are.", L"\u041d\u0430\u0436\u043c\u0438\u0442\u0435 \"\u0413\u043e\u0442\u043e\u0432\", \u043a\u043e\u0433\u0434\u0430 \u0431\u0443\u0434\u0435\u0442\u0435 \u0433\u043e\u0442\u043e\u0432\u044b.");
@@ -451,6 +495,12 @@ std::wstring status(const Screen &s) {
     }
     if (map && !map_fine(s)) return map_problem_text(s);
     if (people(s) < 2) return text(l, L"Waiting for people: tell them the address below.", L"\u0416\u0434\u0451\u043c \u0438\u0433\u0440\u043e\u043a\u043e\u0432: \u0441\u043e\u043e\u0431\u0449\u0438\u0442\u0435 \u0438\u043c \u0430\u0434\u0440\u0435\u0441 \u043d\u0438\u0436\u0435.");
+    if (!s.cooperative && people(s) > 4)
+        return text(l, L"Too many players for classic teams: turn Cooperative on or remove players.",
+                    L"\u0421\u043b\u0438\u0448\u043a\u043e\u043c \u043c\u043d\u043e\u0433\u043e \u0438\u0433\u0440\u043e\u043a\u043e\u0432: \u0432\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u043a\u043e\u043e\u043f\u0435\u0440\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u0440\u0435\u0436\u0438\u043c \u0438\u043b\u0438 \u0443\u043c\u0435\u043d\u044c\u0448\u0438\u0442\u0435 \u0441\u043e\u0441\u0442\u0430\u0432 \u043b\u043e\u0431\u0431\u0438.");
+    if (people(s) > s.player_limit)
+        return text(l, L"The lobby is over its player limit. Increase the limit or remove players.",
+                    L"\u0412 \u043b\u043e\u0431\u0431\u0438 \u0438\u0433\u0440\u043e\u043a\u043e\u0432 \u0431\u043e\u043b\u044c\u0448\u0435 \u043b\u0438\u043c\u0438\u0442\u0430. \u0423\u0432\u0435\u043b\u0438\u0447\u044c\u0442\u0435 \u043b\u0438\u043c\u0438\u0442 \u0438\u043b\u0438 \u0443\u0434\u0430\u043b\u0438\u0442\u0435 \u0438\u0433\u0440\u043e\u043a\u043e\u0432.");
     if (!map) return text(l, L"Choose a map.", L"\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043a\u0430\u0440\u0442\u0443.");
     if (map->capacity < 0) return text(l, L"Checking the map...", L"\u041f\u0440\u043e\u0432\u0435\u0440\u044f\u0435\u043c \u043a\u0430\u0440\u0442\u0443...");
     if (!map_fine(s)) return map_problem_text(s);
@@ -458,9 +508,14 @@ std::wstring status(const Screen &s) {
         return text(l, L"The map takes up to ", L"\u041a\u0430\u0440\u0442\u0430 \u0432\u043c\u0435\u0449\u0430\u0435\u0442 \u0434\u043e ") + std::to_wstring(map->capacity) +
                text(l, L" people, the lobby has ", L" \u0438\u0433\u0440\u043e\u043a\u043e\u0432, \u0430 \u0432 \u043b\u043e\u0431\u0431\u0438 ") + std::to_wstring(people(s)) +
                text(l, L". Choose another.", L". \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0434\u0440\u0443\u0433\u0443\u044e.");
-    if (sides_coincide(s) && Lobby::clients_ready({{}, 0, s.people, {}}))
+    const bool ready = Lobby::clients_ready({{}, 0, s.people, {}});
+    if (shared_bonus_choices_differ(s))
+        return std::wstring(ready ? text(l, L"Everyone is ready.", L"Все готовы.")
+                                  : text(l, L"Waiting for everyone to be ready.", L"Ждём, когда все будут готовы.")) +
+               random_bonus;
+    if (sides_coincide(s) && !s.cooperative && ready)
         return text(l, L"Everyone is ready. Coinciding sides are drawn at the start.", L"\u0412\u0441\u0435 \u0433\u043e\u0442\u043e\u0432\u044b. \u0421\u043e\u0432\u043f\u0430\u0432\u0448\u0438\u0435 \u0441\u0442\u043e\u0440\u043e\u043d\u044b \u0440\u0430\u0441\u043f\u0440\u0435\u0434\u0435\u043b\u044f\u0442\u0441\u044f \u0441\u043b\u0443\u0447\u0430\u0439\u043d\u043e \u043f\u0440\u0438 \u0441\u0442\u0430\u0440\u0442\u0435.");
-    if (!Lobby::clients_ready({{}, 0, s.people, {}})) return text(l, L"Waiting for everyone to be ready.", L"\u0416\u0434\u0451\u043c, \u043a\u043e\u0433\u0434\u0430 \u0432\u0441\u0435 \u0431\u0443\u0434\u0443\u0442 \u0433\u043e\u0442\u043e\u0432\u044b.");
+    if (!ready) return text(l, L"Waiting for everyone to be ready.", L"Ждём, когда все будут готовы.");
     return text(l, L"Everyone is ready: start the battle.", L"\u0412\u0441\u0435 \u0433\u043e\u0442\u043e\u0432\u044b, \u043c\u043e\u0436\u043d\u043e \u043d\u0430\u0447\u0438\u043d\u0430\u0442\u044c.");
 }
 
@@ -484,14 +539,10 @@ std::wstring mod_row(const Screen &s, const ModRow &mod, int x, int width, int y
     const uint32_t color = problem ? error_color() : person ? text_color() : mod.on ? selected_color() : s.host ? text_color() : disabled_color();
     const int info_x = x + width - Layout::toggle_size - 6 - Layout::info_size, name_width = info_x - x - 6;
     const auto name = fit_row(s, mod.name, name_width);
-    std::wstring result = el(s, name.text, name.font, color, x, y + (name.font == std::wstring_view(L"Font.2Small") ? 2 : 0),
-                             name_width, 0);
-    const auto button = [&](int at, int size, const std::wstring &bitmap) {
-        result += L"|_POS:" + std::to_wstring(px(s, at)) + L":" +
-                  std::to_wstring(px(s, y + (Layout::row_height - size) / 2 - 1)) + L"|_BITMAP:" + bitmap + L":B";
-    };
-    button(info_x, Layout::info_size, info_bitmap());
-    if (!person) button(x + width - Layout::toggle_size, Layout::toggle_size, toggle_bitmap(mod.on));
+    std::wstring result = el(s, name.text, name.font, color, x, y, name_width, 0);
+    result += row_button(s, info_x, y, Layout::info_size, info_bitmap());
+    if (!person)
+        result += row_button(s, x + width - Layout::toggle_size, y, Layout::toggle_size, toggle_bitmap(mod.on));
     return result;
 }
 }  // namespace
@@ -542,14 +593,12 @@ std::wstring hint_template(const Screen &s) {
             const uint32_t color = !offered(s, index) ? disabled_color() : index == s.selected ? selected_color() : text_color();
             const int y = Layout::first_row_y + row * Layout::row_height;
             const auto row_text = fit_row(s, (index == s.selected ? L"> " : L"  ") + map.name, Layout::list_width - Layout::capacity_width);
-            result += el(s, row_text.text, row_text.font, color, Layout::list_x,
-                         y + (row_text.font == std::wstring_view(L"Font.2Small") ? 2 : 0),
-                         Layout::list_width - Layout::capacity_width, 0);
+            result += el(s, row_text.text, row_text.font, color, Layout::list_x, y, Layout::list_width - Layout::capacity_width, 0);
             const std::wstring capacity = map.capacity > 0 ? std::to_wstring(map.capacity) : map.capacity == 0 ? L"-" : L"..";
             result += el(s, capacity, L"Font.2Small", color, Layout::list_x + Layout::list_width - Layout::capacity_width, y,
                          Layout::capacity_width, 2);
         }
-        if (page_count(s) > 1) {
+        if (page_count(s) > 1 && (s.cooperative || people(s) <= 4)) {
             result += el(s, L"<", L"Font.2Normal", arrow_color(), Layout::list_x, Layout::pager_y, Layout::pager_width, 0);
             result += el(s, std::to_wstring(s.page + 1) + L"/" + std::to_wstring(page_count(s)), L"Font.2Small",
                          legend_color(), Layout::list_x + Layout::pager_width, Layout::pager_y,
@@ -571,9 +620,23 @@ std::wstring hint_template(const Screen &s) {
                      Layout::preview_y + Layout::preview_height / 2 - Layout::row_height / 2, Layout::preview_width, 1);
     }
     if (map || !s.missing_map.empty()) {
-        // Two lines tall: a long name wraps instead of hiding its end.
-        result += el(s, map ? map->name : s.missing_map, L"Font.2Normal", selected_color(), Layout::preview_x, Layout::caption_y,
-                     Layout::preview_width + 12, 0, Layout::map_info_y - Layout::caption_y - 2);
+        const std::wstring &name = map ? map->name : s.missing_map;
+        constexpr int width = Layout::preview_width + 12;
+        constexpr auto font = L"Font.2Normal";
+        std::size_t split = name.size();
+        if (s.text_width) {
+            const auto drawn = sized_font(s, font);
+            const int room = px(s, width - 6);
+            while (split > 0 && s.text_width(name.substr(0, split), drawn.c_str()) > room) --split;
+            if (split < name.size()) {
+                const auto space = name.rfind(L' ', split);
+                if (space != std::wstring::npos && space > 0) split = space;
+            }
+        }
+        result += el(s, name.substr(0, split), font, selected_color(), Layout::preview_x, Layout::caption_y, width, 0);
+        if (const auto next = name.find_first_not_of(L' ', split); next != std::wstring::npos)
+            result += el(s, fit(s, name.substr(next), font, width), font, selected_color(), Layout::preview_x,
+                         Layout::caption_y + Layout::row_height, width, 0);
     }
     if (map) {
         const std::wstring info = map->capacity > 0 ? text(l, L"People: up to ", L"\u0418\u0433\u0440\u043e\u043a\u043e\u0432: \u0434\u043e ") + std::to_wstring(map->capacity)
@@ -590,14 +653,10 @@ std::wstring hint_template(const Screen &s) {
         result += el(s, fit(s, text(l, L"Robot control: ", L"\u0412\u0445\u043e\u0434 \u0432 \u0440\u043e\u0431\u043e\u0442\u0430: ") + (s.manual_control ? on : off),
                                    L"Font.2Small", width),
                      L"Font.2Small", color, Layout::preview_x, Layout::manual_y, width, 0);
-        result += el(s, fit(s, text(l, L"Robot bonus: ", L"\u0411\u043e\u043d\u0443\u0441 \u0432 \u0440\u043e\u0431\u043e\u0442\u0435: ") + (s.manual_bonus ? on : off),
+        result += el(s, fit(s, text(l, L"Manual control bonus: ", L"Бонус в ручном управлении: ") + (s.manual_bonus ? on : off),
                                    L"Font.2Small", width),
                      L"Font.2Small", s.manual_control ? color : disabled_color(), Layout::preview_x,
                      Layout::manual_bonus_y, width, 0);
-        result += el(s, text(l, L"bonus: reach x1.2,", L"\u0431\u043e\u043d\u0443\u0441: \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u044c x1.2,"), L"Font.2Small", legend_color(),
-                     Layout::preview_x, Layout::manual_note_y, width, 0);
-        result += el(s, text(l, L"speed x1.1", L"\u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c x1.1"), L"Font.2Small", legend_color(), Layout::preview_x,
-                     Layout::manual_note_y + Layout::row_height, width, 0);
     }
 
     // A dropped person's side: the AI plays it, or it gets no orders until they are back.
@@ -617,17 +676,31 @@ std::wstring hint_template(const Screen &s) {
     result += el(s, text(l, L"People", L"\u0418\u0433\u0440\u043e\u043a\u0438"), L"Font.2Normal", text_color(), Layout::people_x, Layout::people_title_y,
                  Layout::side_column, 0);
     result += el(s, text(l, L"Side", L"\u0421\u0442\u043e\u0440\u043e\u043d\u0430"), L"Font.2Mini", legend_color(), Layout::people_x + Layout::side_column,
-                 Layout::people_title_y + 2, Layout::side_width, 1);
+                 Layout::people_title_y, Layout::side_width, 1);
     result += el(s, text(l, L"Bonus", L"\u0411\u043e\u043d\u0443\u0441"), L"Font.2Mini", legend_color(), Layout::people_x + Layout::bonus_column,
-                 Layout::people_title_y + 2, Layout::bonus_width, 0);
+                 Layout::people_title_y, Layout::bonus_width, 0);
     if (!s.local)
         result += el(s, text(l, L"Ping", L"\u041f\u0438\u043d\u0433"), L"Font.2Mini", legend_color(), Layout::people_x + Layout::ping_column,
-                     Layout::people_title_y + 2, Layout::ping_width, 0);
-    // Without a network only this person's row: the AI's sides are not people.
-    for (int i = 0; i < (s.local ? people(s) : Lobby::max_people); ++i) {
-        const int y = Layout::people_y + i * Layout::person_height;
+                     Layout::people_title_y, Layout::ping_width, 0);
+    if (!s.local && people_page_count(s) > 1) {
+        result += el(s, std::to_wstring(s.people_page + 1) + L"/" + std::to_wstring(people_page_count(s)), L"Font.2Mini",
+                     legend_color(), Layout::people_x + Layout::people_width - 2 * Layout::people_pager_width,
+                     Layout::people_title_y, 2 * Layout::people_pager_width, 1);
+        result += el(s, s.people_page > 0 ? L"↑" : L"", L"Font.2Normal", s.people_page > 0 ? selected_color() : disabled_color(),
+                     Layout::people_pager_x, Layout::people_title_y,
+                     Layout::people_pager_width, 1);
+        result += el(s, s.people_page + 1 < people_page_count(s) ? L"↓" : L"", L"Font.2Normal",
+                     s.people_page + 1 < people_page_count(s) ? selected_color() : disabled_color(),
+                     Layout::people_pager_x, Layout::people_pager_down_y,
+                     Layout::people_pager_width, 1);
+    }
+    // Four visible rows at a time; the page arrows expose all 16 lobby slots.
+    for (int row = 0; row < (s.local ? people(s) : Layout::people_visible_rows); ++row) {
+        const int i = s.people_page * Layout::people_visible_rows + row;
+        const int y = Layout::people_y + row * Layout::row_height;
         if (i >= people(s)) {
-            result += el(s, text(l, L"free", L"\u0441\u0432\u043e\u0431\u043e\u0434\u043d\u043e"), L"Font.2Small", disabled_color(), Layout::people_x, y, 100, 0);
+            if (i < s.player_limit)
+                result += el(s, text(l, L"free", L"\u0441\u0432\u043e\u0431\u043e\u0434\u043d\u043e"), L"Font.2Small", disabled_color(), Layout::people_x, y, 100, 0);
             continue;
         }
         const Lobby::Person &p = s.people[i];
@@ -679,6 +752,23 @@ std::wstring hint_template(const Screen &s) {
                      Layout::people_x + Layout::ready_column, y, Layout::people_width - Layout::ready_column, 0);
     }
 
+    if (!s.local) {
+        if (s.host)
+            result += el(s, L"<", L"Font.2Normal", s.player_limit > 2 ? selected_color() : disabled_color(), Layout::people_x,
+                         Layout::player_limit_y, Layout::pager_width, 0);
+        result += el(s, text(l, L"Maximum players (host included): ", L"\u041c\u0430\u043a\u0441. \u0438\u0433\u0440\u043e\u043a\u043e\u0432 (\u0441 \u0445\u043e\u0441\u0442\u043e\u043c): ") +
+                         std::to_wstring(s.player_limit), L"Font.2Small", s.host ? selected_color() : text_color(),
+                     Layout::people_x + (s.host ? Layout::pager_width : 0), Layout::player_limit_y,
+                     Layout::people_width - (s.host ? 2 * Layout::pager_width : 0), 1);
+        if (s.host)
+            result += el(s, L">", L"Font.2Normal", s.player_limit < Lobby::max_people ? selected_color() : disabled_color(),
+                         Layout::people_x + Layout::people_width - Layout::pager_width, Layout::player_limit_y,
+                         Layout::pager_width, 0);
+        result += el(s, std::wstring(text(l, L"Cooperative mode: ", L"\u041a\u043e\u043e\u043f\u0435\u0440\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u0440\u0435\u0436\u0438\u043c: ")) +
+                         (s.cooperative ? text(l, L"on", L"\u0432\u043a\u043b") : text(l, L"off", L"\u0432\u044b\u043a\u043b")),
+                     L"Font.2Small", s.host ? selected_color() : text_color(), Layout::people_x, Layout::cooperative_y, Layout::people_width, 1);
+    }
+
     // This person's bonus and the host's AI economy.
     result += el(s, text(l, L"Your bonus:", L"\u0412\u0430\u0448 \u0431\u043e\u043d\u0443\u0441:"), L"Font.2Small", text_color(), Layout::people_x,
                  Layout::bonus_title_y, Layout::people_width, 0);
@@ -686,8 +776,10 @@ std::wstring hint_template(const Screen &s) {
     for (int i = 0; i < 3; ++i) {
         const auto bonus = static_cast<BattleChoice::Bonus>(i);
         const int y = Layout::bonus_y + i * Layout::row_height;
-        result += el(s, (bonus == mine ? L"(*) " : L"( ) ") + bonus_label(l, bonus), L"Font.2Small", selected_color(),
-                     Layout::people_x, y, 160, 0);
+        constexpr int label_x = Layout::people_x + Layout::toggle_size + 6;
+        result += row_button(s, Layout::people_x, y, Layout::toggle_size, toggle_bitmap(bonus == mine));
+        result += el(s, bonus_label(l, bonus), L"Font.2Small", selected_color(),
+                     label_x, y, Layout::people_x + 160 - label_x, 0);
         result += el(s, bonus_effect(l, bonus), L"Font.2Small", legend_color(), Layout::people_x + 160, y,
                      Layout::people_width - 160, 0);
     }
@@ -713,10 +805,10 @@ std::wstring hint_template(const Screen &s) {
                      Layout::people_width - 2 * Layout::pager_width, 1);
 
         result += el(s, s.host ? text(l, L"Join at:", L"\u0410\u0434\u0440\u0435\u0441:") : text(l, L"Host:", L"\u0425\u043e\u0441\u0442:"),
-                     L"Font.2Small", text_color(), Layout::people_x, Layout::address_y + 2, Layout::address_label_width, 0);
+                     L"Font.2Small", text_color(), Layout::people_x, Layout::address_y, Layout::address_label_width, 0);
         // The host's addresses, a line each ("a:p, b:p").
         std::wstring_view addresses = s.address;
-        for (int line = 0; !addresses.empty() && line < 4; ++line) {
+        for (int line = 0; !addresses.empty() && line < Layout::address_rows; ++line) {
             const auto comma = addresses.find(L", ");
             result += el(s, std::wstring(addresses.substr(0, comma)), L"Font.2Normal", selected_color(),
                          Layout::people_x + Layout::address_label_width, Layout::address_y + line * Layout::row_height,
@@ -770,9 +862,8 @@ std::wstring hint_template(const Screen &s) {
     for (std::size_t i = 0; i < separators().size(); ++i) {
         if (s.local && (i == 5 || i == 8)) continue;
         const Line &line = separators()[i];
-        const int y = i == 8 ? personal_line_y(s) : line.y;  // under the addresses, as many as there are
         result += L"|_POS:" + std::to_wstring(px(s, line.x) - (line.vertical ? 1 : 0)) + L":" +
-                  std::to_wstring(px(s, y) - (line.vertical ? 0 : 1)) + L"|_BITMAP:" + line_bitmap(int(i)) + L":B";
+                  std::to_wstring(px(s, line.y) - (line.vertical ? 0 : 1)) + L"|_BITMAP:" + line_bitmap(int(i)) + L":B";
     }
     return result;
 }

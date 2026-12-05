@@ -107,9 +107,10 @@ std::string to_line(const State &state, int you) {
         pings += (pings.empty() ? "" : ",") + (p.ping >= 0 ? std::to_string(p.ping) : std::string("-"));
         personal += (personal.empty() ? "" : "|") + mods_text(p.personal, ';');
     }
-    return std::format("lobby you={} ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} auto={} people={} pings={} maphash={} mods={} mappack={} verified={} personal={} map={}",
+    return std::format("lobby you={} ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} auto={} limit={} coop={} people={} pings={} maphash={} mods={} mappack={} verified={} personal={} map={}",
                        you, state.ai_resources, state.manual_control ? 1 : 0, state.manual_bonus ? 1 : 0, state.delay,
-                       state.dropped_ai ? "ai" : "idle", state.auto_resync ? "on" : "off", state.delay_follows ? "on" : "off", state.auto_delay, people, pings,
+                       state.dropped_ai ? "ai" : "idle", state.auto_resync ? "on" : "off", state.delay_follows ? "on" : "off", state.auto_delay,
+                       std::clamp(state.player_limit, 2, max_people), state.cooperative ? 1 : 0, people, pings,
                        state.map_hash.empty() ? "-" : state.map_hash, mods_text(state.mods, ','),
                        state.map_pack.empty() ? "-" : state.map_pack, state.verified_only ? 1 : 0,
                        personal.empty() ? "-" : personal, utils::from_wstring(state.map));
@@ -189,6 +190,16 @@ std::optional<Received> from_line(std::string_view line) {
             if (!parse_int(value, r.state.auto_delay) || r.state.auto_delay < 0 || r.state.auto_delay > 1000) return std::nullopt;
             continue;  // optional
         }
+        else if (key == "limit") {
+            if (!parse_int(value, r.state.player_limit) || r.state.player_limit < 2 || r.state.player_limit > max_people)
+                return std::nullopt;
+            continue;  // optional
+        }
+        else if (key == "coop") {
+            if (value != "0" && value != "1") return std::nullopt;
+            r.state.cooperative = value == "1";
+            continue;  // optional
+        }
         else if (key == "dropped") {
             if (value != "ai" && value != "idle") return std::nullopt;
             r.state.dropped_ai = value == "ai";
@@ -238,7 +249,7 @@ std::optional<Received> from_line(std::string_view line) {
         }
         else if (key == "people") {
             auto people = parse_people(value);
-            if (!people) return std::nullopt;
+            if (!people || people->size() > max_people) return std::nullopt;
             r.state.people = std::move(*people);
         }
         else continue;

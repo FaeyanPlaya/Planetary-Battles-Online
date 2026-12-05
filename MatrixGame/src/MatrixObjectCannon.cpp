@@ -894,7 +894,7 @@ void CMatrixCannon::LogicTakt(int takt) {
         // The building captured: a person of the old side in the turret leaves it, its order goes, and it is no
         // longer selected (leaving selects the turret left).
         if (CMatrixSideUnit *driver = Driver())
-            driver->LeaveRobot();
+            driver->LeaveRobot(Pilot());
         OrderAttack(nullptr);
         LeaveSelection();
         SetSide(m_ParentBuilding->m_Side);
@@ -1467,7 +1467,7 @@ bool CMatrixCannon::Damage(EWeapon weap, const D3DXVECTOR3 &pos, const D3DXVECTO
 
         // Its person drove it: the side leaves it on every peer (and this client's interface comes back).
         if (CMatrixSideUnit *driver = Driver())
-            driver->LeaveRobot();
+            driver->LeaveRobot(Pilot());
         OrderAttack(nullptr);
         LeaveSelection();
 
@@ -1664,10 +1664,7 @@ bool CMatrixCannon::InRect(const CRect &rect) const {
 }
 
 CMatrixSideUnit *CMatrixCannon::Driver() const {
-    for (int i = 0; i < g_MatrixMap->m_SideCnt; i++)
-        if (g_MatrixMap->m_Side[i].GetArcadedObject() == this)
-            return &g_MatrixMap->m_Side[i];
-    return nullptr;
+    return DrivingSide();
 }
 
 void CMatrixCannon::OrderAttack(CMatrixMapStatic *target) {
@@ -1786,9 +1783,9 @@ void CMatrixCannon::WeaponsTakt(int takt) {
 }
 
 void CMatrixCannon::DriveTakt(int takt, const CMatrixSideUnit &driver) {
-    const int keys = driver.DriveKeys();
+    const int keys = driver.DriveKeys(Pilot());
     if (keys & Commands::DRIVE_AIMING)
-        TurnTo(driver.DriveAim(), takt);
+        TurnTo(driver.DriveAim(Pilot()), takt);
     for (int i = 0; i < m_WeaponCnt; ++i)
         if (m_Weapons[i])
             m_Weapons[i]->Modify(m_FireFrom[i], m_FireDir[i], D3DXVECTOR3(0, 0, 0));
@@ -1819,7 +1816,7 @@ void CMatrixCannon::Dismantle() {
     if (!IsBuilt())
         return;
     if (CMatrixSideUnit *driver = Driver())
-        driver->LeaveRobot();
+        driver->LeaveRobot(Pilot());
     OrderAttack(nullptr);
     LeaveSelection();
     if (m_TargetCore) {

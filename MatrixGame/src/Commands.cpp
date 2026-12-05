@@ -20,6 +20,7 @@ std::vector<Command> g_issued;     // from the interface, for the next step
 std::function<void(const Command &)> g_observer;
 std::function<void(Command)> g_router;
 bool g_interface_input = true;
+int g_local_pilot = 0;
 
 void execute(const Command &command) {
     if (g_observer)
@@ -36,7 +37,7 @@ constexpr const char *g_names[] = {"",           "stop",         "move",        
                                    "patrol",     "bomb",         "repair",       "auto-attack", "auto-capture",
                                    "auto-defence", "build-robot", "build-turret", "cancel-build", "maintenance",
                                    "surrender",  "drive",        "rejoin",       "turret-attack", "turret-dismantle",
-                                   "auto-boom",  "rally"};
+                                   "auto-boom",  "rally", "release-pilot"};
 
 }  // namespace
 
@@ -45,6 +46,8 @@ bool deferred() { return g_deferred; }
 bool interface_locked() { return g_deferred; }
 void set_interface_input(bool live) { g_interface_input = live; }
 bool interface_input() { return g_interface_input; }
+int local_pilot() { return g_local_pilot; }
+void set_local_pilot(int pilot) { g_local_pilot = pilot; }
 
 void issue(Command command) {
     if (!g_deferred) {
@@ -91,6 +94,7 @@ void reset() {
     g_router = nullptr;
     g_deferred = false;
     g_interface_input = true;
+    g_local_pilot = 0;
 }
 
 const char *type_name(Type type) {
@@ -107,6 +111,8 @@ std::string to_line(const Command &c) {
     line += std::format(" {}", c.params.size());
     for (int p : c.params)
         line += std::format(" {}", p);
+    if (c.pilot != 0)
+        line += std::format(" {}", c.pilot);
     return line;
 }
 
@@ -136,7 +142,14 @@ bool from_line(const std::string &line, Command &c) {
     for (int &p : c.params)
         if (!(in >> p))
             return false;
-    return true;
+    c.pilot = 0;
+    in >> std::ws;
+    if (!in.eof()) {
+        if (!(in >> c.pilot) || c.pilot < 0 || c.pilot > max_pilot)
+            return false;
+        in >> std::ws;
+    }
+    return in.eof();
 }
 
 CMatrixMapStatic *find(int sim_id) {

@@ -84,7 +84,7 @@ bool Host::poll() {
                 refuse(link, "password");
                 m_Events.push_back("refused a client: no or another password");
             }
-            else if (people() >= Lobby::max_people) {
+            else if (people() >= m_State.player_limit) {
                 refuse(link, "full");
                 m_Events.push_back("refused a client: the lobby is full");
             }
@@ -335,6 +335,19 @@ void Host::set_map_sides(unsigned sides) {
     if (sides == m_MapSides) return;
     m_MapSides = sides;
     drop_invalid_choices();
+    publish();
+}
+
+void Host::set_player_limit(int people) {
+    people = std::clamp(people, 2, Lobby::max_people);
+    if (people == m_State.player_limit) return;
+    m_State.player_limit = people;
+    publish();
+}
+
+void Host::set_cooperative(bool on) {
+    if (on == m_State.cooperative) return;
+    m_State.cooperative = on;
     publish();
 }
 

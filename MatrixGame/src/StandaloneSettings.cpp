@@ -27,7 +27,7 @@ constexpr std::array keys{L"RandomGenerator", L"ResolutionWidth", L"ResolutionHe
                           L"Map",             L"GroupCounts",      L"BattleBonus",      L"PlaceContainment",
                           L"ZeroXTrace",      L"MusicVolume",      L"Mods",             L"PersonalMods",
                           L"FarViewScale",    L"SavedDesigns",     L"Theme",            L"Language",
-                          L"ShowFps"};
+                          L"ShowFps",         L"ShowPilotNames"};
 
 std::optional<std::wstring> single(const Base::CBlockPar &options, const wchar_t *key) {
     if (options.ParCount(key) != 1) return std::nullopt;
@@ -155,6 +155,7 @@ std::wstring value_text(const Values &values, std::wstring_view key) {
     if (key == L"Language") return utils::to_wstring(name(values.language));
     if (key == L"RobotShadows") return on_off(values.robot_shadows);
     if (key == L"ShowFps") return on_off(values.show_fps);
+    if (key == L"ShowPilotNames") return on_off(values.show_pilot_names);
     if (key == L"CameraSpeed") return std::to_wstring(values.camera_speed);
     if (key == L"DelayedDamage") return utils::to_wstring(name(values.delayed_damage));
     if (key == L"BattleBonus") {
@@ -352,6 +353,7 @@ Selection resolve(const Base::CBlockPar &options) {
     read(options, L"Language", values.language, language, selection);
     read(options, L"RobotShadows", values.robot_shadows, boolean, selection);
     read(options, L"ShowFps", values.show_fps, boolean, selection);
+    read(options, L"ShowPilotNames", values.show_pilot_names, boolean, selection);
     read(options, L"DelayedDamage", values.delayed_damage, delayed_damage, selection);
     if (options.ParCount(L"Map")) {
         if (const auto map = map_path(options)) values.map = *map;

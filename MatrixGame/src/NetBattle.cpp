@@ -9,6 +9,7 @@
 #include "BattleNotice.hpp"
 #include "BattleHistory.hpp"
 #include "BattleStats.hpp"
+#include "Text/Font.hpp"
 #include "BattleWait.hpp"
 #include "WindowDisplay.hpp"
 #include "Factions.hpp"
@@ -46,6 +47,7 @@
 #include <charconv>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -79,6 +81,8 @@ constexpr long long ticket_lifetime_s = 12 * 3600;
 std::vector<std::unique_ptr<NetLink::Connection>> g_links;
 std::optional<Prepared> g_prepared;
 bool g_return_to_menu = false;
+std::vector<std::pair<int, std::wstring>> g_pilot_names;
+std::array<std::wstring, BattleRules::side_count> g_side_pilot_names;
 bool g_test_pointer = false;  // --net-test-pointer
 std::wstring g_restart_arguments;  // the lobby (or battle) to come back to; empty: the startup menu
 
@@ -285,6 +289,7 @@ struct Battle {
     std::unique_ptr<NetLink::Listener> listener;  // host: people coming back
     std::vector<Back> coming_back;                 // host: their new connections, until loaded
     std::array<std::string, BattleRules::side_count> keys;  // host: each client's key, by side
+    std::vector<std::string> peer_keys;  // host: each client's return key, in lockstep peer order
     bool catching = false;          // client: replaying the battle to come back into it
     bool muted = false;             // the sound is off while replaying
     Time catch_frame{};             // when this iteration's replay began
@@ -316,6 +321,7 @@ struct Battle {
     Time relay_since{};      // relay: since it holds the battle in the host's place
     int gone_window = 0;     // the gone host's window is up: its BattleWait::Window::host_gone
     bool rejoin_restart = false;    // the game starts again to come back to this battle
+    bool own_gave_up = false;
     bool test_left = false;         // --net-test-leave: the Exit is issued
     bool test_history = false;      // --net-test-history: done
     // The delay during the battle (host): pings every half second, the round trips of each peer, since when a lower
@@ -510,10 +516,24 @@ std::wstring side_name(const Battle &b, int side) {
 }
 
 // "Player Rover (Keller)"; without a name, the faction alone.
-std::wstring person_of(const Battle &b, int side, bool ru) {
-    const std::wstring &name = b.start.names[std::size_t(side - 1) % b.start.names.size()];
+std::wstring person_of(const Battle &b, int side, bool ru, int pilot = 0) {
+    const std::wstring &name = pilot > 0 && std::size_t(pilot) <= b.start.players.size() &&
+                                      b.start.players[pilot - 1].first == side
+                                   ? b.start.players[pilot - 1].second
+                                   : b.start.names[std::size_t(side - 1) % b.start.names.size()];
     return name.empty() ? std::wstring(Factions::name(side, ru))
                         : (ru ? L"Игрок " : L"Player ") + name + L" (" + Factions::name(side, ru) + L")";
+}
+
+void show_departure(const Battle &b, int side, int pilot, int how) {
+    const bool ru = russian();
+    const wchar_t *what = how == 5 ? (ru ? L"перезагружает бой из-за рассинхрона" : L"replays the battle after a desync")
+                          : how == 4 ? (ru ? L"выгнан хостом из боя" : L"was kicked out by the host")
+                          : how == 3 ? (ru ? L"отключён хостом" : L"was removed by the host")
+                          : how == 2 ? (ru ? L"потерял связь" : L"lost the connection")
+                          : how == 1 ? (ru ? L"вышел из боя" : L"left the battle")
+                                     : (ru ? L"сдался" : L"gave up");
+    BattleNotice::show(person_of(b, side, ru, pilot) + L" " + what);
 }
 
 std::string battle_id(const Battle &b) { return std::format("{:08x}", b.start.seed); }
@@ -549,7 +569,7 @@ void send_people(Battle &b) {
     const std::string line = "people " + people_text(b);
     for (auto &link : g_links)
         if (link) link->send_line(line);
-    if (b.options.role == Role::Host) save_host_ticket(b);
+    if (b.options.role == Role::Host && !b.own_gave_up) save_host_ticket(b);
 }
 
 void take_people(Battle &b, const std::string &line) {
@@ -623,8 +643,11 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
     int named = -1;
     for (int i = 0; i < b.session.peer_count(); ++i) {
         const int side = b.session.peer_side(i);
-        if (side >= 1 && side <= BattleRules::side_count && !hello->name.empty() &&
-            PlayerName::same(b.start.names[std::size_t(side - 1)], hello->name) && !b.session.peer_live(i) &&
+        if (side < 1 || side > BattleRules::side_count) continue;
+        const auto player = std::size_t(i + 1);
+        const auto &name = player < b.start.players.size() && b.start.players[player].first == side
+                               ? b.start.players[player].second : b.start.names[std::size_t(side - 1)];
+        if (!hello->name.empty() && PlayerName::same(name, hello->name) && !b.session.peer_live(i) &&
             b.session.can_rejoin(i) && !b.decided && g_MatrixMap->GetSideById(side)->GetStatus() == SS_ACTIVE)
             named = i;
     }
@@ -636,7 +659,12 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
     int peer = -1;
     for (int i = 0; i < b.session.peer_count(); ++i) {
         const int side = b.session.peer_side(i);
-        if (side >= 1 && side <= BattleRules::side_count && b.keys[side - 1] == hello->rejoin) peer = i;
+        if (side < 1 || side > BattleRules::side_count) continue;
+        const auto &key = i < int(b.peer_keys.size()) ? b.peer_keys[std::size_t(i)] : b.keys[std::size_t(side - 1)];
+        if (key == hello->rejoin) {
+            peer = i;
+            break;
+        }
     }
     if (peer < 0) peer = named;  // no key, or one of another battle
     const int side = b.session.peer_side(peer);
@@ -658,7 +686,8 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
         if (&other != &back && other.peer == peer) other.peer = -2;  // an older attempt: dropped
     Start theirs = b.start;
     theirs.side = side;
-    theirs.key = b.keys[side - 1];
+    theirs.pilot = b.session.peer_pilot(peer);
+    theirs.key = peer >= 0 && peer < int(b.peer_keys.size()) ? b.peer_keys[std::size_t(peer)] : b.keys[side - 1];
     link.send_line("rules " + BattleRules::to_text(b.start.rules));
     link.send_line(start_line(theirs));
     link.pump();
@@ -776,6 +805,8 @@ void pump(Battle &b) {
     poll_coming_back(b);
     send_own_eos(b);
     const bool was_started = b.session.started();
+    const bool was_catching = b.session.catching_up();
+    const bool was_kicked = b.session.dropped() == 3;
     for (int pass = 0; pass < 2; ++pass) {  // received turns can make the host send at once
         route(b);
         for (std::size_t i = 0; i < g_links.size(); ++i) {
@@ -805,6 +836,10 @@ void pump(Battle &b) {
         }
     }
     for (Commands::Command &c : b.session.take_scheduled()) Commands::schedule(std::move(c));
+    if (!was_kicked && b.session.dropped() == 3) forget_rejoin_ticket();
+    if (!b.session.is_host() && was_catching && !b.session.catching_up() &&
+        b.session.side_gone(b.start.side) < 0)
+        Commands::set_interface_input(true);  // the teammate's side never needed a Rejoin command
     for (const auto &[side, text] : b.session.take_chat()) {
         std::wstring wide;
         try {
@@ -913,22 +948,31 @@ void test_turret(Battle &b, bool open) {
     note(b, "test: no building with a free turret place");
 }
 
-// Test: this person enters its first robot, drives it in a fixed pattern through the same commands as the
+// Test: this person enters an available robot, drives it in a fixed pattern through the same commands as the
 // keys (forward, forward turning left, firing ahead while turning right, back) and leaves it.
 void test_drive(Battle &b, int now) {
     CMatrixSideUnit *side = g_MatrixMap->GetPlayerSide();
     const int start = b.options.test_drive_ms, end = start + b.options.test_drive_length;
     if (now == start) {
+        std::vector<CMatrixMapStatic *> available;
         for (CMatrixMapStatic *ms = CMatrixMapStatic::GetFirstLogic(); ms; ms = ms->GetNextLogic())
-            if (ms->IsLiveRobot() && ms->GetSide() == side->m_Id && !ms->AsRobot()->IsDisableManual() &&
+            if (ms->IsLiveRobot() && ms->GetSide() == side->m_Id && !ms->DrivingSide() &&
+                !ms->AsRobot()->IsDisableManual() &&
                 ms->AsRobot()->m_CurrState == ROBOT_SUCCESSFULLY_BUILD) {
-                b.test_drive_robot = ms->GetSimId();
-                Commands::set_interface_input(false);  // the pattern, not this PC's keyboard
-                side->RequestDrive(Commands::DriveAction::Enter, ms);
-                note(b, std::format("test: entering robot {} (max speed {:.3f})", ms->GetSimId(), ms->AsRobot()->GetMaxSpeed()));
-                return;
+                available.push_back(ms);
+                if (!b.options.test_drive_seed) break;
             }
-        note(b, "test: no robot to drive");
+        if (available.empty()) {
+            note(b, "test: no robot to drive");
+            return;
+        }
+        std::mt19937 chooser(b.options.test_drive_seed);
+        auto *robot = available[std::uniform_int_distribution<std::size_t>(0, available.size() - 1)(chooser)];
+        b.test_drive_robot = robot->GetSimId();
+        Commands::set_interface_input(false);  // the pattern, not this PC's keyboard
+        side->RequestDrive(Commands::DriveAction::Enter, robot);
+        note(b, std::format("test: entering robot {} (max speed {:.3f}, {} eligible)", robot->GetSimId(),
+                            robot->AsRobot()->GetMaxSpeed(), available.size()));
         return;
     }
     if (!b.test_drive_robot || now < start || now > end + 2000) return;
@@ -1112,7 +1156,12 @@ void play_alone(Battle &b, const std::string &why) {
     std::vector<int> others;
     for (int side = 1; side <= BattleRules::side_count; ++side)
         if (side != b.start.side && (b.start.human_sides & (1u << side))) others.push_back(side);
-    b.session.play_alone(others);
+    std::vector<int> teammate_pilots;
+    if (b.session.pilot() != 0)
+        for (std::size_t i = 0; i < b.start.players.size(); ++i)
+            if (b.start.players[i].first == b.start.side)
+                teammate_pilots.push_back(int(i) + 1);
+    b.session.play_alone(others, teammate_pilots);
     b.listener.reset();
     b.coming_back.clear();
     b.connector.reset();
@@ -1173,8 +1222,8 @@ void watch_host_gone(Battle &b) {
         // again: gone_sides).
         if (!(b.gone_sides & (1u << b.gone_host)) && !b.catching) {
             b.gone_sides |= 1u << b.gone_host;
-            const bool ru = russian();
-            BattleNotice::show(person_of(b, b.gone_host, ru) + (ru ? L" потерял связь" : L" lost the connection"));
+            const int how = b.session.peer_how_gone(0);
+            show_departure(b, b.gone_host, 0, how == 1 ? 1 : 2);
         }
         // A battle over, not begun or without the people's addresses: nothing to hold it for.
         if (b.decided || !b.session.started() || b.addresses.empty()) {
@@ -1694,6 +1743,10 @@ bool loop_advance(void *context) {
     watch_the_end(b);
     if (b.options.role == Role::Client && !b.decided && b.session.alone()) b.host_left_early = true;
     const int now = g_MatrixMap->GetTime();
+    if (const auto how = b.session.take_personal_departure(now)) {
+        g_MatrixMap->FinishPersonalDeparture(*how);
+        note(b, *how == 0 ? "this person surrendered" : "this person left");
+    }
     // A long frame here stalls everyone: note it for lag reports.
     const auto real = std::chrono::steady_clock::now();
     if (const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(real - b.last_advance).count();
@@ -1745,8 +1798,12 @@ bool loop_advance(void *context) {
         for (int i = 0; i < b.session.peer_count(); ++i) {
             const int side = b.session.peer_side(i);
             const bool active = g_MatrixMap->GetSideById(side)->GetStatus() == SS_ACTIVE;
-            if (b.session.peer_kicked(i) || b.session.peer_live(i) || (b.session.can_rejoin(i) && active && !b.decided))
-                people.push_back({i, side, b.start.names[std::size_t(side - 1) % b.start.names.size()], b.session.peer_kicked(i)});
+            if (b.session.peer_kicked(i) || b.session.peer_live(i) || (b.session.can_rejoin(i) && active && !b.decided)) {
+                std::wstring name = b.start.names[std::size_t(side - 1) % b.start.names.size()];
+                if (std::size_t(i + 1) < b.start.players.size() && b.start.players[std::size_t(i + 1)].first == side)
+                    name = b.start.players[std::size_t(i + 1)].second;
+                people.push_back({i, side, std::move(name), b.session.peer_kicked(i)});
+            }
         }
         BattleStats::set_kickable(std::move(people));
         if (b.options.test_kick_ms >= 0 && now >= b.options.test_kick_ms && b.session.peer_count() > 0 &&
@@ -1875,6 +1932,7 @@ Options parse(std::vector<std::wstring_view> &arguments) {
         else if (a == L"--net-test-hang") std::tie(o.test_hang_ms, o.test_hang_length) = parse_pair(value(), "--net-test-hang");
         else if (a == L"--net-test-turret") std::tie(o.test_turret_ms, o.test_turret_length) = parse_pair(value(), "--net-test-turret");
         else if (a == L"--net-test-drive") std::tie(o.test_drive_ms, o.test_drive_length) = parse_pair(value(), "--net-test-drive");
+        else if (a == L"--net-test-drive-seed") o.test_drive_seed = parse_int(value(), "test drive seed");
         else if (a == L"--net-manual") std::tie(o.manual_control, o.manual_bonus) = parse_pair(value(), "--net-manual");
         else if (a == L"--net-rejoin") {
             o.role = Role::Client;
@@ -1930,6 +1988,7 @@ Options parse(std::vector<std::wstring_view> &arguments) {
         }
         else if (a == L"--lobby-map") o.lobby_map = value();
         else if (a == L"--lobby-start") o.lobby_start = std::clamp(parse_int(value(), "lobby start count"), 1, Lobby::max_people);
+        else if (a == L"--lobby-coop") o.lobby_coop = true;
         else if (a == L"--lobby-ready") o.lobby_ready = true;
         else if (a == L"--lobby-return") o.lobby_return = true;
         else if (a == L"--lobby-test-size") o.lobby_test_size = parse_pair(value(), "--lobby-test-size");
@@ -1954,15 +2013,24 @@ Options parse(std::vector<std::wstring_view> &arguments) {
 
 std::string start_line(const Start &s) {
     std::string names;
+    std::string clients;
+    std::string players;
     bool any = false;
+    for (const int side : s.client_sides) clients += (clients.empty() ? "" : ",") + std::to_string(side);
+    for (const auto &[side, name] : s.players)
+        if (PlayerName::valid(name))
+            players += (players.empty() ? "" : ",") + std::to_string(side) + ":" + utils::from_wstring(name);
     for (const std::wstring &name : s.names) {
         any = any || PlayerName::valid(name);
         names += (names.empty() ? "" : ",") + (PlayerName::valid(name) ? utils::from_wstring(name) : std::string("-"));
     }
-    return std::format("start side={} host={} seed={} humans={} turn={} delay={} step={}{}{}{} map={}", s.side, s.host_side,
+    return std::format("start side={} host={} seed={} humans={} turn={} delay={} step={}{}{}{}{}{}{} map={}", s.side, s.host_side,
                        s.seed, side_list(s.human_sides), s.config.turn_ms, s.config.delay, s.config.step_ms,
                        any ? " names=" + names : std::string(), s.key.empty() ? std::string() : " key=" + s.key,
-                       s.map_hash.empty() ? std::string() : " maphash=" + s.map_hash, utils::from_wstring(s.map));
+                       s.map_hash.empty() ? std::string() : " maphash=" + s.map_hash,
+                       clients.empty() ? std::string() : " clients=" + clients,
+                       players.empty() ? std::string() : " players=" + players,
+                       s.pilot ? std::format(" pilot={}", s.pilot) : std::string(), utils::from_wstring(s.map));
 }
 
 std::optional<Start> parse_start(std::string_view line) {
@@ -1982,6 +2050,12 @@ std::optional<Start> parse_start(std::string_view line) {
         const std::string key = pair.substr(0, eq), value = pair.substr(eq + 1);
         if (key == "side") s.side = std::atoi(value.c_str());
         else if (key == "host") s.host_side = std::atoi(value.c_str());
+        else if (key == "pilot") {
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), s.pilot);
+            if (error != std::errc{} || end != value.data() + value.size() ||
+                s.pilot < 0 || s.pilot > Commands::max_pilot) return std::nullopt;
+            continue;
+        }
         else if (key == "seed") {
             const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), s.seed);
             if (error != std::errc{} || end != value.data() + value.size()) return std::nullopt;
@@ -2012,6 +2086,41 @@ std::optional<Start> parse_start(std::string_view line) {
         }
         else if (key == "maphash") {  // optional
             s.map_hash = value;
+            continue;
+        }
+        else if (key == "clients") {  // optional; the host's roster in lobby join order
+            std::string_view list = value;
+            while (!list.empty()) {
+                const auto comma = list.find(',');
+                const auto item = list.substr(0, comma);
+                int side = 0;
+                const auto [end, error] = std::from_chars(item.data(), item.data() + item.size(), side);
+                if (error != std::errc{} || end != item.data() + item.size() || side < 1 || side > BattleRules::side_count ||
+                    s.client_sides.size() >= Lobby::max_people - 1)
+                    return std::nullopt;
+                s.client_sides.push_back(side);
+                list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+            }
+            continue;
+        }
+        else if (key == "players") {  // optional; (side, name) pairs in lobby order
+            std::string_view list = value;
+            while (!list.empty()) {
+                const auto comma = list.find(',');
+                const auto item = list.substr(0, comma);
+                const auto colon = item.find(':');
+                int side = 0;
+                if (colon == std::string_view::npos || s.players.size() >= Lobby::max_people) return std::nullopt;
+                const auto [end, error] = std::from_chars(item.data(), item.data() + colon, side);
+                if (error != std::errc{} || end != item.data() + colon || side < 1 || side > BattleRules::side_count)
+                    return std::nullopt;
+                std::wstring name;
+                try { name = utils::to_wstring(item.substr(colon + 1)); }
+                catch (...) { return std::nullopt; }
+                if (!PlayerName::valid(name)) return std::nullopt;
+                s.players.emplace_back(side, std::move(name));
+                list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+            }
             continue;
         }
         else continue;
@@ -2365,10 +2474,25 @@ Start lobby_start(const Lobby::State &state, const std::vector<int> &sides, cons
     for (const Lobby::ModRef &mod : state.mods) start.rules.mods.push_back(mod.id);
     start.rules.verified_personal = state.verified_only;
     start.rules.bonus.fill(BattleChoice::Bonus::None);
+    std::array<std::vector<BattleChoice::Bonus>, BattleRules::side_count> bonus_choices;
     for (std::size_t i = 0; i < sides.size() && i < state.people.size(); ++i) {
-        start.rules.bonus[sides[i] - 1] = state.people[i].bonus;
-        start.names[sides[i] - 1] = state.people[i].name;
+        const auto bonus = state.people[i].bonus;
+        start.rules.bonus[sides[i] - 1] = bonus;
+        if (state.cooperative) {
+            auto &choices = bonus_choices[sides[i] - 1];
+            if (std::ranges::find(choices, bonus) == choices.end()) choices.push_back(bonus);
+        }
+        if (start.names[sides[i] - 1].empty()) start.names[sides[i] - 1] = state.people[i].name;
+        if (PlayerName::valid(state.people[i].name)) start.players.emplace_back(sides[i], state.people[i].name);
         start.human_sides |= 1u << sides[i];
+        if (i > 0) start.client_sides.push_back(sides[i]);
+    }
+    // The host draws once and sends the resulting battle rules to every client.
+    std::mt19937 bonus_random(seed);
+    for (std::size_t side = 0; side < bonus_choices.size(); ++side) {
+        const auto &choices = bonus_choices[side];
+        if (choices.size() > 1)
+            start.rules.bonus[side] = choices[std::uniform_int_distribution<std::size_t>(0, choices.size() - 1)(bonus_random)];
     }
     start.side = start.host_side = sides.empty() ? 1 : sides[0];
     return start;
@@ -2382,6 +2506,84 @@ void prepare(Options options, Start start, std::vector<std::unique_ptr<NetLink::
 const std::optional<Prepared> &prepared() { return g_prepared; }
 
 bool return_to_menu() { return g_return_to_menu; }
+
+void draw_pilot_names() {
+    if (g_pilot_names.empty() || !StandaloneSettings::current().show_pilot_names)
+        return;
+
+    const auto &camera = g_MatrixMap->m_Camera;
+    constexpr float label_height = 11.f;
+    constexpr D3DTRANSFORMSTATETYPE transforms[] = {D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION};
+    constexpr D3DRENDERSTATETYPE states[] = {D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_STENCILENABLE};
+    D3DXMATRIX previous_transforms[std::size(transforms)];
+    DWORD previous_states[std::size(states)]{};
+    LPD3DXSPRITE sprite = nullptr;
+    const Text::Font *font = nullptr;
+
+    // The visible-object list can omit a unit behind terrain. Only cull the label against the camera.
+    for (auto *object = CMatrixMapStatic::GetFirstLogic(); object; object = object->GetNextLogic()) {
+        const int pilot = object->Pilot();
+        const int side = object->GetSide();
+        const bool turret = object->IsLiveCannon();
+        if (pilot < 0 || !(object->IsLiveRobot() || turret) || side < 1 || side > BattleRules::side_count ||
+            (camera.FirstPerson() && object == g_MatrixMap->GetPlayerSide()->GetArcadedObject()))
+            continue;
+        const auto &name = pilot > 0 && std::size_t(pilot) <= g_pilot_names.size()
+                               ? g_pilot_names[pilot - 1].second : g_side_pilot_names[side - 1];
+        if (name.empty())
+            continue;
+        // The animated bounds shift with the chassis, hull and weapons. Anchor to the unit's world transform.
+        const auto &world = object->GetMatrix();
+        const D3DXVECTOR3 at(world._41, world._42, world._43 + (turret ? 44.f : 34.f));
+        if (!camera.IsInFrustum(at)) continue;
+
+        if (!sprite) {
+            font = &Text::GetFont(g_D3DD, L"Font.Pilot");
+            if (!*font) return;
+            sprite = Text::GetWorldTextSprite(g_D3DD);
+            if (!sprite) return;
+            for (size_t i = 0; i < std::size(transforms); ++i)
+                if (FAILED(g_D3DD->GetTransform(transforms[i], &previous_transforms[i]))) return;
+            for (size_t i = 0; i < std::size(states); ++i)
+                if (FAILED(g_D3DD->GetRenderState(states[i], &previous_states[i]))) return;
+            if (FAILED(sprite->Begin(D3DXSPRITE_OBJECTSPACE | D3DXSPRITE_ALPHABLEND))) return;
+            D3DXMATRIX identity;
+            D3DXMatrixIdentity(&identity);
+            g_D3DD->SetTransform(D3DTS_WORLD, &identity);
+            g_D3DD->SetTransform(D3DTS_VIEW, &identity);
+            g_D3DD->SetTransform(D3DTS_PROJECTION, &camera.GetProjMatrix());
+            for (const auto state : states) g_D3DD->SetRenderState(state, FALSE);
+        }
+
+        // Glyphs lie in the camera's XY plane, with their Y axis pointing down.
+        // The perspective matrix handles scaling continuously as the anchor moves in depth.
+        D3DXVECTOR3 anchor;
+        D3DXVec3TransformCoord(&anchor, &at, &camera.GetViewMatrix());
+        const LONG pixels = LONG(font->GetHeight());
+        const float scale = label_height / float(pixels);
+        D3DXMATRIX placement;
+        D3DXMatrixScaling(&placement, scale, -scale, scale);
+        placement._41 = anchor.x;
+        placement._42 = anchor.y;
+        placement._43 = anchor.z;
+        sprite->SetTransform(&placement);
+
+        const LONG half_width = LONG(name.size()) * pixels;
+        RECT area{-half_width, -pixels, half_width, 0};
+        RECT shadow = area;
+        OffsetRect(&shadow, 2, 2);
+        const DWORD format = DT_CENTER | DT_NOCLIP | DT_SINGLELINE;
+        (*font)->DrawTextW(sprite, name.c_str(), int(name.size()), &shadow, format, 0xff000000);
+        (*font)->DrawTextW(sprite, name.c_str(), int(name.size()), &area, format, 0xffeeeeee);
+    }
+    if (sprite) {
+        sprite->End();
+        for (size_t i = 0; i < std::size(transforms); ++i)
+            g_D3DD->SetTransform(transforms[i], &previous_transforms[i]);
+        for (size_t i = 0; i < std::size(states); ++i)
+            g_D3DD->SetRenderState(states[i], previous_states[i]);
+    }
+}
 
 bool local_battle() { return g_prepared && g_prepared->options.role == Role::None; }
 
@@ -2430,15 +2632,18 @@ int run(const Options &given, const Start &start) {
         options.address = g_back->as_client ? g_back->address : g_back->ticket.listen;
         options.port = g_back->as_client ? g_back->port : g_back->ticket.port;
     }
-    std::vector<int> clients;
-    for (int side = 1; side <= BattleRules::side_count; ++side)
-        if (side != start.host_side && (start.human_sides & (1u << side))) clients.push_back(side);
+    std::vector<int> clients = start.client_sides;
+    if (clients.empty())
+        for (int side = 1; side <= BattleRules::side_count; ++side)
+            if (side != start.host_side && (start.human_sides & (1u << side))) clients.push_back(side);
     auto session = rebuild                    ? Lockstep::Session::rebuilding(start.config, start.side, clients)
                    : options.role == Role::Host ? Lockstep::Session::host(start.config, start.side, clients)
                    : options.rejoin           ? Lockstep::Session::rejoining(start.config, start.side, start.host_side)
                                               : Lockstep::Session::client(start.config, start.side, start.host_side);
+    if (options.role != Role::Host) session.set_pilot(start.pilot);
     auto battle = std::make_unique<Battle>(options, start, std::move(session));
     Battle &b = *battle;
+    b.start.pilot = b.session.pilot();
     b.host_address = options.address;
     b.base_port = g_back ? g_back->ticket.port : options.port;
     if (g_back)
@@ -2448,8 +2653,12 @@ int run(const Options &given, const Start &start) {
         // Each person's key: only that person may come back after losing the connection (the host's own: to a relay in its
         // place).
         std::random_device random_device;
-        for (int side : clients)
-            b.keys[std::size_t(side - 1)] = std::format("{:08x}{:08x}", random_device(), random_device());
+        b.peer_keys.resize(clients.size());
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            b.peer_keys[i] = std::format("{:08x}{:08x}", random_device(), random_device());
+            std::string &side_key = b.keys[std::size_t(clients[i] - 1)];
+            if (side_key.empty()) side_key = b.peer_keys[i];
+        }
         b.keys[std::size_t(start.side - 1)] = std::format("{:08x}{:08x}", random_device(), random_device());
         if (rebuild)
             for (const auto &[side, key] : g_back->ticket.keys) b.keys[std::size_t(side - 1)] = key;
@@ -2458,7 +2667,8 @@ int run(const Options &given, const Start &start) {
         for (std::size_t i = 0; i < g_links.size(); ++i) {
             Start theirs = start;
             theirs.side = clients[i];
-            theirs.key = b.keys[std::size_t(clients[i] - 1)];
+            theirs.pilot = b.session.peer_pilot(int(i));
+            theirs.key = b.peer_keys[i];
             g_links[i]->send_line("rules " + BattleRules::to_text(start.rules));
             g_links[i]->send_line(start_line(theirs));
             g_links[i]->flush(5000);
@@ -2519,7 +2729,15 @@ int run(const Options &given, const Start &start) {
     b.commands << "rules " << BattleRules::to_text(BattleRules::active()) << '\n';
     if (!options.bot.empty()) b.bot = load_bot(options.bot, start.side);
 
-    Commands::set_router([&b](Commands::Command c) { b.session.issue(std::move(c), g_MatrixMap->GetTime()); });
+    Commands::set_local_pilot(b.session.pilot());
+    Commands::set_router([&b](Commands::Command c) {
+        if (c.side == b.start.side && c.type == Commands::Type::Surrender && !c.params.empty() && c.params[0] == 0) {
+            b.own_gave_up = true;
+            forget_rejoin_ticket();  // surrender is final; a voluntary exit keeps the return ticket
+            if (b.options.role == Role::Host) forget_host_ticket();
+        }
+        b.session.issue(std::move(c), g_MatrixMap->GetTime());
+    });
     Commands::set_observer([&b](const Commands::Command &c) {
         if (b.trace.is_open()) b.trace << "cmd " << Commands::to_line(c) << '\n';
         if (b.commands.is_open()) b.commands << Commands::to_line(c) << '\n';
@@ -2529,7 +2747,7 @@ int run(const Options &given, const Start &start) {
             b.gone_sides &= ~(1u << c.side);
             const bool ru = russian();
             if (c.side == b.start.side) {
-                if (b.catching) return;  // a person who came back before, in the replayed past
+                if (b.catching || b.own_gave_up) return;
                 Commands::set_interface_input(true);
                 note(b, "this person commands the side again");
                 BattleNotice::show(ru ? L"Вы вернулись в бой" : L"You are back in the battle");
@@ -2539,28 +2757,34 @@ int run(const Options &given, const Start &start) {
             }
             return;
         }
-        if (c.type == Commands::Type::Surrender && c.side != b.start.side && !b.catching) {
-            // Every peer runs it, so every window says so at the top right of the screen.
-            // 0 gave up, 1 left, 2 lost the connection, 3 removed by the host, 4 kicked out, 5 replaying after a desync
-            const int how = c.params.empty() ? 0 : c.params[0];
-            if (how >= 1 && how != 4 && (b.gone_sides & (1u << c.side))) return;  // once per person (a kick still says so)
-            if (how >= 1) b.gone_sides |= 1u << c.side;
-            const bool ru = russian();
-            const wchar_t *what = how == 5 ? (ru ? L"перезагружает бой из-за рассинхрона" : L"replays the battle after a desync")
-                                  : how == 4 ? (ru ? L"выгнан хостом из боя" : L"was kicked out by the host")
-                                  : how == 3 ? (ru ? L"\u043e\u0442\u043a\u043b\u044e\u0447\u0451\u043d \u0445\u043e\u0441\u0442\u043e\u043c" : L"was removed by the host")
-                                  : how == 2 ? (ru ? L"\u043f\u043e\u0442\u0435\u0440\u044f\u043b \u0441\u0432\u044f\u0437\u044c" : L"lost the connection")
-                                  : how == 1 ? (ru ? L"\u0432\u044b\u0448\u0435\u043b \u0438\u0437 \u0431\u043e\u044f" : L"left the battle")
-                                             : (ru ? L"\u0441\u0434\u0430\u043b\u0441\u044f" : L"gave up");
-            const std::wstring &name = b.start.names[std::size_t(c.side - 1) % b.start.names.size()];
-            // "Player Rover (Keller) left the battle"; without a name, the faction alone.
-            const std::wstring who = name.empty() ? std::wstring(Factions::name(c.side, ru))
-                                                  : (ru ? L"\u0418\u0433\u0440\u043e\u043a " : L"Player ") + name + L" (" + Factions::name(c.side, ru) + L")";
-            BattleNotice::show(who + L" " + what);
+        if (b.catching) return;
+        const bool released = c.type == Commands::Type::ReleasePilot && !c.params.empty();
+        if (!released && c.type != Commands::Type::Surrender) return;
+        if (c.side == b.start.side && (c.pilot == 0 || c.pilot == b.session.pilot())) return;
+
+        const int how = c.params.empty() ? 0 : c.params[0];
+        const bool original_host = c.side == b.start.host_side && c.pilot == 1 && !b.session.is_host();
+        if (original_host || c.pilot == 0) {
+            // The loss of the host can also be detected by the transport.
+            if (how >= 1 && how != 4 && (b.gone_sides & (1u << c.side))) return;
+            if (original_host || how >= 1) b.gone_sides |= 1u << c.side;
         }
+        show_departure(b, c.side, c.pilot, how);
     });
 
-    BattleStats::set_names(start.names);
+    std::array<std::wstring, BattleRules::side_count> shown_names = start.names;
+    if (!start.players.empty()) {
+        shown_names.fill({});
+        for (const auto &[side, name] : start.players) {
+            if (side < 1 || side > BattleRules::side_count || !PlayerName::valid(name)) continue;
+            std::wstring &shown = shown_names[std::size_t(side - 1)];
+            if (!shown.empty()) shown += L"; ";
+            shown += name;
+        }
+    }
+    BattleStats::set_names(shown_names);
+    g_pilot_names = start.players;
+    g_side_pilot_names = start.names;
     b.session.ready();
     b.clock = std::chrono::steady_clock::now();
     update_title(b);
@@ -2583,6 +2807,8 @@ int run(const Options &given, const Start &start) {
     BattleChat::clear();
     BattleStats::clear();
     BattleStats::clear_names();
+    g_pilot_names.clear();
+    g_side_pilot_names = {};
     // A client's window closed during the battle (the cross, Alt+F4): not leaving it, so no goodbye; the host
     // sees the connection fail and the person can come back after starting the game again.
     const bool closed = options.role == Role::Client && FLAG(g_Flags, GFLAG_APPCLOSE) && !b.decided &&

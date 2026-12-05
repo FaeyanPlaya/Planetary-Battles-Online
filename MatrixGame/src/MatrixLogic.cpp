@@ -2835,12 +2835,13 @@ void CMatrixMapLogic::Takt(int step) {
 
                 temp = StatisticsKey(su->m_Id);
 
-                if (su->GetStatValue(STAT_TIME) == 0) {
+                const int stat_time = m_ResultTimes.empty() ? su->GetStatValue(STAT_TIME) : m_ResultTimes[i];
+                if (stat_time == 0) {
                     repl->ParSetAdd(temp + L"c6", L"");
                 }
                 else {
                     bool winer = false;
-                    int time = su->GetStatValue(STAT_TIME) / 1000;
+                    int time = stat_time / 1000;
                     if (time < 0) {
                         time = -time;
                         winer = true;
@@ -2866,6 +2867,7 @@ void CMatrixMapLogic::Takt(int step) {
                 }
             }
 
+            m_ResultTimes.clear();
             PrepareStatisticsCards();
             if (FLAG(m_Flags, MMFLAG_STAT_DIALOG)) {
                 EnterDialogMode(TEMPLATE_DIALOG_STATISTICS);
@@ -3030,17 +3032,8 @@ void CMatrixMapLogic::Takt(int step) {
 
     // Robots driven directly take their step here, after the sides' logic (ProceedLogic skips them). A driven
     // turret takes its step in ProceedLogic as any other.
-    for (int i = 0; i < m_SideCnt; i++) {
-        CMatrixSideUnit &side = m_Side[i];
-        if (!side.GetArcadedObject() || side.GetArcadedObject()->IsCannon())
-            continue;
-        DCP();
-        side.GetArcadedObject()->StaticTakt(step);
-        if (side.GetArcadedObject()) {
-            side.GetArcadedObject()->RNeed(MR_Matrix);
-            side.InterpolateArcadedRobotArmorP(step);
-        }
-    }
+    for (int i = 0; i < m_SideCnt; i++)
+        m_Side[i].TaktDrivenRobots(step);
     DCP();
 
     CMatrixMap::Takt(step);  // graphic takts after logic takt

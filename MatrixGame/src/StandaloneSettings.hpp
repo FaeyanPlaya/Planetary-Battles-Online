@@ -40,6 +40,7 @@ struct Values {
     bool projected_shadows = true;
     Skybox skybox = Skybox::High;
     bool robot_shadows = true;
+    bool show_pilot_names = true;
     bool show_fps = false;  // ShowFps=: the frame rate under the battle's Menu button
     DamageAttribution delayed_damage = DamageAttribution::Corrected;
     std::wstring map;  // Remembered battle map, Matrix\Map\<name>.cmap; empty selects Config/Map.

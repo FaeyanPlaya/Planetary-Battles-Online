@@ -710,7 +710,8 @@ void CFormMatrixGame::MouseKey(ButtonStatus status, int key, int x, int y) {
             // selects them; with Shift they are added to the turrets selected (or taken out).
             CMatrixMapStatic *turret = g_MatrixMap->m_TraceStopObj;
             const auto clicked = ModHooks::hooks().turret_clicked;
-            const bool turret_clicked = Mods::switches().turret_control && clicked && clicked(*ps, turret);
+            const bool turret_clicked = Mods::switches().turret_control && clicked && clicked(*ps, turret) &&
+                                        !turret->DrivenByTeammate();
             if (turret_clicked || (!framed.empty() && !ps->GetCurSelGroup()->GetObjectsCnt())) {
                 ps->SelectTurrets(turret_clicked ? std::vector<CMatrixCannon *>{turret->AsCannon()} : framed,
                                   isKeyPressed(KA_SHIFT));
@@ -1082,10 +1083,7 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
                     if (isKeyPressed(KA_UNIT_ENTER) || isKeyPressed(KA_UNIT_ENTER_ALT))
                     {
                         //"Esc", "Пробел","Enter" - Войти и выйти из робота.
-                        CMatrixMapStatic *obj = ps->GetCurGroup()->GetObjectByN(ps->GetCurSelNum());
-                        ps->GetCurSelGroup()->RemoveAll();
-                        ps->CreateGroupFromCurrent(obj);
-                        g_IFaceList->EnterRobot(false);
+                        g_IFaceList->EnterRobot(true);
                     }
                     else if (isKeyPressed(KA_AUTOORDER_ATTACK))
                     {
@@ -1387,7 +1385,7 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
                 int cnt = 0;
                 while (1) {
                     if (obj) {
-                        if (obj->IsLiveRobot() && obj->GetSide() == PLAYER_SIDE) {
+                        if (obj->IsLiveRobot() && obj->GetSide() == PLAYER_SIDE && !obj->DrivenByTeammate()) {
                             ps->GetCurSelGroup()->RemoveAll();
                             ps->CreateGroupFromCurrent(obj);
                             ps->Select(ROBOT, obj);
@@ -1417,7 +1415,7 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
                 int cnt = 0;
                 while (1) {
                     if (obj) {
-                        if (obj->IsLiveRobot() && obj->GetSide() == PLAYER_SIDE) {
+                        if (obj->IsLiveRobot() && obj->GetSide() == PLAYER_SIDE && !obj->DrivenByTeammate()) {
                             ps->GetCurSelGroup()->RemoveAll();
                             ps->CreateGroupFromCurrent(obj);
                             ps->Select(ROBOT, obj);
@@ -1538,7 +1536,7 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
 
                 while (o) {
                     if (o->GetSide() == PLAYER_SIDE) {
-                        if (o->IsLiveRobot() && o->AsRobot()->GetCtrlGroup() == vk) {
+                        if (o->IsLiveRobot() && o->AsRobot()->GetCtrlGroup() == vk && !o->DrivenByTeammate()) {
                             if (!prev_unselected) {
                                 prev_unselected = true;
                                 ps->SelectedGroupUnselect();

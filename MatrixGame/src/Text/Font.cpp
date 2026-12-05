@@ -12,6 +12,15 @@ namespace {
 
 Text::FontCache *fontCache = nullptr;
 std::unique_ptr<Text::FontCache> ownedCache;
+LPD3DXSPRITE worldTextSprite = nullptr;
+
+void releaseWorldTextSprite()
+{
+    if (worldTextSprite) {
+        worldTextSprite->Release();
+        worldTextSprite = nullptr;
+    }
+}
 
 LPD3DXFONT loadFont(IDirect3DDevice9* device, std::wstring_view name, size_t size)
 {
@@ -144,14 +153,22 @@ Font& GetFont(IDirect3DDevice9* device, std::wstring_view font_name)
     return ownedCache->Get(font_name);
 }
 
+LPD3DXSPRITE GetWorldTextSprite(IDirect3DDevice9* device)
+{
+    if (!worldTextSprite && FAILED(D3DXCreateSprite(device, &worldTextSprite))) return nullptr;
+    return worldTextSprite;
+}
+
 void Shutdown()
 {
+    releaseWorldTextSprite();
     fontCache = nullptr;
     ownedCache.reset();
 }
 
 void OnLostDevice()
 {
+    releaseWorldTextSprite();
     if (fontCache) {
         fontCache->OnLostDevice();
     }

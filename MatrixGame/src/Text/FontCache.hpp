@@ -8,6 +8,8 @@
 
 namespace Text {
 
+inline constexpr int pilot_font_height = 32;
+
 // Owns the fixed UI font set for one device; the loader also supports asset-free tests.
 // With a maker, sized fonts are also made on first use: Font.Heavy<px> (the menu's Verdana, drawn heavier: see
 // heavy_stroke) and Font.Title<px> (the Rangers face), for a screen drawn larger (Font.Heavy23); Font.Arrows<px>,

@@ -75,14 +75,17 @@ CMatrixMapStatic::~CMatrixMapStatic() {
     if (g_MatrixMap->m_TraceStopObj == this) {
         g_MatrixMap->m_TraceStopObj = NULL;
     }
-    for (int i = 0; i < g_MatrixMap->m_SideCnt; ++i)
-        if (g_MatrixMap->m_Side[i].GetArcadedObject() == this)
-            g_MatrixMap->m_Side[i].SetArcadedObject(NULL);
+    if (m_DrivingSide)
+        m_DrivingSide->ForgetDrivenObject(*this);
 
     g_MatrixMap->RemoveFromAD(this);
 
     m_Core->m_Object = NULL;
     m_Core->Release();
+}
+
+bool CMatrixMapStatic::DrivenByTeammate() const {
+    return m_Pilot > 0 && m_DrivingSide->IsLocalSide() && m_Pilot != Commands::local_pilot();
 }
 
 void CMatrixMapStatic::StaticTakt(int ms) {

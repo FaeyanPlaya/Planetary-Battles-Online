@@ -852,8 +852,8 @@ void CMatrixRobotAI::LogicTakt(int ms) {
 
     const CMatrixSideUnit *driver = Driver();
     if (driver && m_CurrState == ROBOT_SUCCESSFULLY_BUILD) {
-        if (driver->DriveKeys() & Commands::DRIVE_AIMING) {
-            RotateHull(driver->DriveAim());
+        if (driver->DriveKeys(Pilot()) & Commands::DRIVE_AIMING) {
+            RotateHull(driver->DriveAim(Pilot()));
         }
     }
     DCP();
@@ -967,7 +967,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
 
     // The person driving this robot: the keys they hold (drive commands bring them to every peer).
     if (driver) {
-        const int keys = driver->DriveKeys();
+        const int keys = driver->DriveKeys(Pilot());
         // ManualExtras (the manual control+ mod): sideways, and the turning of a chassis that turns to go sideways.
         const auto &hooks = ModHooks::hooks();
         const bool extras = Mods::switches().manual_extras && hooks.drive_strafe && hooks.drive_turn;
@@ -976,7 +976,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
             m_DriveSplit = false;
         if (Shooter::on()) {
             // Shooter (the shooter mod): the chassis turns by the aim and the moves, not by the turn keys.
-            hooks.shooter_turn(*this, keys, driver->DriveAim());
+            hooks.shooter_turn(*this, keys, driver->DriveAim(Pilot()));
         }
         else if (extras && hooks.drive_turn(*this, keys, strafe)) {
         }
@@ -993,7 +993,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
         if (keys & Commands::DRIVE_FIRE)
         {
             if (!FindOrderLikeThat(ROT_FIRE)) {
-                Fire(driver->DriveAim());
+                Fire(driver->DriveAim(Pilot()));
             }
         }
         else {
@@ -1058,7 +1058,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
             case ROT_MOVE_TO_BACK: {
                 DCP();
                 if (driver) {
-                    const int keys = driver->DriveKeys();
+                    const int keys = driver->DriveKeys(Pilot());
                     const auto &hooks = ModHooks::hooks();
                     const bool extras = Mods::switches().manual_extras && hooks.drive_strafe && hooks.drive_sideways;
                     const int strafe = extras ? hooks.drive_strafe(keys) : 0;  // 1 right, -1 left
@@ -1072,7 +1072,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                         dest += m_Forward * m_maxSpeed;
                         LowLevelMove(ms, dest, true, true, false);
                     }
-                    else if (driver->DriveKeys() & Commands::DRIVE_BACKWARD)
+                    else if (driver->DriveKeys(Pilot()) & Commands::DRIVE_BACKWARD)
                     {
                         D3DXVECTOR3 dest(m_PosX, m_PosY, 0);
                         dest -= m_Forward * m_maxSpeed;
@@ -1204,7 +1204,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
 
                 if (driver) {
                     // Shooter: along the hull (it turns to the aim at its own speed: the ring shows where it is).
-                    m_WeaponDir = Shooter::on() ? Shooter::hull_aim(*this, driver->DriveAim()) : driver->DriveAim();
+                    m_WeaponDir = Shooter::on() ? Shooter::hull_aim(*this, driver->DriveAim(Pilot())) : driver->DriveAim(Pilot());
                 }
                 else {
                     /*
@@ -1229,7 +1229,7 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                         // ManualExtras: a slot its driver turned off holds its fire.
                         const int slot = m_Weapons[nC].m_Unit ? m_Weapons[nC].m_Unit->u1.s1.m_Slot : 0;
                         const auto held = ModHooks::hooks().slot_off;
-                        if (driver && Mods::switches().manual_extras && held && held(driver->DriveKeys(), slot)) {
+                        if (driver && Mods::switches().manual_extras && held && held(driver->DriveKeys(Pilot()), slot)) {
                             m_Weapons[nC].FireEnd();
                         }
                         else if (m_Weapons[nC].GetWeaponType() == WEAPON_REPAIR) {
@@ -3301,7 +3301,7 @@ void CMatrixRobotAI::WallAvoid(const D3DXVECTOR3 &o, const D3DXVECTOR3 &dest) {
 
         if (const CMatrixSideUnit *driver = Driver())
         {
-            if (driver->DriveKeys() & (Commands::DRIVE_LEFT | Commands::DRIVE_RIGHT))
+            if (driver->DriveKeys(Pilot()) & (Commands::DRIVE_LEFT | Commands::DRIVE_RIGHT))
             {
                 ZeroMemory(&m_CollAvoid, sizeof(D3DXVECTOR3));
             }
@@ -5272,7 +5272,7 @@ void CMatrixRobotAI::ReleaseMe(void) {
     DCP();
 
     // Its person drove it: the side leaves it on every peer (and this client's interface comes back).
-    if (CMatrixSideUnit *driver = Driver()) driver->LeaveRobot();
+    if (CMatrixSideUnit *driver = Driver()) driver->LeaveRobot(Pilot());
 
     int selection = -1;  // the player's, for the log below
     if (GetSide() == PLAYER_SIDE) {
@@ -5377,14 +5377,12 @@ void CMatrixRobotAI::ReleaseMe(void) {
     }
 
     if (CMatrixSideUnit *side = Driver()) {
-        side->SetArcadedObject(NULL);
+        side->ForgetDrivenObject(*this);
     }
 }
 
 CMatrixSideUnit *CMatrixRobotAI::Driver() const {
-    for (int i = 0; i < g_MatrixMap->m_SideCnt; ++i)
-        if (g_MatrixMap->m_Side[i].GetArcadedObject() == this) return &g_MatrixMap->m_Side[i];
-    return nullptr;
+    return DrivingSide();
 }
 
 void CMatrixRobotAI::GetLost(const D3DXVECTOR3 &v) {

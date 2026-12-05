@@ -379,12 +379,13 @@ public:
     // BattleRules::dropped_ai off it stays the person's with no orders (absent). On the client of that person:
     // after leaving the battle ends for them (statistics, then the menu); after giving up they watch the battle
     // without control until their side's end or Exit.
-    void SurrenderSide(int side, int how);
+    void SurrenderSide(int side, int how, bool shared = false);
     // The person of a side that passed to the AI with a lost connection is back (Commands::Type::Rejoin).
     void RejoinSide(int side);
     bool IsSpectating(void) const { return m_Spectating; }
     // This client's surrender result: statistics, then the menu.
     void ShowSurrenderResult(void);
+    void FinishPersonalDeparture(int how);
     // The statistics after this client's result were closed: the game ends, offers the next map, or
     // (a shared battle, this person lost or gave up) the person watches on.
     void CloseStatistics(void);
@@ -501,6 +502,7 @@ protected:
     int m_Time;
     int m_PrevTimeCheckStatus;
     int m_BeforeWinLooseDialogCount;  // checks until the result dialog; -1 once it was shown
+    std::vector<int> m_ResultTimes;  // signed side times when the win or loss dialog opened
     DWORD m_StartTime;
 
     // helicopter explosion

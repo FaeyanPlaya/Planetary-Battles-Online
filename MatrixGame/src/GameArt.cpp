@@ -161,6 +161,10 @@ const Image *button(Button which) {
         read[0] = load(L"forms.pkg", "DATA\\FormOptions2\\2SwitchN.gi");
         read[1] = load(L"forms.pkg", "DATA\\FormOptions2\\2SwitchD.gi");
         read[2] = load(L"common.pkg", "DATA\\Msg\\2UserN.gi");
+        // The info sprite stores its face in opaque pixels and its drop shadow in translucent pixels.
+        if (read[2])
+            for (auto &pixel : read[2]->argb)
+                if ((pixel >> 24) != 0xff) pixel = 0;
         return read;
     }();
     const auto &image = buttons[std::size_t(which)];

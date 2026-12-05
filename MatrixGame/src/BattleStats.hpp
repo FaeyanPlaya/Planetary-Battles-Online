@@ -30,8 +30,7 @@ void update();
 // Releases the table (before the battle's interface goes).
 void clear();
 
-// The host of a shared battle: a Kick button right of the table's row of each person it may put out of the battle for good
-// (in it, or gone and free to come back). The first click on one asks again; the second kicks.
+// The host can choose a person in each side's row, then confirm the kick.
 struct Kickable {
     int peer = -1;  // the host's connection to them
     int side = 0;
@@ -42,7 +41,7 @@ struct Kickable {
 void set_kickable(std::vector<Kickable> people);
 bool kick_shown();
 void kick_hover(int x, int y);
-// A click at (x, y): the person's peer once the click confirms a kick; -2 a button asked again; -1 no button there.
+// A click at (x, y): the person's peer after confirmation; -2 handled by the table; -1 no button there.
 int kick_click(int x, int y);
 // Screen rectangles of the shown Kick buttons (tests): x, y, width, height each.
 std::vector<std::array<int, 4>> kick_rects();
@@ -66,6 +65,7 @@ struct Row {
 // no OK button. Rows of the template no side has are left empty (the template hides them).
 // `kick`: the host's Kick column, a cell per row key (_p_, _r_, _g_, _b_; empty: no button, the cell's place marked
 // otherwise); none when empty.
-std::wstring fill_template(std::wstring templ, const std::vector<Row> &rows, bool russian, const std::vector<std::wstring> &kick = {});
+std::wstring fill_template(std::wstring templ, const std::vector<Row> &rows, bool russian,
+                           const std::vector<std::wstring> &kick = {}, int kick_cell_width = 98);
 
 }  // namespace BattleStats

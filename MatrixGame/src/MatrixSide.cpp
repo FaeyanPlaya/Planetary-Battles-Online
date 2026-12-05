@@ -462,10 +462,14 @@ void CMatrixSideUnit::LogicTakt(int ms) {
     }
 
     if (GetStatus() != SS_NONE) {
-        DWORD ctime = timeGetTime();
-        DWORD v = (g_MatrixMap->GetStartTime() <= ctime) ? (ctime - g_MatrixMap->GetStartTime())
-                                                         : (0xFFFFFFFF - g_MatrixMap->GetStartTime() + ctime);
-        SetStatValue(STAT_TIME, v);
+        if (Commands::deferred()) {
+            SetStatValue(STAT_TIME, g_MatrixMap->GetTime());
+        } else {
+            DWORD ctime = timeGetTime();
+            DWORD v = (g_MatrixMap->GetStartTime() <= ctime) ? (ctime - g_MatrixMap->GetStartTime())
+                                                             : (0xFFFFFFFF - g_MatrixMap->GetStartTime() + ctime);
+            SetStatValue(STAT_TIME, v);
+        }
     }
 
     DCP();
@@ -750,29 +754,21 @@ void CMatrixSideUnit::OnLButtonDouble(
 
     CMatrixMapStatic *pObject = GetObjectUnderCursor();
 
-    if (pObject == TRACE_STOP_NONE ||
-        !(IS_TRACE_STOP_OBJECT(pObject) && pObject->IsLiveRobot() && pObject->GetSide() == PLAYER_SIDE))
+    if (!IS_TRACE_STOP_OBJECT(pObject) || !pObject->IsLiveRobot() || pObject->GetSide() != m_Id ||
+        pObject->DrivenByTeammate())
         return;
 
-    if (IS_TRACE_STOP_OBJECT(pObject) && pObject->IsLiveRobot() && pObject->GetSide() == PLAYER_SIDE) {
-        D3DXVECTOR3 o_pos = pObject->GetGeoCenter();
-        CMatrixMapStatic *st = CMatrixMapStatic::GetFirstLogic();
+    if (GetCurGroup())
+        SelectedGroupUnselect();
+    GetCurSelGroup()->RemoveAll();
 
-        if (GetCurGroup()) {
-            SelectedGroupUnselect();
-            GetCurSelGroup()->RemoveAll();
-        }
-
-        while (st) {
-            if (st->GetSide() == PLAYER_SIDE && st->IsLiveRobot()) {
-                auto tmp = o_pos - st->GetGeoCenter();
-                if (D3DXVec3LengthSq(&tmp) <=
-                    FRIENDLY_SEARCH_RADIUS * FRIENDLY_SEARCH_RADIUS) {
-                    GetCurSelGroup()->AddObject(st, -4);
-                }
-            }
-            st = st->GetNextLogic();
-        }
+    const auto center = pObject->GetGeoCenter();
+    for (auto *unit = CMatrixMapStatic::GetFirstLogic(); unit; unit = unit->GetNextLogic()) {
+        if (unit->GetSide() != m_Id || !unit->IsLiveRobot() || unit->DrivenByTeammate())
+            continue;
+        const auto offset = center - unit->GetGeoCenter();
+        if (D3DXVec3LengthSq(&offset) <= FRIENDLY_SEARCH_RADIUS * FRIENDLY_SEARCH_RADIUS)
+            GetCurSelGroup()->AddObject(unit, -4);
     }
     CreateGroupFromCurrent();
     if (GetCurGroup() && GetCurGroup()->GetObjectsCnt() == 1) {
@@ -909,6 +905,8 @@ void CMatrixSideUnit::OnRight(
 }
 
 void CMatrixSideUnit::Select(ESelType type, CMatrixMapStatic *pObject) {
+    if (IS_TRACE_STOP_OBJECT(pObject) && pObject->DrivenByTeammate())
+        return;
     DTRACE();
 
     if (m_CurrSel == BUILDING_SELECTED || m_CurrSel == BASE_SELECTED) {
@@ -1038,8 +1036,11 @@ void CMatrixSideUnit::Select(ESelType type, CMatrixMapStatic *pObject) {
         ShowOrderState();
     }
     else if (type == ARCADE) {
-        if (pObject && pObject->IsCannon() && g_IFaceList)
-            g_IFaceList->CreateTurretPersonal(pObject->AsCannon());  // the turret entered (TurretControl)
+        if (pObject && pObject->IsCannon()) {
+            m_CurrSel = TURRET_SELECTED;
+            if (g_IFaceList)
+                g_IFaceList->CreateTurretPersonal(pObject->AsCannon());  // the turret entered (TurretControl)
+        }
     }
     else {
         m_nCurrRobotPos = -1;
@@ -1310,55 +1311,66 @@ bool CMatrixSideUnit::IsTurretMode() const {
 }
 
 void CMatrixSideUnit::SetArcadedObject(CMatrixMapStatic *o) {
+    SetPilotObject(Commands::local_pilot(), o);
+}
+
+bool CMatrixSideUnit::IsLocalPilot(int pilot) const {
+    return IsLocalSide() && pilot == Commands::local_pilot();
+}
+
+void CMatrixSideUnit::SetPilotObject(int pilot, CMatrixMapStatic *o) {
     DTRACE();
-    // The battle's part runs for every side (drive commands enter and leave robots on every peer); the
-    // selection, the weapon panel and the chassis sound are only for the side this client shows.
-    const bool local = IsLocalSide();
+    PilotState &state = m_Pilots[pilot];
+    CMatrixMapStatic *const previous = state.object;
+    const bool was_robot = previous && previous->IsRobot();
+    const bool was_turret = previous && previous->IsCannon();
+    const bool local = IsLocalPilot(pilot);
     // The bonus of a driven robot (the original game's): its weapons reach farther and it runs faster.
     const bool bonus = BattleRules::manual_bonus();
-    if (o == NULL) {
+    if (local && !o) {
         m_ArcadedP_available = 0;
     }
 
-    if (o && o->GetSide() != m_Id) {
+    if (o && (o->GetSide() != m_Id || (o != previous && o->DrivingSide()))) {
         return;
     }
-    m_DriveKeys = 0;
-    m_DriveLeaving = 0;
-    m_DriveSentKeys = -1;  // the first look at the keys in the new robot is sent
-    if (IsRobotMode() && local) {
-        if (m_Arcaded->AsRobot()->m_SoundChassis) {
-            CSound::StopPlay(m_Arcaded->AsRobot()->m_SoundChassis);
-            m_Arcaded->AsRobot()->m_SoundChassis = SOUND_ID_EMPTY;
+    if (local) {
+        m_DriveLeaving = 0;
+        m_DriveSentKeys = -1;
+    }
+    if (was_robot && local) {
+        if (previous->AsRobot()->m_SoundChassis) {
+            CSound::StopPlay(previous->AsRobot()->m_SoundChassis);
+            previous->AsRobot()->m_SoundChassis = SOUND_ID_EMPTY;
         }
     }
 
-    if (IsRobotMode() && !m_Arcaded->IsDIP()) {
+    if (was_robot && !previous->IsDIP()) {
         SETFLAG(g_MatrixMap->m_Flags, MMFLAG_SOUND_ORDER_ATTACK_DISABLE);
-        m_Arcaded->AsRobot()->MapPosCalc();
-        g_MatrixMap->GetSideById(m_Arcaded->AsRobot()->GetSide())
-                ->PGOrderAttack(g_MatrixMap->GetSideById(m_Arcaded->AsRobot()->GetSide())
-                                        ->RobotToLogicGroup(m_Arcaded->AsRobot()),
-                                CPoint(m_Arcaded->AsRobot()->GetMapPosX(), m_Arcaded->AsRobot()->GetMapPosY()), NULL);
+        previous->AsRobot()->MapPosCalc();
+        g_MatrixMap->GetSideById(previous->AsRobot()->GetSide())
+                ->PGOrderAttack(g_MatrixMap->GetSideById(previous->AsRobot()->GetSide())
+                                        ->RobotToLogicGroup(previous->AsRobot()),
+                                CPoint(previous->AsRobot()->GetMapPosX(), previous->AsRobot()->GetMapPosY()), NULL);
         RESETFLAG(g_MatrixMap->m_Flags, MMFLAG_SOUND_ORDER_ATTACK_DISABLE);
     }
 
     // The robot left loses the speed bonus. The original game kept the weapons' reach unless the driver went on to
     // another robot; with the DriveReachReset switch (Planetary Battles Online mod) the reach goes too.
-    if (IsRobotMode()) {
+    if (was_robot) {
         if (bonus) {
-            m_Arcaded->AsRobot()->SetMaxSpeed(m_Arcaded->AsRobot()->GetMaxSpeed() / SPEED_BOOST);
+            previous->AsRobot()->SetMaxSpeed(previous->AsRobot()->GetMaxSpeed() / SPEED_BOOST);
             const auto reset = ModHooks::hooks().drive_reach_reset;
             if ((Mods::switches().drive_reach_reset && reset && reset()) ||
-                (o && o != m_Arcaded && o->GetObjectType() == OBJECT_TYPE_ROBOTAI))
-                m_Arcaded->AsRobot()->SetWeaponToDefaultCoeff();
+                (o && o != previous && o->GetObjectType() == OBJECT_TYPE_ROBOTAI))
+                previous->AsRobot()->SetWeaponToDefaultCoeff();
         }
         if (local) {
-            m_Arcaded->AsRobot()->UnSelect();
+            previous->AsRobot()->UnSelect();
             if (g_IFaceList)
                 g_IFaceList->DeleteWeaponDynamicStatics();
         }
-        if (o == NULL || o == m_Arcaded) {
+        if (o == NULL || o == previous) {
             o = NULL;
             if (local)
                 Select(NOTHING, NULL);
@@ -1366,27 +1378,48 @@ void CMatrixSideUnit::SetArcadedObject(CMatrixMapStatic *o) {
     }
 
     // A turret left (TurretControl): the reach bonus goes with the person.
-    if (IsTurretMode()) {
-        m_Arcaded->AsCannon()->SetDriveBonus(false);
-        m_Arcaded->AsCannon()->DriveFireEnd();  // its fire with the person's
-        if (o == NULL || o == m_Arcaded) {
+    if (was_turret) {
+        previous->AsCannon()->SetDriveBonus(false);
+        previous->AsCannon()->DriveFireEnd();  // its fire with the person's
+        if (o == NULL || o == previous) {
             o = NULL;
             if (local)
                 Select(NOTHING, NULL);
         }
     }
 
-    m_Arcaded = o;
-    if (IsTurretMode()) {
+    if (previous)
+        previous->SetPilot(nullptr, -1);
+    state = PilotState{};
+    state.object = o;
+    if (o)
+        o->SetPilot(this, pilot);
+    if (local)
+        m_Arcaded = o;
+    else if (IsLocalSide() && o) {
+        RemoveFromSelection(o);
+        if (o->IsCannon())
+            ForgetTurret(o->AsCannon());
+        else if (o->IsRobot()) {
+            if (GetCurGroup() && GetCurGroup()->FindObject(o)) {
+                RemoveObjectFromSelectedGroup(o);
+                if (GetCurGroup()->GetObjectsCnt() == 0)
+                    Select(NOTHING, nullptr);
+            }
+            if (GetCurSelGroup())
+                GetCurSelGroup()->RemoveObject(o);
+        }
+    }
+
+    if (o && o->IsCannon()) {
         CMatrixCannon *cannon = o->AsCannon();
         if (bonus)
             cannon->SetDriveBonus(true);
         if (local)
             Select(ARCADE, o);
-        m_DriveAim = D3DXVECTOR3(cannon->m_Pos.x, cannon->m_Pos.y, 0);
-        m_DriveAimRate = D3DXVECTOR2(0, 0);
+        state.aim = D3DXVECTOR3(cannon->m_Pos.x, cannon->m_Pos.y, 0);
     }
-    if (IsRobotMode()) {
+    if (o && o->IsRobot()) {
         CMatrixRobotAI *robot = (CMatrixRobotAI *)o;
         if (local) {
             if (robot->m_Unit[0].u1.s1.m_Kind == RUK_CHASSIS_PNEUMATIC) {
@@ -1422,14 +1455,37 @@ void CMatrixSideUnit::SetArcadedObject(CMatrixMapStatic *o) {
                 g_IFaceList->CreateWeaponDynamicStatics();
         }
         robot->BreakAllOrders();
-        m_DriveAim = D3DXVECTOR3(robot->m_PosX, robot->m_PosY, 0);
-        m_DriveAimRate = D3DXVECTOR2(0, 0);
+        state.aim = D3DXVECTOR3(robot->m_PosX, robot->m_PosY, 0);
     }
 }
 
-D3DXVECTOR3 CMatrixSideUnit::DriveAim() const {
-    const float ms = float(std::min(g_MatrixMap->GetTime() - m_DriveAimTime, drive_aim_period_ms));
-    return m_DriveAim + D3DXVECTOR3(m_DriveAimRate.x * ms, m_DriveAimRate.y * ms, 0);
+D3DXVECTOR3 CMatrixSideUnit::DriveAim(int pilot) const {
+    const PilotState &state = m_Pilots[pilot];
+    const float ms = float(std::min(g_MatrixMap->GetTime() - state.aim_time, drive_aim_period_ms));
+    return state.aim + D3DXVECTOR3(state.aim_rate.x * ms, state.aim_rate.y * ms, 0);
+}
+
+void CMatrixSideUnit::TaktDrivenRobots(int step) {
+    for (PilotState &state : m_Pilots) {
+        if (!state.object || state.object->IsCannon())
+            continue;
+        state.object->StaticTakt(step);
+        if (state.object) {
+            state.object->RNeed(MR_Matrix);
+            if (state.object == m_Arcaded)
+                InterpolateArcadedRobotArmorP(step);
+        }
+    }
+}
+
+void CMatrixSideUnit::ForgetDrivenObject(CMatrixMapStatic &object) {
+    m_Pilots[object.Pilot()] = PilotState{};
+    if (m_Arcaded == &object) {
+        m_Arcaded = nullptr;
+        m_DriveLeaving = 0;
+        m_DriveSentKeys = -1;
+    }
+    object.SetPilot(nullptr, -1);
 }
 
 void CMatrixSideUnit::MouseTurn(int dx) {
@@ -1441,6 +1497,8 @@ void CMatrixSideUnit::MouseTurn(int dx) {
 
 void CMatrixSideUnit::RequestDrive(Commands::DriveAction action, CMatrixMapStatic *robot) {
     if (!robot || !(robot->IsLiveRobot() || robot->IsLiveCannon()) || robot->GetSide() != m_Id)
+        return;
+    if (robot->DrivenByTeammate() || (action != Commands::DriveAction::Enter && robot != m_Arcaded))
         return;
     if (action == Commands::DriveAction::Leave) {
         if (m_DriveLeaving == robot->GetSimId())
@@ -1554,8 +1612,11 @@ void CMatrixSideUnit::IssueDrive(int keys, const D3DXVECTOR3 &aim) {
 
 void CMatrixSideUnit::ExecuteDrive(const Commands::Command &command, CMatrixMapStatic *target) {
     using Commands::DriveAction;
-    if (command.params.size() != 3 && command.params.size() != 5)
+    if (command.pilot < 0 || command.pilot > Commands::max_pilot ||
+        (command.params.size() != 3 && command.params.size() != 5))
         return;
+    const bool local = IsLocalPilot(command.pilot);
+    PilotState &state = m_Pilots[command.pilot];
     // The aim's height and rates are float bits, maybe another PC's: only numbers go into the battle.
     for (std::size_t i = 2; i < command.params.size(); ++i)
         if (!std::isfinite(std::bit_cast<float>(command.params[i])))
@@ -1570,9 +1631,9 @@ void CMatrixSideUnit::ExecuteDrive(const Commands::Command &command, CMatrixMapS
     switch (DriveAction(command.params[0])) {
         case DriveAction::Enter:
             // Only a robot standing on the ground: not one a flyer still carries in or that is falling.
-            if (!BattleRules::manual_control() || robot->IsDisableManual() || m_Arcaded == robot ||
+            if (!BattleRules::manual_control() || robot->IsDisableManual() || robot->DrivingSide() ||
                 robot->m_CurrState != ROBOT_SUCCESSFULLY_BUILD) {
-                if (IsLocalSide())
+                if (local)
                     CSound::Play(S_CANTBE, SL_INTERFACE);
                 return;
             }
@@ -1581,7 +1642,7 @@ void CMatrixSideUnit::ExecuteDrive(const Commands::Command &command, CMatrixMapS
             // The robot is entered selected alone, as the original game entered it: whatever else was
             // selected (a base clicked meanwhile) is let go first. Driving kept a base's selection state
             // with the robot as its object, and leaving then unselected the robot as a building.
-            if (IsLocalSide()) {
+            if (local) {
                 const bool alone = m_CurrSel == ROBOT_SELECTED && GetCurGroup() &&
                                    GetCurGroup()->GetObjectsCnt() == 1 && GetCurGroup()->FindObject(robot);
                 if (!alone) {
@@ -1591,82 +1652,87 @@ void CMatrixSideUnit::ExecuteDrive(const Commands::Command &command, CMatrixMapS
                     Select(ROBOT, NULL);
                 }
             }
-            if (IsLocalSide())
+            if (local)
                 m_DriveSlotsOff = 0;  // every weapon on in a robot entered (before its weapon icons are made)
-            SetArcadedObject(robot);
-            if (IsLocalSide() && g_IFaceList)
+            SetPilotObject(command.pilot, robot);
+            if (local && g_IFaceList)
                 g_IFaceList->RobotEntered();
             return;
         case DriveAction::Leave:
-            if (m_Arcaded == robot)
-                LeaveRobot();
+            if (state.object == robot)
+                LeaveRobot(command.pilot);
             return;
         case DriveAction::Explode:
-            if (m_Arcaded == robot)
+            if (state.object == robot)
                 robot->BigBoom();
             return;
         case DriveAction::Input:
-            if (m_Arcaded != robot)
+            if (state.object != robot)
                 return;
-            m_DriveKeys = command.params[1];
-            m_DriveAim = D3DXVECTOR3(command.x, command.y, std::bit_cast<float>(command.params[2]));
-            m_DriveAimRate = command.params.size() == 5 ? D3DXVECTOR2(std::bit_cast<float>(command.params[3]),
-                                                                      std::bit_cast<float>(command.params[4]))
-                                                        : D3DXVECTOR2(0, 0);
-            m_DriveAimTime = g_MatrixMap->GetTime();
+            ApplyDriveInput(state, command);
             return;
     }
 }
 
 void CMatrixSideUnit::ExecuteTurretDrive(const Commands::Command &command, CMatrixCannon *cannon) {
     using Commands::DriveAction;
+    const bool local = IsLocalPilot(command.pilot);
+    PilotState &state = m_Pilots[command.pilot];
     // TurretControl (the turret control mod): which turrets may be entered is its own.
     const auto enter = ModHooks::hooks().turret_enter;
     if (cannon->GetSide() != m_Id || !Mods::switches().turret_control || !enter)
         return;
     switch (DriveAction(command.params[0])) {
         case DriveAction::Enter:
-            if (!enter(*this, *cannon)) {
-                if (IsLocalSide())
+            if (cannon->DrivingSide() || !enter(*this, *cannon)) {
+                if (local)
                     CSound::Play(S_CANTBE, SL_INTERFACE);
                 return;
             }
-            if (m_Arcaded)
-                LeaveRobot();
-            // The local selection may have changed while the enter command was in transit.
-            // Clear the old panel before ARCADE installs the turret as the active object.
-            if (IsLocalSide())
-                Select(TURRET, cannon);
-            SetArcadedObject(cannon);
-            if (IsLocalSide() && g_IFaceList)
+            if (state.object)
+                LeaveRobot(command.pilot);
+            // A teammate can still have a base or a robot group selected when the command arrives.
+            if (local)
+                Select(NOTHING, nullptr);
+            SetPilotObject(command.pilot, cannon);
+            if (local && g_IFaceList)
                 g_IFaceList->RobotEntered();
             return;
         case DriveAction::Leave:
-            if (m_Arcaded == cannon)
-                LeaveRobot();
+            if (state.object == cannon)
+                LeaveRobot(command.pilot);
             return;
         case DriveAction::Explode:
             return;
         case DriveAction::Input:
-            if (m_Arcaded != cannon)
+            if (state.object != cannon)
                 return;
-            m_DriveKeys = command.params[1];
-            m_DriveAim = D3DXVECTOR3(command.x, command.y, std::bit_cast<float>(command.params[2]));
-            m_DriveAimRate = command.params.size() == 5 ? D3DXVECTOR2(std::bit_cast<float>(command.params[3]),
-                                                                      std::bit_cast<float>(command.params[4]))
-                                                        : D3DXVECTOR2(0, 0);
-            m_DriveAimTime = g_MatrixMap->GetTime();
+            ApplyDriveInput(state, command);
             return;
     }
 }
 
-void CMatrixSideUnit::LeaveRobot() {
-    CMatrixMapStatic *robot = m_Arcaded;
-    if (!robot)
+void CMatrixSideUnit::ApplyDriveInput(PilotState &state, const Commands::Command &command) {
+    state.keys = command.params[1];
+    state.aim = D3DXVECTOR3(command.x, command.y, std::bit_cast<float>(command.params[2]));
+    state.aim_rate = command.params.size() == 5 ? D3DXVECTOR2(std::bit_cast<float>(command.params[3]),
+                                                            std::bit_cast<float>(command.params[4]))
+                                               : D3DXVECTOR2(0, 0);
+    state.aim_time = g_MatrixMap->GetTime();
+}
+
+void CMatrixSideUnit::LeaveRobot(int pilot) {
+    CMatrixMapStatic *object = m_Pilots[pilot].object;
+    if (!object)
         return;
-    SetArcadedObject(NULL);
-    if (IsLocalSide() && g_IFaceList)
-        g_IFaceList->RobotLeft(robot);
+    SetPilotObject(pilot, nullptr);
+    if (IsLocalPilot(pilot) && g_IFaceList)
+        g_IFaceList->RobotLeft(object);
+}
+
+void CMatrixSideUnit::ReleasePilots() {
+    for (int pilot = 0; pilot <= Commands::max_pilot; ++pilot)
+        LeaveRobot(pilot);
 }
 
 void CMatrixSideUnit::ResetSelection() {
@@ -9265,7 +9331,7 @@ void CMatrixSideUnit::IssueGroupOrder(Commands::Type type, const D3DXVECTOR3 &po
     if (GetCurGroup()) {
         for (CMatrixGroupObject *objs = GetCurGroup()->m_FirstObject; objs; objs = objs->m_NextObject) {
             CMatrixMapStatic *o = objs->GetObject();
-            if (o && (o->IsLiveRobot() || o->GetObjectType() == OBJECT_TYPE_FLYER))
+            if (o && !o->DrivenByTeammate() && (o->IsLiveRobot() || o->GetObjectType() == OBJECT_TYPE_FLYER))
                 command.units.push_back(o->GetSimId());
         }
     }
@@ -9305,6 +9371,8 @@ void CMatrixSideUnit::SelectTurrets(const std::vector<CMatrixCannon *> &turrets,
     if (add && m_CurrSel == TURRET_SELECTED)
         chosen = m_SelTurrets;
     for (CMatrixCannon *turret : turrets) {
+        if (turret->DrivenByTeammate())
+            continue;
         auto it = std::ranges::find(chosen, turret);
         if (it == chosen.end())
             chosen.push_back(turret);
@@ -9388,6 +9456,11 @@ void CMatrixSideUnit::ExecuteCommand(const Commands::Command &command) {
     using Commands::Type;
     // Only people command a side; once it passed to the AI (surrender, a player who left)
     // late commands from that person are void on every peer, until a person who lost the connection is back.
+    if (command.type == Type::ReleasePilot) {
+        if (command.pilot > 0 && command.pilot <= Commands::max_pilot)
+            LeaveRobot(command.pilot);
+        return;
+    }
     if (command.type == Type::Rejoin) {
         g_MatrixMap->RejoinSide(m_Id);
         return;
@@ -9404,7 +9477,8 @@ void CMatrixSideUnit::ExecuteCommand(const Commands::Command &command) {
 
     switch (command.type) {
         case Type::Surrender:
-            g_MatrixMap->SurrenderSide(m_Id, command.params.empty() ? 0 : command.params[0]);
+            g_MatrixMap->SurrenderSide(m_Id, command.params.empty() ? 0 : command.params[0],
+                                       command.params.size() > 1 && command.params[1] == 1);
             return;
         case Type::BuildRobot: {
             SSpecialBot design;
@@ -9519,7 +9593,7 @@ void CMatrixSideUnit::ExecuteCommand(const Commands::Command &command) {
     std::vector<CMatrixFlyer *> flyers;
     const bool all = command.units.size() == 1 && command.units[0] == Commands::ALL_UNITS;
     auto take = [&](CMatrixMapStatic *o) {
-        if (!o || o->GetSide() != m_Id)
+        if (!o || o->GetSide() != m_Id || o->Pilot() > 0)
             return;
         if (o->IsLiveRobot())
             robots.push_back(o->AsRobot());

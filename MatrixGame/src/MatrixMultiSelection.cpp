@@ -218,7 +218,7 @@ void CMultiSelection::Update(
     {
         CMatrixMapStatic *o = CMatrixMapStatic::GetVisObj(i);
 
-        if (o->GetSide() != PLAYER_SIDE)
+        if (o->GetSide() != PLAYER_SIDE || o->DrivenByTeammate())
             continue;
 
         if ((o->GetObjectType() == OBJECT_TYPE_MAPOBJECT) && ((mask & TRACE_OBJECT) == 0))
@@ -305,7 +305,7 @@ void CMultiSelection::End(bool add_to_selection) {
 
         for (auto item : m_SelItems)
         {
-            if (!item->IsCannon())
+            if (!item->IsCannon() && !item->DrivenByTeammate())
                 ps->GetCurSelGroup()->AddObject(item, -4);
         }
     }

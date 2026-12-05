@@ -4195,7 +4195,7 @@ void CIFaceList::EnterRobot(bool pos) {
     if (ps->GetCurGroup() && ps->GetCurGroup()->m_FirstObject) {
         CMatrixMapStatic *o = ps->GetCurGroup()->m_FirstObject->GetObject();
         if (pos) {
-            o = ps->GetCurGroup()->GetObjectByN(ps->GetCurSelNum());
+            o = ps->GetCurSelObject();
         }
         // A robot is entered by a command (every peer then drives it alike). A flyer (a reinforcement's carrier,
         // the robot under it) is not: the original drove it on this client alone, and the game fell over.

@@ -47,6 +47,7 @@ enum class Type : int {
     // The base `target` sends the robots it builds to the point x, y (params: 1) or to a free place near it as the
     // original did (params: 0) (RallyPoint switch).
     Rally,
+    ReleasePilot,  // host-generated; optional departure reason when the side keeps playing
 };
 
 enum class DriveAction : int { Input = 0, Enter = 1, Leave = 2, Explode = 3 };
@@ -63,6 +64,11 @@ constexpr int ALL_UNITS = -1;
 // What a command's line may hold at most (from_line refuses more: the line may be another PC's).
 constexpr int max_side = 31, max_units = 1024, max_params = 64;
 
+// Slot zero is the legacy one-person side. Shared sides use lobby roster positions, starting at one.
+constexpr int max_pilot = 16;
+int local_pilot();
+void set_local_pilot(int pilot);
+
 struct Command {
     int time = -1;           // game time (ms) of execution; -1 until scheduled
     int side = 0;
@@ -71,6 +77,7 @@ struct Command {
     int target = 0;          // sim id of the target object; 0: none
     std::vector<int> units;  // sim ids of the ordered robots and flyers
     std::vector<int> params; // type-specific, see Commands.cpp
+    int pilot = 0;           // authoritative participant slot in a shared battle
 };
 
 // Deferred: issued commands wait for the next simulation step (lab, network).

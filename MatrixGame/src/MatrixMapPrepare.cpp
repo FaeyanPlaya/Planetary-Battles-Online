@@ -2018,6 +2018,7 @@ void validate_restart_storage(CStorage &storage) {
 void CMatrixMap::Restart(void) {
     m_BeforeWinCount = 0;
     m_BeforeWinLooseDialogCount = 0;
+    m_ResultTimes.clear();
     if (SETFLAG(m_Flags, MMFLAG_WIN))
         RESETFLAG(m_Flags, MMFLAG_WIN);
 

@@ -2,14 +2,14 @@
 // Supported values: ParkMiller (default), LegacyCRT.
 RandomGenerator=ParkMiller
 
-// Rendering resolution in pixels, or Auto: the screen's own, at most 1920x1080. Restart the game after editing this file.
+// Rendering resolution in pixels. Auto follows the screen within 1280x720 and 1920x1080.
 ResolutionWidth=Auto
 ResolutionHeight=Auto
 // Windowed, Borderless or Exclusive. Borderless scales to the primary display.
-WindowMode=Borderless
+WindowMode=Exclusive
 // Alt+Enter switches between Windowed and this mode: Borderless or Exclusive.
 // Starting in Borderless or Exclusive selects that mode for subsequent toggles.
-FullscreenMode=Borderless
+FullscreenMode=Exclusive
 
 // The in-game Settings window (battle menu, C) rewrites the values below and keeps comments.
 // Master volume for sound effects and speech, 0-100.
@@ -24,6 +24,8 @@ Skybox=High
 RobotShadows=On
 // Camera scroll speed as a percentage of the configured speed, 25-300.
 CameraSpeed=100
+// On or Off. Display the pilot's nickname above a manually controlled robot or turret in a network battle.
+ShowPilotNames=On
 // Ablaze and shorted damage pulses. Corrected keeps the attacker's kill credit and friendly-fire
 // scaling for every pulse; Original restores the original game. Applies immediately.
 DelayedDamage=Corrected

@@ -19,9 +19,12 @@ Session::Session(const Config &config, bool host, int side)
 
 Session Session::host(const Config &config, int side, std::vector<int> client_sides) {
     Session s(config, true, side);
+    if (std::ranges::count(client_sides, side) > 0) s.m_Pilot = 1;
     for (int client : client_sides) {
         Peer peer;
         peer.side = client;
+        if (client == side || std::ranges::count(client_sides, client) > 1)
+            peer.pilot = int(s.m_Peers.size()) + 2;
         peer.closed = s.m_Config.delay - 1;  // turns before the delay carry no commands
         s.m_Peers.push_back(std::move(peer));
     }
@@ -85,7 +88,7 @@ void Session::send_history(int peer, int known) {
     send(peer, std::format("history {}", m_Known));
 }
 
-void Session::play_alone(const std::vector<int> &others) {
+void Session::play_alone(const std::vector<int> &others, const std::vector<int> &teammate_pilots) {
     if (m_Host || m_Solo) return;
     // Nobody else shares this battle any more: the other people's sides pass to the AI after the last whole turn,
     // and this client's own commands that never came back run here.
@@ -93,6 +96,16 @@ void Session::play_alone(const std::vector<int> &others) {
     m_Peers[0].live = false;
     m_Catching = false;
     const int next = m_Known + 1;
+    for (int pilot : teammate_pilots) {
+        if (pilot <= 0 || pilot == m_Pilot || pilot > Commands::max_pilot)
+            continue;
+        Commands::Command c;
+        c.time = next * m_Config.turn_ms;
+        c.side = m_Side;
+        c.type = Commands::Type::ReleasePilot;
+        c.pilot = pilot;
+        m_Scheduled.push_back(std::move(c));
+    }
     for (int side : others)
         if (side != m_Side && !m_Gone.contains(side))
             m_Scheduled.push_back(surrender(side, next, side == m_Peers[0].side ? m_Peers[0].how_gone : 2));
@@ -267,6 +280,11 @@ void Session::announce_waits(const std::vector<std::pair<int, int>> &waits) {
 
 std::optional<std::vector<std::pair<int, int>>> Session::take_waits() { return std::exchange(m_Waits, std::nullopt); }
 
+std::optional<int> Session::take_personal_departure(int now) {
+    if (!m_PersonalDeparture || now < m_PersonalDeparture->first) return std::nullopt;
+    return std::exchange(m_PersonalDeparture, std::nullopt)->second;
+}
+
 void Session::drop(int peer, bool by_host) {
     if (!m_Host || !peer_live(peer)) return;
     send(peer, std::format("dropped {}", by_host ? 2 : 1));
@@ -280,6 +298,7 @@ void Session::kick(int peer) {
     if (!m_Host || peer < 0 || peer >= int(m_Peers.size()) || m_Peers[peer].kicked) return;
     Peer &p = m_Peers[peer];
     p.kicked = true;
+    p.kick_told = false;
     p.rejoin_turn = -1;
     m_Events.push_back(std::format("side {} kicked out by the host", p.side));
     if (p.live) {
@@ -291,7 +310,6 @@ void Session::kick(int peer) {
     // Gone already, their side the AI's or standing: the kick passes it to the AI for good and says so.
     p.how_gone = 4;
     p.catching = false;
-    p.kick_told = false;
     aggregate();
 }
 
@@ -335,6 +353,7 @@ void Session::unfixed(int side, int time) {
 void Session::issue(Commands::Command command, int now) {
     int turn = turn_of(now) + m_Config.delay;
     command.side = m_Side;
+    command.pilot = m_Pilot;
     command.time = turn * m_Config.turn_ms;
     if (m_Catching && !m_Following) return;  // the side is the AI's until this person has joined
     if (m_Solo) {
@@ -370,6 +389,29 @@ void Session::aggregate() {
         for (const Peer &p : m_Peers)
             if (p.live && !p.catching && p.closed < turn) return;
         std::vector<Commands::Command> all;
+        const auto release_pilot = [&](int side, int pilot, int departure) {
+            if (pilot == 0) return;
+            Commands::Command c;
+            c.side = side;
+            c.type = Commands::Type::ReleasePilot;
+            c.pilot = pilot;
+            if (departure >= 0) c.params = {departure};
+            all.push_back(std::move(c));
+        };
+        const auto another_controller = [&](int side, int except) {
+            if (m_Host && m_Side == side && !m_OwnDeparted) return true;
+            if (!m_Host && !m_Peers.empty() && m_Peers[0].live && m_Peers[0].side == side) return true;
+            for (int i = 0; i < int(m_Peers.size()); ++i) {
+                const Peer &peer = m_Peers[i];
+                if (i != except && peer.side == side && peer.live && !peer.catching &&
+                    !peer.surrendered && !peer.gave_up && !peer.kicked) return true;
+            }
+            return false;
+        };
+        const auto shared_side = [&](int side) {
+            const auto peers = std::count_if(m_Peers.begin(), m_Peers.end(), [side](const Peer &p) { return p.side == side; });
+            return peers + (m_Host && m_Side == side ? 1 : 0) > 1;
+        };
         // A person back from a lost connection commands the side again from this turn on: first, before the
         // side's own commands of the turn (stable side order below).
         if (m_OwnRejoin == turn) {
@@ -391,25 +433,55 @@ void Session::aggregate() {
             p.how_gone = 2;
         }
         if (auto it = m_Pending.find(turn); it != m_Pending.end()) {
-            for (Commands::Command &c : it->second) all.push_back(std::move(c));
+            for (Commands::Command &c : it->second) {
+                if (m_OwnDeparted) break;
+                if (c.type == Commands::Type::Surrender) {
+                    const int how = c.params.empty() ? 0 : c.params[0];
+                    if (how == 0 || how == 1) {
+                        m_OwnDeparted = true;
+                        const bool stays_human = another_controller(m_Side, -1);
+                        release_pilot(m_Side, m_Pilot, stays_human ? how : -1);
+                        if (shared_side(m_Side)) {
+                            m_PersonalDeparture = {turn * m_Config.turn_ms, how};
+                            if (stays_human) continue;
+                        }
+                    }
+                }
+                all.push_back(std::move(c));
+            }
             m_Pending.erase(it);
         }
         for (Peer &p : m_Peers) {
             if (p.closed >= turn) {
                 if (auto it = p.turns.find(turn); it != p.turns.end()) {
                     for (Commands::Command &c : it->second) {
-                        // A person leaving through the menu says so first: no second Surrender later.
-                        if (c.type == Commands::Type::Surrender && !c.params.empty() && c.params[0] >= 1)
+                        if (p.surrendered || p.gave_up) break;
+                        if (c.type == Commands::Type::Surrender) {
+                            const int peer = int(&p - m_Peers.data());
+                            const int how = c.params.empty() ? 0 : c.params[0];
+                            // A departure is acknowledged on this player's client even if no team order is needed.
                             p.surrendered = true;
-                        if (c.type == Commands::Type::Surrender && !c.params.empty() && c.params[0] == 0)
-                            p.gave_up = true;
+                            p.kick_told = true;
+                            if (how == 0) p.gave_up = true;
+                            if (shared_side(p.side) && (how == 0 || how == 1))
+                                send(peer, std::format("departed {} {}", turn * m_Config.turn_ms, how));
+                            const bool stays_human = another_controller(p.side, peer);
+                            release_pilot(p.side, p.pilot, stays_human ? how : -1);
+                            if (stays_human) continue;
+                        }
                         all.push_back(std::move(c));
                     }
                     p.turns.erase(it);
                 }
             }
             else if (!p.live && (!p.surrendered || !p.kick_told)) {
-                all.push_back(surrender(p.side, turn, p.how_gone));
+                const bool stays_human = another_controller(p.side, int(&p - m_Peers.data()));
+                release_pilot(p.side, p.pilot, stays_human ? p.how_gone : -1);
+                if (!stays_human) {
+                    Commands::Command c = surrender(p.side, turn, p.how_gone);
+                    c.pilot = p.pilot;
+                    all.push_back(std::move(c));
+                }
                 p.surrendered = true;
                 p.kick_told = true;
             }
@@ -419,6 +491,11 @@ void Session::aggregate() {
                          [](const Commands::Command &a, const Commands::Command &b) { return a.side < b.side; });
         for (Commands::Command &c : all) {
             c.time = turn * m_Config.turn_ms;
+            if (c.type == Commands::Type::Surrender) {
+                const int how = c.params.empty() ? 0 : c.params[0];
+                // Store the team's departure policy in the command so catch-up and recorded replays agree.
+                c.params = shared_side(c.side) ? std::vector<int>{how, 1} : std::vector<int>{how};
+            }
             m_History.push_back(Commands::to_line(c));
             send(-1, m_History.back());
         }
@@ -486,7 +563,8 @@ void Session::receive(int peer, const std::string &line) {
         else if (c.side != p.side) {
             m_Events.push_back(std::format("side {} sent a command for side {}; ignored", p.side, c.side));
         }
-        else {
+        else if (c.type != Commands::Type::ReleasePilot) {
+            c.pilot = p.pilot;
             p.open.push_back(std::move(c));
         }
     }
@@ -610,7 +688,8 @@ void Session::receive(int peer, const std::string &line) {
         const int turn = m_Known + 1;
         p.catching = false;
         p.closed = turn - 1;
-        p.rejoin_turn = p.restarted || (p.surrendered && !p.gave_up && !p.kicked) ? turn : -1;
+        p.rejoin_turn = m_Gone.contains(p.side) && (p.restarted || (p.surrendered && !p.gave_up && !p.kicked)) ? turn : -1;
+        if (p.rejoin_turn < 0) p.surrendered = false;  // the teammate kept control through this person's absence
         send(peer, std::format("joined {}", turn));
         send(peer, std::format("delay {}", m_Config.delay));  // the delay now, not the start's
         m_Events.push_back(std::format("side {} caught up; it plays from turn {}", p.side, turn));
@@ -644,6 +723,11 @@ void Session::receive(int peer, const std::string &line) {
             waits.emplace_back(std::atoi(item.substr(0, colon).c_str()), std::atoi(item.substr(colon + 1).c_str()));
         }
         m_Waits = std::move(waits);
+    }
+    else if (tag == "departed" && !m_Host) {
+        int time = -1, how = -1;
+        if (in >> time >> how && time >= 0 && (how == 0 || how == 1))
+            m_PersonalDeparture = {time, how};
     }
     else if (tag == "dropped" && !m_Host) {
         // This person is out of the battle: nothing more is shared, the host side is not taken over.
@@ -687,9 +771,16 @@ void Session::receive(int peer, const std::string &line) {
 void Session::lost(int peer) {
     if (!peer_live(peer)) return;
     Peer &p = m_Peers[peer];
+    const bool shared_controller = (m_Host && m_Side == p.side && !m_OwnDeparted) ||
+                                   std::any_of(m_Peers.begin(), m_Peers.end(), [&](const Peer &other) {
+                                       return &other != &p && other.side == p.side && other.live && !other.catching &&
+                                              !other.surrendered && !other.gave_up && !other.kicked;
+                                   });
     p.live = false;
     if (m_Host) {
-        m_Events.push_back(std::format("side {} left after turn {}; the AI takes it over", p.side, p.closed));
+        m_Events.push_back(shared_controller
+                               ? std::format("a member of shared side {} left after turn {}; teammates retain control", p.side, p.closed)
+                               : std::format("side {} left after turn {}; the AI takes it over", p.side, p.closed));
         p.tail = false;
         try_start();
         aggregate();

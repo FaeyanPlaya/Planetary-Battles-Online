@@ -13,6 +13,7 @@
 #include <vector>
 
 class CMatrixMapGroup;
+class CMatrixSideUnit;
 typedef CMatrixMapGroup *PCMatrixMapGroup;
 
 //#define SHOW_ASSIGNED_GROUPS    6
@@ -273,6 +274,8 @@ protected:
     // such as construction previews never enter it).
     static int m_NextSimId;
     int m_SimId = 0;
+    CMatrixSideUnit *m_DrivingSide = nullptr;
+    int m_Pilot = -1;
 
     // seems like it's the list of all chunks the object lies inside of.
     PCMatrixMapGroup m_InGroups[MAX_GROUPS_PER_OBJECT];  // max size of object is MAX_GROUPS_PER_OBJECT groups
@@ -464,6 +467,10 @@ public:
         }
     }
     int GetSimId(void) const { return m_SimId; }
+    CMatrixSideUnit *DrivingSide() const { return m_DrivingSide; }
+    int Pilot() const { return m_Pilot; }
+    void SetPilot(CMatrixSideUnit *side, int pilot) { m_DrivingSide = side; m_Pilot = pilot; }
+    bool DrivenByTeammate() const;
     inline void DelLT(void) {
         if (InLT()) {
             LIST_DEL_CLEAR(this, m_FirstLogicTemp, m_LastLogicTemp, m_PrevLogicTemp, m_NextLogicTemp);

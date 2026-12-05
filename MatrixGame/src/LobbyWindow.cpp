@@ -45,6 +45,7 @@
 #include <sstream>
 #include <memory>
 #include <optional>
+#include <random>
 
 namespace LobbyWindow {
 namespace {
@@ -75,6 +76,7 @@ struct State {
     NetLobby::Client client;
     BattleChoice::Bonus bonus = BattleChoice::Bonus::None;
     int page = 0;
+    int people_page = 0;
     std::wstring typed;
     JoinError error = JoinError::None;
     std::wstring host_address;
@@ -409,6 +411,34 @@ std::vector<int> chosen_sides(const Lobby::State &st) {
     return chosen;
 }
 
+std::vector<int> resolve_sides(const Lobby::State &st, unsigned playable, std::uint32_t seed) {
+    if (!st.cooperative) return MapSides::resolve(playable, chosen_sides(st), seed);
+    std::vector<int> available;
+    for (int side = 1; side <= BattleRules::side_count; ++side)
+        if (playable & (1u << side)) available.push_back(side);
+    std::vector<int> result(st.people.size());
+    if (available.empty()) return result;
+    std::mt19937 random(seed);
+    std::shuffle(available.begin(), available.end(), random);
+    std::array<int, BattleRules::side_count + 1> counts{};
+    for (std::size_t i = 0; i < st.people.size(); ++i) {
+        const int chosen = st.people[i].side;
+        if (chosen > 0 && chosen <= BattleRules::side_count && (playable & (1u << chosen))) {
+            result[i] = chosen;
+            ++counts[std::size_t(chosen)];
+        }
+    }
+    for (std::size_t i = 0; i < st.people.size(); ++i) {
+        if (result[i]) continue;
+        const int side = *std::min_element(available.begin(), available.end(), [&](int a, int b) {
+            return counts[std::size_t(a)] < counts[std::size_t(b)];
+        });
+        result[i] = side;
+        ++counts[std::size_t(side)];
+    }
+    return result;
+}
+
 unsigned map_sides(const State &s, int index) { return index >= 0 && s.sides[index] > 0 ? unsigned(s.sides[index]) : 0; }
 
 // The battle mods: this PC's, each on when the lobby has it; a client's also lists the host's that it lacks.
@@ -503,6 +533,9 @@ LobbyModel::Screen screen(State &s) {
     view.order = LobbyModel::map_order(view.maps, map_sort);
     const auto &st = lobby(s);
     view.people = st.people;
+    view.player_limit = st.player_limit;
+    view.cooperative = st.cooperative;
+    view.people_page = std::clamp(s.people_page, 0, LobbyModel::people_page_count(view) - 1);
     view.you = view.host ? 0 : s.client.you();
     view.ai_resources = st.ai_resources;
     view.manual_control = st.manual_control;
@@ -643,9 +676,9 @@ void save_text(const wchar_t *file, const std::wstring &text) {
 const wchar_t *settings_file(const State &s) { return s.local ? L"CFG\\local-settings.txt" : L"CFG\\lobby-settings.txt"; }
 
 std::string settings_text(const Lobby::State &st) {
-    return std::format("ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={}", st.ai_resources,
+    return std::format("ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} limit={} coop={}", st.ai_resources,
                        st.manual_control ? 1 : 0, st.manual_bonus ? 1 : 0, st.delay, st.dropped_ai ? 1 : 0,
-                       st.auto_resync ? 1 : 0, st.delay_follows ? 1 : 0);
+                       st.auto_resync ? 1 : 0, st.delay_follows ? 1 : 0, st.player_limit, st.cooperative ? 1 : 0);
 }
 
 void load_settings(State &s) {
@@ -661,6 +694,8 @@ void load_settings(State &s) {
     const auto get = [&](const char *key, int fallback) { return v.contains(key) ? v[key] : fallback; };
     s.host.set_ai_resources(std::clamp(get("ai", st.ai_resources), 0, BattleRules::max_ai_resources));
     s.host.set_manual(get("manual", st.manual_control) != 0, get("manual_bonus", st.manual_bonus) != 0);
+    s.host.set_player_limit(std::clamp(get("limit", st.player_limit), 2, Lobby::max_people));
+    s.host.set_cooperative(get("coop", st.cooperative) != 0);
     if (!s.local) {
         s.host.set_delay(std::max(0, get("delay", st.delay)));
         s.host.set_dropped_ai(get("dropped", st.dropped_ai) != 0);
@@ -717,7 +752,7 @@ void start_host() {
     const auto &st = s.host.state();
     const auto seed = s.options.seed.value_or(static_cast<std::uint32_t>(std::time(nullptr)));
     // Coinciding choices are drawn now, with the battle's seed.
-    const std::vector<int> sides = MapSides::resolve(map_sides(s, view.selected), chosen_sides(st), seed);
+    const std::vector<int> sides = resolve_sides(st, map_sides(s, view.selected), seed);
     if (sides.size() != st.people.size()) return;
     if (!MapCatalog::readable(st.map)) {
         lgr.error("Lobby: the map {} cannot be loaded")(utils::from_wstring(st.map));
@@ -743,14 +778,8 @@ void start_host() {
     }
     lgr.notice("Lobby: starting {} for {} people, delay {} turns")(utils::from_wstring(st.map), st.people.size(),
                                                                   start.config.delay);
-    // NetBattle::run gives the clients' links the human sides in increasing order: the drawn sides
-    // need not follow the joining order.
-    auto joined = s.host.start();
-    std::vector<std::size_t> order(joined.size());
-    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return sides[a + 1] < sides[b + 1]; });
-    std::vector<std::unique_ptr<NetLink::Connection>> links;
-    for (std::size_t i : order) links.push_back(std::move(joined[i]));
+    // Keep connections, names and return keys in the same order as start.client_sides.
+    auto links = s.host.start();
     NetBattle::Options options = s.options;
     options.role = NetBattle::Role::Host;
     options.address = s.listen_address;  // where the lobby opens again after the battle
@@ -842,6 +871,7 @@ void cycle_side(State &s, int delta) {
 
 // The next offered map from the lobby's one in this direction down the list.
 void move_map(State &s, int delta) {
+    if (!s.local && !s.host.state().cooperative && s.host.people() > 4) return;
     const auto view = screen(s);
     for (int row = LobbyModel::row_of(view, view.selected) + delta; row >= 0 && row < int(s.maps.size()); row += delta) {
         if (!LobbyModel::offered(view, view.order[row])) continue;
@@ -1046,7 +1076,9 @@ void poll_network(State &s) {
             start_host();
         if (state) keep_settings(s);
         if (s.room && state) {
-            const int most = map >= 0 && s.sides[map] > 0 ? MapSides::count(unsigned(s.sides[map])) : 4;
+            // The browser reports the host's lobby capacity, not the current map's side count. In
+            // cooperative mode several people share a side, so a four-side map can hold more than four.
+            const int most = s.host.state().player_limit;
             s.room->set(own_name(s), map >= 0 ? s.names[map] : L"-",
                         std::to_wstring(s.host.people()) + L"/" + std::to_wstring(most), s.host.locked());
             s.room->pump();
@@ -1234,7 +1266,7 @@ bool open_host(const StandaloneSettings::Values &values, const NetBattle::Option
     if (address == "0.0.0.0") {
         // Every address of this PC (a LAN's, a VPN's or a virtual LAN's), a line each in the lobby.
         for (const auto &a : NetLink::local_addresses()) {
-            if (std::count(s.host_address.begin(), s.host_address.end(), L',') >= 2) break;  // three: the switches above need the room
+            if (std::count(s.host_address.begin(), s.host_address.end(), L',') >= LobbyModel::Layout::address_rows - 1) break;
             s.host_address += (s.host_address.empty() ? L"" : L", ") + utils::to_wstring(a) + L":" + std::to_wstring(port);
         }
         if (s.host_address.empty()) s.host_address = L"127.0.0.1:" + std::to_wstring(port);
@@ -1248,6 +1280,11 @@ bool open_host(const StandaloneSettings::Values &values, const NetBattle::Option
     s.host.set_delay_follows(options.delay_follows != 0);  // --net-delay-follows
     s.host.set_auto_resync(options.auto_resync != 0);                                     // --net-resync
     load_settings(s);
+    if (options.lobby_coop) {
+        s.host.set_cooperative(true);
+        if (options.lobby_start > s.host.state().player_limit)
+            s.host.set_player_limit(options.lobby_start);
+    }
     rebuild();
     return true;
 }
@@ -1398,8 +1435,10 @@ bool keyboard(uint8_t vk, bool down) {
             }
             else if (s.mode == Mode::Host) {
                 const auto view = screen(s);
-                s.page = std::clamp(s.page + (vk == VK_LEFT ? -1 : 1), 0, LobbyModel::page_count(view) - 1);
-                s.dirty = true;
+                if (view.cooperative || int(view.people.size()) <= 4) {
+                    s.page = std::clamp(s.page + (vk == VK_LEFT ? -1 : 1), 0, LobbyModel::page_count(view) - 1);
+                    s.dirty = true;
+                }
             }
             break;
         default: break;
@@ -1477,6 +1516,10 @@ bool mouse_down(int x, int y) {
     else if (target.bonus >= 0) set_bonus(s, target.bonus);
     else if (target.side) cycle_side(s, target.side);
     else if (target.sort >= 0) set_sort(s, LobbyModel::MapSort(target.sort));
+    else if (target.people_page) {
+        s.people_page = std::clamp(s.people_page + target.people_page, 0, LobbyModel::people_page_count(view) - 1);
+        s.dirty = true;
+    }
     else if (s.mode != Mode::Host) return true;
     else if (target.person >= 1) {
         s.kick_asked = target.person == s.kick_asked ? -1 : target.person;
@@ -1496,6 +1539,14 @@ bool mouse_down(int x, int y) {
     }
     else if (target.delay) {
         s.host.set_delay(Lobby::next_delay(s.host.state().delay, target.delay));
+        s.dirty = true;
+    }
+    else if (target.player_limit) {
+        s.host.set_player_limit(s.host.state().player_limit + target.player_limit);
+        s.dirty = true;
+    }
+    else if (target.cooperative) {
+        s.host.set_cooperative(!s.host.state().cooperative);
         s.dirty = true;
     }
     else if (target.ai) {

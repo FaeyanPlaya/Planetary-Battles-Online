@@ -867,8 +867,8 @@ void CMatrixHint::DrawNow(void) {
 
     CInstDraw::BeginDraw(IDFVF_V4_UV);
 
-    int szx = m_Texture->GetSizeX();
-    int szy = m_Texture->GetSizeY();
+    int szx = Scaled(m_Texture->GetSizeX());
+    int szy = Scaled(m_Texture->GetSizeY());
 
     v[0].p = D3DXVECTOR4(float(m_PosX) - 0.5f, float(m_PosY + szy) - 0.5f, HINT_Z, 1.0f);
     v[1].p = D3DXVECTOR4(float(m_PosX) - 0.5f, float(m_PosY) - 0.5f, HINT_Z, 1.0f);
@@ -901,8 +901,8 @@ void CMatrixHint::DrawAll(void) {
         if (!h->IsVisible())
             continue;
 
-        int szx = h->m_Texture->GetSizeX();
-        int szy = h->m_Texture->GetSizeY();
+        int szx = h->Scaled(h->m_Texture->GetSizeX());
+        int szy = h->Scaled(h->m_Texture->GetSizeY());
 
         v[0].p = D3DXVECTOR4(float(h->m_PosX) - 0.5f, float(h->m_PosY + szy) - 0.5f, HINT_Z, 1.0f);
         v[1].p = D3DXVECTOR4(float(h->m_PosX) - 0.5f, float(h->m_PosY) - 0.5f, HINT_Z, 1.0f);
