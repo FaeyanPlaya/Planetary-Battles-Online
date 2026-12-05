@@ -46,7 +46,7 @@ bool select_all(int vk) {
     g_IFaceList->ResetOrderingMode();
     bool unselected = false;
     for (CMatrixMapStatic *o = CMatrixMapStatic::GetFirstLogic(); o; o = o->GetNextLogic()) {
-        if (o->GetSide() != PLAYER_SIDE || !o->IsLiveRobot()) continue;
+        if (o->GetSide() != PLAYER_SIDE || !o->IsLiveRobot() || o->DrivenByTeammate()) continue;
         if (!unselected) {
             unselected = true;
             ps->SelectedGroupUnselect();

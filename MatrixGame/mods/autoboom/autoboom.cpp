@@ -85,7 +85,7 @@ void auto_boom_command(CMatrixSideUnit &side, const Commands::Command &command) 
         return;
     for (int id : command.units) {
         CMatrixMapStatic *o = Commands::find(id);
-        if (o && o->IsLiveRobot() && o->GetSide() == side.m_Id)
+        if (o && o->IsLiveRobot() && o->GetSide() == side.m_Id && (o->Pilot() <= 0 || o->Pilot() == command.pilot))
             o->AsRobot()->m_AutoBoom = command.params[0] != 0;
     }
 }

@@ -40,7 +40,7 @@ bool turret_enter(CMatrixSideUnit &side, CMatrixCannon &cannon) {
 void turret_command(CMatrixSideUnit &side, const Commands::Command &command, CMatrixMapStatic *target) {
     for (int id : command.units) {
         CMatrixMapStatic *o = Commands::find(id);
-        if (!o || !o->IsCannon() || o->GetSide() != side.m_Id || !o->AsCannon()->IsBuilt())
+        if (!o || !o->IsCannon() || o->GetSide() != side.m_Id || !o->AsCannon()->IsBuilt() || o->Pilot() > 0)
             continue;
         CMatrixCannon *cannon = o->AsCannon();
         if (command.type == Commands::Type::TurretAttack) {
