@@ -109,7 +109,7 @@ Templates compose(const Window &window, bool ru, int hover,
     std::vector<std::wstring> lines;
     if (window.catching_up >= 0) {
         title = text(ru, L"Back to the battle", L"Возвращение в бой");
-        lines.push_back(std::format(L"{}{}%", text(ru, L"Catching up with the battle: ", L"Догоняем бой: "), window.catching_up));
+        lines.push_back(std::format(L"{}{}%", text(ru, L"Catching up with the battle: ", L"Загрузка "), window.catching_up));
     }
     else if (!window.returning.empty()) {
         title = text(ru, L"Battle paused", L"Бой на паузе");
