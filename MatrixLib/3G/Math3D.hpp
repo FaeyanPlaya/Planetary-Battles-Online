@@ -518,6 +518,9 @@ public:
     float CalcLength(void);
 
     void CalcPoint(D3DXVECTOR3 &out, float t);
+
+    // Copies the original input of an uncut trajectory, if it fits.
+    int CopyInputPoints(D3DXVECTOR3 *points, int capacity) const;
 };
 
 #define BASE_MATH_DEFINED

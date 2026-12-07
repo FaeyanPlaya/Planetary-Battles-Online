@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace random
 {
@@ -15,6 +16,16 @@ Mode mode();
 // Direct CRT rand()/srand() calls are outside this counter. Like the generator,
 // it is intended for the simulation thread, not concurrent access.
 std::uint64_t draw_count();
+
+struct ParkMillerState {
+    std::uint32_t value;
+    std::uint64_t draws;
+};
+inline constexpr std::uint32_t park_miller_modulus = 2147483647;
+
+// Snapshots cover only the simulation stream. Call from the simulation thread.
+std::optional<ParkMillerState> capture_park_miller();
+bool restore_park_miller(ParkMillerState state);
 
 // Presentation work (drawing, sound, camera, interface and effects that the
 // engine creates only near the camera) draws from a separate cosmetic stream
@@ -49,7 +60,7 @@ using DrawObserver = void (*)(std::uint64_t index);
 void set_draw_observer(DrawObserver observer);
 
 // Park-Miller's maximum. Legacy CRT output uses RAND_MAX instead.
-inline constexpr int maximum = 2147483645;
+inline constexpr int maximum = park_miller_modulus - 2;
 int Rnd();
 // Floating ranges include both endpoints; reversed bounds are normalized.
 double RndFloat();

@@ -641,6 +641,13 @@ void CTrajectory::CalcPoint(D3DXVECTOR3 &out, float t) {
         CalcBSplinePoint(m_Segments[seg].koefs, out, tseg - float(seg));
 }
 
+int CTrajectory::CopyInputPoints(D3DXVECTOR3 *points, int capacity) const {
+    if (m_SegCnt < 3 || m_SegCnt >= capacity) return 0;
+    for (int i = 0; i < m_SegCnt; ++i) points[i] = m_Segments[i].based_on[1];
+    points[m_SegCnt] = m_Segments[m_SegCnt - 1].based_on[2];
+    return m_SegCnt + 1;
+}
+
 float CTrajectory::CalcLength(void) {
     if (m_Len >= 0)
         return m_Len;

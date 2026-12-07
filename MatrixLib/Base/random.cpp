@@ -5,8 +5,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <atomic>
+#include <locale>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <thread>
 
 namespace {
@@ -66,6 +68,29 @@ Mode mode()
 std::uint64_t draw_count()
 {
     return raw_draw_count;
+}
+
+std::optional<ParkMillerState> capture_park_miller()
+{
+    if (active_mode != Mode::ParkMiller || cosmetic() || simulation_thread != std::this_thread::get_id())
+        return std::nullopt;
+    std::stringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << generator;
+    std::uint32_t value = 0;
+    if (!(stream >> value) || value == 0 || value >= park_miller_modulus)
+        return std::nullopt;
+    return ParkMillerState{value, raw_draw_count};
+}
+
+bool restore_park_miller(ParkMillerState state)
+{
+    if (active_mode != Mode::ParkMiller || cosmetic() || simulation_thread != std::this_thread::get_id() ||
+        state.value == 0 || state.value >= park_miller_modulus)
+        return false;
+    generator.seed(state.value);
+    raw_draw_count = state.draws;
+    return true;
 }
 
 CosmeticScope::CosmeticScope()
