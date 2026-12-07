@@ -850,20 +850,12 @@ int CMatrixMap::ReloadDynamics(CStorage &stor, CMatrixMap::EReloadStep step, voi
         int n = c0->GetArrayLength(0);
         for (int i = 0; i < n; ++i) {
             if (side[i] == 255) {
-                // replace geometry
-                int n = (int)kind[i];
-
-                std::wstring namet = utils::format(L"%lsb%d", OBJECT_PATH_BUILDINGS_RUINS, n);
-                std::wstring namev = namet + L".vo";
-
-                CMatrixMapObject *mo = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
-                mo->InitAsBaseRuins(D3DXVECTOR2(xf[i], yf[i]), ang[i], namev, namet, true);
-
-                if (n != 0) {
-                    namev = namet + L"p.vo";
-                    namet += L"?Trans";
-                    CMatrixMapObject *momo = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
-                    momo->InitAsBaseRuins(D3DXVECTOR2(xf[i], yf[i]), ang[i], namev, namet, false);
+                const D3DXVECTOR2 position(xf[i], yf[i]);
+                auto *ruin = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
+                ruin->InitAsBaseRuins(position, ang[i], kind[i], false);
+                if (kind[i] != BUILDING_BASE) {
+                    auto *overlay = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
+                    overlay->InitAsBaseRuins(position, ang[i], kind[i], true);
                 }
             }
             else {

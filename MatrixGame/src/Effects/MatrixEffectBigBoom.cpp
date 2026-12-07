@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixEffect.hpp"
+#include "../BattleSnapshotProjectiles.hpp"
 #include "../MatrixMap.hpp"
 #include "../MatrixObject.hpp"
 #include "../MatrixObjectRobot.hpp"
@@ -18,6 +19,7 @@
 
 #include <bit>
 #include <format>
+#include <memory>
 
 CTextureManaged *CMatrixEffectBigBoom::m_Tex;
 D3D_VB CMatrixEffectBigBoom::m_VB;
@@ -25,13 +27,16 @@ D3D_IB CMatrixEffectBigBoom::m_IB;
 int CMatrixEffectBigBoom::m_VB_ref;
 
 CMatrixEffectBigBoom::CMatrixEffectBigBoom(const D3DXVECTOR3 &pos, float radius, float ttl, DWORD hitmask,
-                                           CMatrixMapStatic *skip, DWORD user, FIRE_END_HANDLER handler, DWORD light)
-  : CMatrixEffect(), m_Radius(radius), m_TTL(ttl), _m_TTL(INVERT(ttl)), m_User(user), m_Handler(handler),
+                                           CMatrixMapStatic *skip, uintptr_t user, FIRE_END_HANDLER handler, DWORD light,
+                                           const BattleSnapshot::BlastProjectile *restored)
+  : CMatrixEffect(), m_Radius(radius), m_TTL(ttl), _m_TTL(restored ? restored->inverse_lifetime : INVERT(ttl)),
+    m_User(user), m_Handler(handler),
     m_hitmask(hitmask), m_skip(skip)
 #ifdef _DEBUG
     ,
     m_Light(DEBUG_CALL_INFO)
 #endif
+    , m_LightColor(light)
 {
     DTRACE();
 
@@ -52,15 +57,46 @@ CMatrixEffectBigBoom::CMatrixEffectBigBoom(const D3DXVECTOR3 &pos, float radius,
     m_Mat._42 = pos.y;
     m_Mat._43 = pos.z;
 
-    m_k1 = FSRND(3);
-    m_k2 = FSRND(3);
-    m_k3 = FSRND(3);
+    m_k1 = restored ? restored->rotation.x : FSRND(3);
+    m_k2 = restored ? restored->rotation.y : FSRND(3);
+    m_k3 = restored ? restored->rotation.z : FSRND(3);
 
     if (m_VB_ref == 0) {
         m_Tex = (CTextureManaged *)g_Cache->Get(CacheClass::TextureManaged, TEXTURE_PATH_BIGBOOM);
         m_Tex->RefInc();
     }
     ++m_VB_ref;
+    if (restored) UpdateVisuals(m_TTL * _m_TTL);
+}
+
+bool CMatrixEffectBigBoom::CaptureProjectile(BattleSnapshot::BlastProjectile &state) const {
+    if (m_skip) return false;
+    state = {0, -1, m_LightColor, m_TTL, _m_TTL, m_Radius, GetPos(), {m_k1, m_k2, m_k3}};
+    if (!m_Handler) return m_hitmask == 0 && m_User == 0;
+    if (m_Handler != CMatrixEffectWeapon::WeaponHit || !m_User || m_hitmask != TRACE_ALL) return false;
+    auto *weapon = reinterpret_cast<CMatrixEffectWeapon *>(m_User);
+    if (weapon->GetWeaponType() != WEAPON_BIGBOOM) return false;
+    auto *owner = weapon->GetOwner();
+    if (owner && (!owner->InLT() || owner->GetSimId() <= 0)) return false;
+    state.owner_id = owner ? owner->GetSimId() : 0;
+    state.side = weapon->GetSideStorage();
+    return state.side >= 0;
+}
+
+CMatrixEffectBigBoom *CMatrixEffectBigBoom::RestoreProjectile(const BattleSnapshot::BlastProjectile &state,
+                                                                CMatrixMapStatic *owner) {
+    const auto release = [](CMatrixEffectWeapon *weapon) { weapon->Release(); };
+    std::unique_ptr<CMatrixEffectWeapon, decltype(release)> weapon(nullptr, release);
+    if (state.side >= 0) {
+        const BattleSnapshot::ProjectileSource source{0, -1, 0, state.side, D3DXVECTOR3(0, 0, 1)};
+        weapon.reset(CMatrixEffectWeapon::CreateRetiredProjectileWeapon(
+            source, WEAPON_BIGBOOM, state.position, state.radius, owner));
+    }
+    auto *effect = HNew(m_Heap) CMatrixEffectBigBoom(state.position, state.radius, state.time_left,
+        weapon ? TRACE_ALL : 0, nullptr, reinterpret_cast<uintptr_t>(weapon.get()),
+        weapon ? CMatrixEffectWeapon::WeaponHit : nullptr, state.light, &state);
+    weapon.release();
+    return g_MatrixMap->AddEffect(effect) ? effect : nullptr;
 }
 
 bool CMatrixEffectBigBoom::PrepareDX(void) {
@@ -343,6 +379,10 @@ void CMatrixEffectBigBoom::Takt(float step) {
         }
     }
 
+    UpdateVisuals(k);
+}
+
+void CMatrixEffectBigBoom::UpdateVisuals(float k) {
     int a = Float2Int(k * 512);
     if (a > 255)
         a = 255;

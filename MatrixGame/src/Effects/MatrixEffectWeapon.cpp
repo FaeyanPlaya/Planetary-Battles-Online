@@ -9,6 +9,9 @@
 #include <stdexcept>
 
 #include "../MatrixMap.hpp"
+#include "../BattleSnapshotCombat.hpp"
+#include "../BattleSnapshotProjectiles.hpp"
+#include "../Commands.hpp"
 #include "../MatrixObject.hpp"
 #include "../MatrixFlyer.hpp"
 #include "../MatrixRobot.hpp"
@@ -77,7 +80,7 @@ void CMatrixEffectWeapon::WeaponHit(CMatrixMapStatic *hiti, const D3DXVECTOR3 &p
 CMatrixEffectWeapon::CMatrixEffectWeapon(const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir, uintptr_t user,
                                          FIRE_END_HANDLER handler, EWeapon type, int cooldown)
   : CMatrixEffect(), m_Type(type), m_User(user), m_Handler(handler), m_Pos(pos), m_Dir(dir),
-    m_CoolDown(cooldown ? float(cooldown) : ((float)(int)type)), m_Time(0), m_Volcano(NULL), m_Ref(1),
+    m_CoolDown(cooldown ? float(cooldown) : ((float)(int)type)), m_Time(0), m_Ref(1),
     m_Sound(SOUND_ID_EMPTY), m_Owner(NULL), m_SideStorage(0)
 #ifdef _DEBUG
     ,
@@ -245,9 +248,7 @@ void CMatrixEffectWeapon::Modify(const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir,
         }
     }
     else if (m_Type == WEAPON_VOLCANO) {
-        if (m_Volcano) {
-            m_Volcano->SetPos(pos, pos + dir * VOLCANO_FIRE_LENGHT, dir);
-        }
+        if (m_Effect.effect) static_cast<CVolcano *>(m_Effect.effect)->SetPos(pos, pos + dir * VOLCANO_FIRE_LENGHT, dir);
     }
     else if (m_Type == WEAPON_LIGHTENING) {
         if (m_Effect.effect && m_Effect.effect->GetType() == EFFECT_LIGHTENING) {
@@ -257,11 +258,11 @@ void CMatrixEffectWeapon::Modify(const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir,
         }
     }
     else if (m_Type == WEAPON_LASER || m_Type == WEAPON_CANNON2) {
-        if (m_Laser) {
+        if (m_Effect.effect) {
             D3DXVECTOR3 hitpos(m_Pos + m_Dir * m_WeaponDist * m_WeaponCoefficient);
             g_MatrixMap->Trace(&hitpos, m_Pos, hitpos, TRACE_ALL, m_Skip);
 
-            m_Laser->SetPos(m_Pos, hitpos);
+            static_cast<CLaser *>(m_Effect.effect)->SetPos(m_Pos, hitpos);
         }
     }
     else if (m_Type == WEAPON_REPAIR) {
@@ -299,16 +300,17 @@ void CMatrixEffectWeapon::Fire(void) {
         }
         case WEAPON_VOLCANO: {
             DCP();
-            if (m_Volcano) {
-                // g_MatrixMap->SubEffect(m_Konus);
-                float ang = float(2 * M_PI / 4096.0) * (g_MatrixMap->GetTime() & 4095);
-                m_Volcano->SetPos(m_Pos, m_Pos + m_Dir * VOLCANO_FIRE_LENGHT, m_Dir, ang);
+            const float ang = float(2 * M_PI / 4096.0) * (g_MatrixMap->GetTime() & 4095);
+            if (m_Effect.effect) {
+                static_cast<CVolcano *>(m_Effect.effect)->SetPos(m_Pos, m_Pos + m_Dir * VOLCANO_FIRE_LENGHT, m_Dir, ang);
             }
             else {
-                float ang = float(2 * M_PI / 4096.0) * (g_MatrixMap->GetTime() & 4095);
-                m_Volcano = HNew(m_Heap) CVolcano(m_Pos, m_Dir, ang);
-                if (!g_MatrixMap->AddEffect(m_Volcano))
-                    m_Volcano = NULL;
+                random::CosmeticScope cosmetic;
+                auto *flash = HNew(m_Heap) CVolcano(m_Pos, m_Dir, ang);
+                if (g_MatrixMap->AddEffect(flash)) {
+                    m_Effect.effect = flash;
+                    flash->SetHandler(&m_Effect);
+                }
             }
 
             DWORD flags_add = FEHF_LASTHIT;
@@ -591,13 +593,16 @@ void CMatrixEffectWeapon::Fire(void) {
                 CMatrixEffect::CreateSmoke(NULL, hitpos, 100, 1400, 10, 0xFFFFFF);
             }
 
-            if (m_Laser) {
-                m_Laser->SetPos(m_Pos, hitpos);
+            if (m_Effect.effect) {
+                static_cast<CLaser *>(m_Effect.effect)->SetPos(m_Pos, hitpos);
             }
             else {
-                m_Laser = HNew(m_Heap) CLaser(m_Pos, hitpos, m_Type == WEAPON_CANNON2);
-                if (!g_MatrixMap->AddEffect(m_Laser))
-                    m_Laser = NULL;
+                random::CosmeticScope cosmetic;
+                auto *beam = HNew(m_Heap) CLaser(m_Pos, hitpos, m_Type == WEAPON_CANNON2);
+                if (g_MatrixMap->AddEffect(beam)) {
+                    m_Effect.effect = beam;
+                    beam->SetHandler(&m_Effect);
+                }
             }
 
             if (m_Handler)
@@ -610,10 +615,10 @@ void CMatrixEffectWeapon::Fire(void) {
 
             if (m_Effect.effect == NULL) {
                 float ttl = m_WeaponDist * m_WeaponCoefficient * 8.333f;
+                ++m_Ref;  // The effect's last-hit callback owns this reference even when registration fails.
                 CMatrixEffect::CreateFlame(&m_Effect, ttl, TRACE_ALL, m_Skip, (uintptr_t)this, WeaponHit);
                 if (m_Effect.effect == NULL)
                     break;
-                ++m_Ref;
             }
             ((CMatrixEffectFlame *)m_Effect.effect)->AddPuff(m_Pos, m_Dir, m_Speed);
             break;
@@ -638,8 +643,9 @@ void CMatrixEffectWeapon::Fire(void) {
             else {
                 m_Repair =
                         (CMatrixEffectRepair *)CreateRepair(m_Pos, m_Dir, m_WeaponDist * m_WeaponCoefficient, m_Skip);
-                if (!g_MatrixMap->AddEffect(m_Laser))
+                if (!g_MatrixMap->AddEffect(m_Repair))
                     m_Repair = NULL;
+                else m_Repair->m_Weapon = this;
             }
 
             if (m_Repair) {
@@ -719,43 +725,22 @@ void CMatrixEffectWeapon::FireEnd(void) {
         }
     }
 
-    if (m_Type == WEAPON_LIGHTENING) {
+    if (m_Type == WEAPON_LIGHTENING || m_Type == WEAPON_LASER || m_Type == WEAPON_CANNON2 || m_Type == WEAPON_VOLCANO) {
 #ifdef _DEBUG
         m_Effect.Release(DEBUG_CALL_INFO);
 #else
         m_Effect.Release();
 #endif
     }
-    else if (m_Type == WEAPON_LASER || m_Type == WEAPON_CANNON2) {
-        if (m_Laser) {
-#ifdef _DEBUG
-            g_MatrixMap->SubEffect(DEBUG_CALL_INFO, m_Laser);
-#else
-            g_MatrixMap->SubEffect(m_Laser);
-#endif
-            m_Laser = NULL;
-        }
-    }
-    else if (m_Type == WEAPON_VOLCANO) {
-        if (m_Volcano) {
-#ifdef _DEBUG
-            g_MatrixMap->SubEffect(DEBUG_CALL_INFO, m_Volcano);
-#else
-            g_MatrixMap->SubEffect(m_Volcano);
-#endif
-            m_Volcano = NULL;
-        }
-    }
     else if (m_Type == WEAPON_REPAIR) {
         if (m_Repair) {
-            // CMatrixMapStatic *ms = m_Repair->GetTarget();
-            // if (ms && m_Handler) m_Handler(ms, ms->GetGeoCenter(), m_User, FEHF_LASTHIT);
+            auto *beam = std::exchange(m_Repair, nullptr);
+            beam->m_Weapon = nullptr;
 #ifdef _DEBUG
-            g_MatrixMap->SubEffect(DEBUG_CALL_INFO, m_Repair);
+            g_MatrixMap->SubEffect(DEBUG_CALL_INFO, beam);
 #else
-            g_MatrixMap->SubEffect(m_Repair);
+            g_MatrixMap->SubEffect(beam);
 #endif
-            m_Repair = NULL;
         }
     }
     else if (m_Type == WEAPON_FLAMETHROWER) {
@@ -884,6 +869,96 @@ void CMatrixEffectWeapon::SetOwner(CMatrixMapStatic *ms) {
     m_Owner = ms->GetCore(DEBUG_CALL_INFO);
     m_SideStorage = ms->GetSide();
 }
+
+bool CMatrixEffectWeapon::CaptureTiming(BattleSnapshot::WeaponTiming &state) const {
+    using namespace BattleSnapshot;
+    static_assert(weapon_timing_flags == (WEAPFLAGS_FIRE | WEAPFLAGS_FIREWAS | WEAPFLAGS_HITWAS));
+    const bool skip = FLAG(m_Flags, WEAPFLAGS_FIRE) && m_Skip;
+    if (skip && (!m_Owner || m_Owner->m_Object != m_Skip)) return false;
+    state = {m_Type, m_Flags & weapon_timing_flags, skip, m_FireCount, m_SideStorage,
+             m_Time, m_CoolDown, m_WeaponDist, m_WeaponCoefficient, m_Pos, m_Dir, m_Speed};
+    return valid_weapon_timing(state);
+}
+
+CMatrixEffectWeapon *CMatrixEffectWeapon::ProjectileWeapon(CMatrixMapStatic &owner, int slot) {
+    if (slot < 0) return nullptr;
+    if (owner.IsLiveRobot() && slot < owner.AsRobot()->GetWeaponsCnt())
+        return owner.AsRobot()->GetWeapon(slot).m_Weapon;
+    if (owner.IsLiveCannon() && slot < owner.AsCannon()->m_WeaponCnt)
+        return owner.AsCannon()->m_Weapons[slot];
+    if (owner.IsFlyer()) return static_cast<CMatrixFlyer &>(owner).ProjectileWeapon(slot);
+    if (owner.IsLiveBuilding() && owner.AsBuilding()->m_Kind == BUILDING_REPAIR && slot < 2)
+        return owner.AsBuilding()->m_RepairWeapon[slot];
+    return nullptr;
+}
+
+bool CMatrixEffectWeapon::CaptureProjectileSource(bool skip_owner, BattleSnapshot::ProjectileSource &state) {
+    auto *owner = GetOwner();
+    if (!owner) {
+        state = {0, -1, 0, m_SideStorage, m_Dir};
+        return true;
+    }
+    if (!owner->InLT() || owner->GetSimId() <= 0) return false;
+    if ((owner->IsRobot() && !owner->IsLiveRobot()) || (owner->IsCannon() && !owner->IsLiveCannon())) {
+        state = {owner->GetSimId(), -1, skip_owner, m_SideStorage, m_Dir};
+        return true;
+    }
+    for (int slot = 0; slot < MAX_WEAPON_CNT; ++slot) {
+        if (ProjectileWeapon(*owner, slot) != this) continue;
+        state = {owner->GetSimId(), slot, skip_owner, 0, D3DXVECTOR3(0, 0, 0)};
+        return true;
+    }
+    return false;
+}
+
+CMatrixEffectWeapon *CMatrixEffectWeapon::FindProjectileWeapon(const BattleSnapshot::ProjectileSource &state,
+                                                                EWeapon type) {
+    auto *owner = Commands::find(state.owner_id);
+    auto *weapon = owner ? ProjectileWeapon(*owner, state.weapon_slot) : nullptr;
+    return weapon && weapon->GetWeaponType() == type && weapon->GetOwner() == owner ? weapon : nullptr;
+}
+
+CMatrixEffectWeapon *CMatrixEffectWeapon::CreateRetiredProjectileWeapon(const BattleSnapshot::ProjectileSource &state,
+        EWeapon type, const D3DXVECTOR3 &position, float range, CMatrixMapStatic *owner) {
+    if (!owner && state.owner_id) owner = Commands::find(state.owner_id);
+    auto *weapon = static_cast<CMatrixEffectWeapon *>(CreateWeapon(position, state.retired_aim, 0, nullptr, type));
+    if (owner) weapon->SetOwner(owner);
+    weapon->m_SideStorage = state.retired_side;
+    weapon->m_WeaponDist = range;
+    weapon->m_WeaponCoefficient = 1;
+    return weapon;
+}
+
+void CMatrixEffectWeapon::RetainProjectile() {
+    ++m_Ref;
+    // The turret hit callback releases the extra core reference it holds for each flight.
+    auto *owner = GetOwner();
+    if (owner && owner->IsCannon() && m_Handler) owner->GetCore(DEBUG_CALL_INFO);
+}
+
+bool CMatrixEffectWeapon::CanRestoreTiming(const BattleSnapshot::WeaponTiming &state) const {
+    using namespace BattleSnapshot;
+    return m_Ref == 1 && !(m_Flags & weapon_timing_flags) && !m_Effect.effect &&
+           m_Type == state.type && m_CoolDown == state.cooldown && m_WeaponDist == state.distance &&
+           (!state.skip_owner || (m_Owner && m_Owner->m_Object)) &&
+           valid_weapon_timing(state);
+}
+
+void CMatrixEffectWeapon::RestoreTiming(const BattleSnapshot::WeaponTiming &state) {
+    ASSERT(CanRestoreTiming(state));
+    m_Flags = (m_Flags & ~BattleSnapshot::weapon_timing_flags) | state.flags;
+    m_Skip = state.skip_owner ? m_Owner->m_Object : nullptr;
+    m_FireCount = state.shots;
+    m_SideStorage = state.credited_side;
+    m_Time = state.time;
+    m_CoolDown = state.cooldown;
+    m_WeaponDist = state.distance;
+    m_WeaponCoefficient = state.coefficient;
+    m_Pos = state.position;
+    m_Dir = state.direction;
+    m_Speed = state.velocity;
+}
+
 CMatrixMapStatic *CMatrixEffectWeapon::GetOwner(void) {
     if (m_Owner)
         return m_Owner->m_Object;

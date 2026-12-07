@@ -1,6 +1,7 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "NetBattle.hpp"
 #include "BattleDelay.hpp"
+#include "BattleSnapshotTransfer.hpp"
 #include "GameLanguage.hpp"
 
 #include "NetLink.hpp"
@@ -35,6 +36,7 @@
 #include "Shooter.hpp"
 #include "SimLab.hpp"
 #include "SoundBridge.hpp"
+#include "MatrixSoundManager.hpp"
 #include "random.hpp"
 #include "utils.hpp"
 #include "input.hpp"
@@ -69,8 +71,10 @@ constexpr int wait_shown_after_ms = 1500;  // a shorter wait is the network's or
 constexpr int drop_after_ms = 60000;       // a person who keeps the battle waiting so long is removed
 constexpr auto announce_every = std::chrono::milliseconds(500);
 constexpr auto catch_up_slice = std::chrono::milliseconds(100);  // undrawn replay between two pictures
+constexpr auto catch_up_poll = std::chrono::milliseconds(10);
 constexpr auto hello_wait = std::chrono::seconds(10);           // host: a connection that says nothing
 constexpr auto back_load_wait = std::chrono::minutes(3);        // host: a person coming back loads the map
+constexpr auto return_pause_limit = std::chrono::seconds(30);  // fall back to a live replay if a cold return is slow
 constexpr int back_connect_ms = 15000;
 constexpr const wchar_t *ticket_file = L"CFG\\rejoin.txt";
 constexpr const wchar_t *host_ticket_file = L"CFG\\host-back.txt";
@@ -285,13 +289,20 @@ struct Battle {
         std::unique_ptr<NetLink::Connection> link;
         int peer = -1;  // the person's peer once their key was taken; -1: no hello yet
         Time since;
+        bool ready = false;
+        bool snapshot_offered = false;
+        bool snapshot_requested = false;
+        std::optional<BattleSnapshot::SnapshotSender> snapshot;
     };
     std::unique_ptr<NetLink::Listener> listener;  // host: people coming back
     std::vector<Back> coming_back;                 // host: their new connections, until loaded
+    Time return_pause_until{};
+    std::optional<BattleSnapshot::RejoinReceiver> snapshot_receiver;
+    bool snapshot_applied = false;
     std::array<std::string, BattleRules::side_count> keys;  // host: each client's key, by side
     std::vector<std::string> peer_keys;  // host: each client's return key, in lockstep peer order
     bool catching = false;          // client: replaying the battle to come back into it
-    bool muted = false;             // the sound is off while replaying
+    Time catch_poll_at{};           // poll on real time while already-queued turns are being replayed
     Time catch_frame{};             // when this iteration's replay began
     Time caught_at{};               // client: the replay reached the last turn known then (held back from it a while)
     // The host gone (client), the battle holding: a relay is looked for, the old host's place and the deputies (every
@@ -302,6 +313,7 @@ struct Battle {
         std::string address;
         int port = 0;
         Time since;
+        bool resume = false;
     };
     std::map<int, std::string> addresses;  // each person's address by side, as the host saw them (its people line)
     std::string host_address;  // the battle's host, as this client reached it
@@ -321,6 +333,8 @@ struct Battle {
     Time relay_since{};      // relay: since it holds the battle in the host's place
     int gone_window = 0;     // the gone host's window is up: its BattleWait::Window::host_gone
     bool rejoin_restart = false;    // the game starts again to come back to this battle
+    bool return_requested = false;  // the removed client chose to reconnect with its loaded battle
+    bool resuming = false;          // catching up on a connection that kept the local battle
     bool own_gave_up = false;
     bool test_left = false;         // --net-test-leave: the Exit is issued
     bool test_history = false;      // --net-test-history: done
@@ -538,6 +552,19 @@ void show_departure(const Battle &b, int side, int pilot, int how) {
 
 std::string battle_id(const Battle &b) { return std::format("{:08x}", b.start.seed); }
 
+std::optional<BattleSnapshot::Identity> snapshot_identity(const Battle &b) {
+    auto hash = b.start.map_hash;
+    if (hash.empty()) {
+        // The start line can carry a short CLI map name. The map loader has
+        // already resolved it to the path used by the package or filesystem.
+        const auto map = MapShare::read(g_MatrixMap->MapName());
+        if (!map) return std::nullopt;
+        hash = MapShare::fingerprint(*map);
+    }
+    return BattleSnapshot::Identity{battle_id(b), GameData::build_fingerprint(),
+                                    GameData::data_fingerprint(), std::move(hash)};
+}
+
 // The people's addresses and keys, for a relay in the host's place: <side>=<address>/<key>,... (this peer's own address
 // "-": where the receiver reached it; unknown "?").
 std::string people_text(const Battle &b) {
@@ -666,7 +693,8 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
             break;
         }
     }
-    if (peer < 0) peer = named;  // no key, or one of another battle
+    const bool authenticated = peer >= 0;
+    if (!authenticated) peer = named;  // no key, or one of another battle
     const int side = b.session.peer_side(peer);
     const char *why = peer < 0 ? "unknown" : b.decided ? "over" : nullptr;
     if (!why && b.session.peer_live(peer)) {
@@ -676,6 +704,7 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
         g_links[std::size_t(peer)].reset();
     }
     if (!why && !b.session.can_rejoin(peer)) why = b.session.peer_kicked(peer) ? "kicked" : "left";
+    if (!why && !authenticated && peer == b.session.returning_peer()) why = "unknown";
     if (!why && g_MatrixMap->GetSideById(side)->GetStatus() != SS_ACTIVE) why = "beaten";
     if (why) {
         refuse(link, std::string("rejoin ") + why);
@@ -688,6 +717,13 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
     theirs.side = side;
     theirs.pilot = b.session.peer_pilot(peer);
     theirs.key = peer >= 0 && peer < int(b.peer_keys.size()) ? b.peer_keys[std::size_t(peer)] : b.keys[side - 1];
+    const auto now = std::chrono::steady_clock::now();
+    if (authenticated && !hello->replay_only && !b.gone_host) {
+        if (b.session.pause_for_return(peer))
+            b.return_pause_until = now + return_pause_limit;
+        theirs.rejoin_snapshot = b.session.returning_peer() == peer;
+    }
+    back.snapshot_offered = theirs.rejoin_snapshot;
     link.send_line("rules " + BattleRules::to_text(b.start.rules));
     link.send_line(start_line(theirs));
     link.pump();
@@ -737,42 +773,142 @@ bool take_member(Battle &b, Battle::Back &back, const std::string &line) {
     return true;
 }
 
-// Host: people coming back. Once loaded (ready) a person's connection is the peer's again and gets the battle's
-// turns so far; the battle does not wait for them until they have replayed it.
+// Resume only against the host that can authenticate this player's existing seat and already has its history.
+bool take_resume(Battle &b, Battle::Back &back, const std::string &line) {
+    NetLink::Connection &link = *back.link;
+    if (!b.session.is_host() || b.options.host_back) {
+        link.send_line("resume relay");  // the existing takeover exchange can recover a missing host
+        link.pump();
+        return false;
+    }
+
+    std::istringstream in(line.substr(7));
+    std::string key, extra;
+    int known = -1;
+    if (!(in >> key >> known) || (in >> extra) || known < 0 || known > b.session.known_turn()) {
+        refuse(link, "resume history");
+        return true;
+    }
+    const auto found = std::find(b.peer_keys.begin(), b.peer_keys.end(), key);
+    const int peer = int(found - b.peer_keys.begin());
+    const int side = b.session.peer_side(peer);
+    if (found == b.peer_keys.end() || !b.session.can_rejoin(peer) || b.decided || !b.session.started() ||
+        g_MatrixMap->GetSideById(side)->GetStatus() != SS_ACTIVE) {
+        refuse(link, "resume unavailable");
+        return true;
+    }
+
+    if (b.session.peer_live(peer)) {
+        b.session.lost(peer);
+        g_links[std::size_t(peer)].reset();
+    }
+    if (b.session.returning_peer() == peer) b.session.release_return_pause();
+    for (Battle::Back &other : b.coming_back)
+        if (&other != &back && other.peer == peer) other.peer = -2;
+    link.send_line(std::format("resumed {}", b.start.side));
+    if (const std::string address = link.remote_address(); !address.empty()) b.addresses[side] = address;
+    g_links[std::size_t(peer)] = std::move(back.link);
+    b.session.rejoin(peer, known);
+    send_people(b);
+    return true;
+}
+
+bool finish_loaded_return(Battle &b, Battle::Back &back) {
+    const int peer = back.peer;
+    if (!b.session.can_rejoin(peer) || b.decided || b.session.peer_live(peer) ||
+        g_MatrixMap->GetSideById(b.session.peer_side(peer))->GetStatus() != SS_ACTIVE)
+        return true;
+
+    if (back.snapshot_requested) {
+        const bool paused = back.snapshot_offered && peer == b.session.returning_peer();
+        if (paused) {
+            const int now = g_MatrixMap->GetTime();
+            if (now < b.session.return_boundary()) return false;
+            if (!back.snapshot && now == b.session.return_boundary()) {
+                const auto began = std::chrono::steady_clock::now();
+                try {
+                    const BattleSnapshot::Boundary boundary{std::uint32_t(b.session.known_turn()), std::uint32_t(now),
+                        std::uint32_t(b.start.config.turn_ms), std::uint32_t(b.start.config.step_ms)};
+                    if (const auto identity = snapshot_identity(b)) {
+                        if (const auto snapshot = g_MatrixMap->CaptureBattleSnapshot(*identity, boundary)) {
+                            back.snapshot = BattleSnapshot::SnapshotSender::prepare(*snapshot);
+                            if (!back.snapshot) note(b, "return snapshot envelope could not be encoded");
+                        }
+                    }
+                    else note(b, "return snapshot unavailable: could not fingerprint the host map");
+                }
+                catch (...) {
+                    note(b, "return snapshot capture failed");
+                }
+                if (back.snapshot) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - began);
+                    note(b, std::format("return snapshot prepared: {} compressed bytes in {} us",
+                                        back.snapshot->compressed_size(), elapsed.count()));
+                }
+            }
+        }
+        if (paused && back.snapshot) {
+            if (!back.snapshot->queue(*back.link)) return false;
+            note(b, std::format("return snapshot sent: side {}, t={}", b.session.peer_side(peer),
+                                b.session.return_boundary()));
+        }
+        else {
+            back.link->send_line("snapshot-unavailable");
+            note(b, "return snapshot unavailable; sending full replay");
+        }
+    }
+    if (!back.snapshot && peer == b.session.returning_peer()) b.session.release_return_pause();
+
+    if (const std::string address = back.link->remote_address(); !address.empty())
+        b.addresses[b.session.peer_side(peer)] = address;
+    g_links[std::size_t(peer)] = std::move(back.link);
+    b.session.rejoin(peer);
+    send_people(b);
+    return true;
+}
+
+// Host: a reserved pause includes map loading and transfer and expires independently of the connection.
 void poll_coming_back(Battle &b) {
     if (!b.listener) return;
     const auto t = std::chrono::steady_clock::now();
+    const int returning = b.session.returning_peer();
+    if (returning >= 0 && (t >= b.return_pause_until || b.decided || !b.session.can_rejoin(returning))) {
+        if (t >= b.return_pause_until) note(b, "return pause: deadline expired");
+        b.session.expire_return_pause();
+    }
     // (No more at once than a battle's people could be: the rest are closed, and may try again.)
     while (auto link = b.listener->accept(0))
-        if (b.coming_back.size() < 16) b.coming_back.push_back({std::move(link), -1, t});
+        if (b.coming_back.size() < 16) b.coming_back.push_back({std::move(link), -1, t, false, false, false, {}});
     for (std::size_t i = 0; i < b.coming_back.size();) {
         Battle::Back &back = b.coming_back[i];
         const bool open = back.link->pump();
         bool done = back.peer == -2;
         std::string line;
         while (!done && back.link->next_line(line)) {
-            if (back.peer < 0 && line.starts_with("takeover ")) {
+            if (back.peer < 0 && line.starts_with("resume ")) {
+                done = take_resume(b, back, line);
+            }
+            else if (back.peer < 0 && line.starts_with("takeover ")) {
                 take_member(b, back, line);  // the connection is the peer's now, or refused
                 done = true;
             }
             else if (back.peer < 0) {
                 done = !take_back(b, back, line);
             }
-            else if (line == "ready") {
-                const int peer = back.peer;
-                if (const std::string address = back.link->remote_address(); !address.empty())
-                    b.addresses[b.session.peer_side(peer)] = address;
-                g_links[std::size_t(peer)] = std::move(back.link);
-                b.session.rejoin(peer);
-                send_people(b);
-                done = true;
+            else if (!back.ready && (line == "ready" || line == "ready snapshot")) {
+                back.ready = true;
+                back.snapshot_requested = line == "ready snapshot";
             }
             else if (line == "bye") {
                 done = true;
             }
         }
+        if (open && !done && back.ready) done = finish_loaded_return(b, back);
         if (done || !open || t - back.since > (back.peer < 0 ? std::chrono::duration_cast<std::chrono::milliseconds>(hello_wait)
                                                               : std::chrono::duration_cast<std::chrono::milliseconds>(back_load_wait))) {
+            if (back.peer >= 0 && back.peer == b.session.returning_peer() && !b.session.peer_live(back.peer))
+                b.session.release_return_pause();
             b.coming_back.erase(b.coming_back.begin() + std::ptrdiff_t(i));
             continue;
         }
@@ -801,9 +937,41 @@ void send_own_eos(Battle &b) {
     b.eos_sent = true;
 }
 
+void retry_snapshot_as_replay(Battle &b, std::string_view reason) {
+    if (b.rejoin_restart) return;
+    note(b, std::format("return snapshot {}; restarting with full replay", reason));
+    b.options.rejoin_replay = true;
+    b.rejoin_restart = true;
+    SETFLAG(g_Flags, GFLAG_EXITLOOP);
+}
+
+bool receive_snapshot(Battle &b, std::string &line) {
+    using BattleSnapshot::RejoinResult;
+    if ((b.snapshot_receiver || b.snapshot_applied) && line == "return-rejected") {
+        retry_snapshot_as_replay(b, "failed the host's checkpoint");
+        return true;
+    }
+    if (!b.snapshot_receiver) return false;
+    const auto began = line.starts_with("history ") ? std::chrono::steady_clock::now() : Battle::Time{};
+    const auto result = b.snapshot_receiver->consume(line, b.session, b.start.config, *g_MatrixMap);
+    if (result == RejoinResult::ignored) return false;
+    if (result == RejoinResult::waiting) return true;
+    b.snapshot_receiver.reset();
+    if (result == RejoinResult::invalid) retry_snapshot_as_replay(b, "could not restore the battle");
+    if (result == RejoinResult::restored) {
+        b.snapshot_applied = true;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - began);
+        note(b, std::format("return snapshot applied: turn {}, t={}, restored and checked in {} us",
+                            b.session.known_turn(), g_MatrixMap->GetTime(), elapsed.count()));
+    }
+    return true;
+}
+
 void pump(Battle &b) {
     poll_coming_back(b);
     send_own_eos(b);
+    const bool awaiting_history = b.options.rejoin && b.trace.is_open() && b.session.history_turn() < 0;
     const bool was_started = b.session.started();
     const bool was_catching = b.session.catching_up();
     const bool was_kicked = b.session.dropped() == 3;
@@ -815,11 +983,18 @@ void pump(Battle &b) {
             const bool open = link->pump();
             std::string line;
             while (link->next_line(line)) {
+                if (!b.session.is_host() && i == 0 && receive_snapshot(b, line)) {
+                    if (b.rejoin_restart) break;
+                    continue;
+                }
                 if (line.starts_with("people ")) take_people(b, line);
                 else if (line.starts_with("eos ")) take_eos(b, int(i), line.substr(4));
                 else b.session.receive(int(i), line);
             }
             if (!open) {
+                if (!b.session.is_host() && i == 0 && (b.snapshot_receiver ||
+                    (b.snapshot_applied && b.session.returning_side() > 0 && b.session.catching_up())))
+                    retry_snapshot_as_replay(b, "connection ended before verification");
                 b.session.lost(int(i));
                 link.reset();
             }
@@ -836,10 +1011,23 @@ void pump(Battle &b) {
         }
     }
     for (Commands::Command &c : b.session.take_scheduled()) Commands::schedule(std::move(c));
+    if (awaiting_history && b.session.history_turn() >= 0)
+        note(b, std::format("rejoin: received history through turn {}", b.session.history_turn()));
     if (!was_kicked && b.session.dropped() == 3) forget_rejoin_ticket();
+    if (b.resuming && !b.session.peer_live(0)) {
+        b.resuming = false;
+        if (b.session.dropped() != 3) {
+            note(b, "lost the connection during resume; returning by full replay");
+            b.rejoin_restart = true;
+            SETFLAG(g_Flags, GFLAG_EXITLOOP);
+        }
+    }
     if (!b.session.is_host() && was_catching && !b.session.catching_up() &&
-        b.session.side_gone(b.start.side) < 0)
-        Commands::set_interface_input(true);  // the teammate's side never needed a Rejoin command
+        b.session.peer_live(0)) {
+        b.resuming = false;
+        if (b.session.side_gone(b.start.side) < 0)
+            Commands::set_interface_input(true);  // the teammate's side never needed a Rejoin command
+    }
     for (const auto &[side, text] : b.session.take_chat()) {
         std::wstring wide;
         try {
@@ -888,6 +1076,7 @@ void pump(Battle &b) {
         // This battle went apart from the host's: it starts again and replays the host's turns.
         note(b, std::format("resync: apart at t={}; the game starts again to replay the battle", b.session.resync_asked()));
         write_desync_dump(b, b.session.resync_asked());
+        if (b.snapshot_applied) b.options.rejoin_replay = true;
         b.rejoin_restart = true;
         SETFLAG(g_Flags, GFLAG_EXITLOOP);
     }
@@ -1114,8 +1303,10 @@ void stepped(Battle &b, int now) {
 
 Loop::Clock::time_point loop_now(void *context) {
     Battle &b = *static_cast<Battle *>(context);
-    // While the device is lost nothing is drawn: frames would follow each other without a pause.
-    if (CMatrixMap::m_DeviceLost) MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
+    // Keep polling messages and the connection without spinning while the battle is paused or drawing is unavailable.
+    const bool waiting_for_return = b.session.returning_side() > 0 && !b.session.can_step(g_MatrixMap->GetTime());
+    if (waiting_for_return || (CMatrixMap::m_DeviceLost && (!b.catching || !b.session.can_step(g_MatrixMap->GetTime()))))
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
     const auto now = std::chrono::steady_clock::now();
     // Whole milliseconds only, the rest carried over: frames can be shorter than a millisecond.
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - b.clock).count();
@@ -1141,13 +1332,71 @@ bool loop_poll(void *, MSG &message) {
     return PeekMessage(&message, NULL, 0, 0, PM_REMOVE) != FALSE;
 }
 
-// The window after the host removed this person: come back (the game starts again and replays the battle) or leave.
+// The window after the host removed this person: try to reuse the loaded battle, or leave.
 void choose_after_loss(Battle &b, bool back) {
     if (b.session.dropped() == 3) back = false;  // kicked out: Exit only
     if (back) {
-        note(b, "the person comes back: the game starts again");
-        b.rejoin_restart = true;
+        if (b.return_requested) return;
+        b.return_requested = true;
+        b.asking.reset();
+        b.to_host.reset();
     }
+    else SETFLAG(g_Flags, GFLAG_EXITLOOP);
+}
+
+void ask_resume(Battle &b, std::unique_ptr<NetLink::Connection> link) {
+    link->send_line(std::format("resume {} {}", b.start.key, b.session.known_turn()));
+    link->pump();
+    b.asking = Battle::Asking{std::move(link), 0, b.options.address, b.options.port, std::chrono::steady_clock::now(), true};
+}
+
+bool accept_resume(Battle &b, const std::string &line) {
+    if (line != std::format("resumed {}", b.start.host_side) || !b.session.resume()) return false;
+    g_links[0] = std::move(b.asking->link);
+    b.asking.reset();
+    b.connector.reset();
+    b.to_host.reset();
+    b.return_requested = false;
+    b.resuming = true;
+    b.catching = true;
+    b.catch_poll_at = {};
+    b.caught_at = {};
+    b.gone_since = {};
+    b.gone_window = 0;
+    b.gone_sides &= ~(1u << b.start.host_side);
+    CMatrixMap::m_CatchingUp = true;
+    Commands::set_interface_input(false);
+    CSound::Clear();
+    SoundBridge::set_replay_silent(true);
+    note(b, std::format("resuming the loaded battle at t={}, turn {}", g_MatrixMap->GetTime(), b.session.known_turn()));
+    return true;
+}
+
+void watch_requested_return(Battle &b) {
+    const auto now = std::chrono::steady_clock::now();
+    if (b.asking) {
+        const bool open = b.asking->link->pump();
+        std::string reply;
+        if (b.asking->link->next_line(reply)) {
+            if (accept_resume(b, reply)) return;
+        }
+        else if (open && now - b.asking->since < std::chrono::seconds(5)) return;
+    }
+    else if (!b.start.key.empty()) {
+        if (!b.to_host) {
+            b.to_host = std::make_unique<NetLink::Connector>(b.options.address, b.options.port);
+            b.to_host_at = now;
+        }
+        if (auto link = b.to_host->poll()) {
+            b.to_host.reset();
+            ask_resume(b, std::move(link));
+            return;
+        }
+        if (!b.to_host->failed() && now - b.to_host_at < std::chrono::seconds(NetLink::eos::is(b.options.address) ? 20 : 3))
+            return;
+    }
+    note(b, "the loaded battle could not resume; returning by full replay");
+    b.rejoin_restart = true;
     SETFLAG(g_Flags, GFLAG_EXITLOOP);
 }
 
@@ -1201,6 +1450,10 @@ void follow_relay(Battle &b, int side) {
 // the others once every deputy before them was tried (the first at once): the first to come makes it the relay.
 void watch_host_gone(Battle &b) {
     const auto t = std::chrono::steady_clock::now();
+    if (b.return_requested) {
+        watch_requested_return(b);
+        return;
+    }
     if (!b.session.host_lost()) {
         if (!b.session.group_holds() && b.gone_since != Battle::Time{}) {
             b.gone_since = {};
@@ -1250,6 +1503,14 @@ void watch_host_gone(Battle &b) {
         std::string line;
         bool done = false;
         while (!done && a.link->next_line(line)) {
+            if (a.resume && accept_resume(b, line)) return;
+            if (a.resume && line == "resume relay") {
+                a.link->send_line(std::format("takeover {} {} {}", battle_id(b), b.start.side, b.session.known_turn()));
+                a.link->pump();
+                a.since = t;
+                a.resume = false;
+                continue;
+            }
             if (line.starts_with("relay ")) {
                 follow_relay(b, std::atoi(line.c_str() + 6));
                 return;
@@ -1273,7 +1534,9 @@ void watch_host_gone(Battle &b) {
     if (b.to_host) {
         if (auto link = b.to_host->poll()) {
             b.to_host.reset();
-            ask(std::move(link), 0, b.host_address, b.base_port);
+            if (!b.start.key.empty() && b.host_address == b.options.address && b.base_port == b.options.port)
+                ask_resume(b, std::move(link));
+            else ask(std::move(link), 0, b.host_address, b.base_port);
             return;
         }
         if (b.to_host->failed() || t - b.to_host_at > std::chrono::seconds(NetLink::eos::is(b.host_address) ? 20 : 3))
@@ -1513,6 +1776,14 @@ void watch_waits(Battle &b, int now) {
         if (first) note_buttons();
         return;
     }
+    if (const int side = b.session.returning_side(); side > 0) {
+        b.stall_since = {};
+        b.blocking_since.clear();
+        BattleWait::Window w;
+        w.returning = person_of(b, side, ru);
+        BattleWait::show(w, ru);
+        return;
+    }
     // The host gone, the battle holding: a relay looked for, or the battle waits for the host or everyone's word.
     if (const int state = host_gone_state(b)) {
         // The battle holds on purpose: nobody keeps it waiting meanwhile (the timers below start again after it).
@@ -1660,8 +1931,7 @@ void watch_the_end(Battle &b) {
 void finish_catching(Battle &b, int now) {
     b.catching = false;
     CMatrixMap::m_CatchingUp = false;
-    if (b.muted) SoundBridge::master_volume(float(StandaloneSettings::current().sound_volume) / 100.0f);
-    b.muted = false;
+    SoundBridge::set_replay_silent(false);
     BattleWait::hide();
     b.budget_ms = 0;
     b.clock = std::chrono::steady_clock::now();
@@ -1669,7 +1939,8 @@ void finish_catching(Battle &b, int now) {
     // are made when first shown, as after a lost device).
     CMatrixMap::m_DeviceLost = false;
     b.device_lost = false;
-    note(b, std::format("replayed the battle to t={}", now));
+    if (b.snapshot_applied) note(b, std::format("resumed the battle from a snapshot at t={}", now));
+    else note(b, std::format("replayed the battle to t={}", now));
 }
 
 // Coming back: steps as fast as this PC can, undrawn, a slice of real time between two pictures of the progress
@@ -1704,7 +1975,7 @@ bool catch_up(Battle &b, int now) {
         BattleWait::show(w, russian());
         return false;
     }
-    if (!b.session.peer_live(0)) {
+    if (!b.session.peer_live(0) || !b.session.catching_up()) {
         finish_catching(b, now);
         return false;
     }
@@ -1714,12 +1985,24 @@ bool catch_up(Battle &b, int now) {
         return true;
     }
     const int history = b.session.history_turn();
+    if (!can && b.session.returning_side() > 0 && b.session.return_hash_due(now)) {
+        b.session.return_hashed(now, SimLab::world_hash(nullptr));
+    }
+    if (!can && b.session.returning_side() > 0 && b.session.waiting_for_return_verdict()) {
+        BattleWait::Window w;
+        w.catching_up = 99;
+        BattleWait::show(w, russian());
+        return false;
+    }
     if (b.caught_at != Battle::Time{} || (!can && history >= 0 && b.session.known_turn() >= history)) {
         // At the last turn known: the others are a delay of turns behind it (each closes its own turns that far
         // ahead). Going on from here this person would wait for every next turn to come and the battle would move in
         // jerks; it stands still while the others come up to it (less a turn for the way here).
         const auto t = std::chrono::steady_clock::now();
-        if (b.caught_at == Battle::Time{}) b.caught_at = t;
+        if (b.caught_at == Battle::Time{}) {
+            b.caught_at = t;
+            if (b.options.rejoin && b.trace.is_open()) note(b, "rejoin: reached the last known turn");
+        }
         if (t - b.caught_at < std::chrono::milliseconds((b.session.delay() - 1) * b.start.config.turn_ms)) {
             BattleWait::Window w;
             w.catching_up = 99;
@@ -1778,15 +2061,23 @@ bool loop_advance(void *context) {
         b.last_time = now;
         stepped(b, now);
     }
-    pump(b);
+    // Future turns already in the local queue do not need a socket read for each 10 ms simulation step.
+    // At the queue boundary, consume network traffic before deciding that replay has caught up.
+    if (!b.catching || real >= b.catch_poll_at || !b.session.can_step(now)) {
+        pump(b);
+        if (b.catching) b.catch_poll_at = real + catch_up_poll;
+    }
+    if (b.session.is_host() && b.session.return_hash_due(now))
+        b.session.return_hashed(now, SimLab::world_hash(nullptr));
     if (b.catching) {
-        if (b.exiting) return false;
+        if (b.exiting || b.rejoin_restart || b.snapshot_receiver || g_MatrixMap->GetTime() != now) return false;
         return catch_up(b, now);
     }
     if (b.session.catching_up()) b.session.caught();  // a relay's member: every whole turn it lacked is in
     if (b.session.started())
         b.least_lead = std::min(b.least_lead, (b.session.known_turn() + 1) * b.start.config.turn_ms - now);
     watch_host_gone(b);
+    if (b.catching || b.rejoin_restart) return false;
     watch_relay(b);
     watch_waits(b, now);
     if (b.session.is_host()) watch_delay(b);
@@ -1940,6 +2231,8 @@ Options parse(std::vector<std::wstring_view> &arguments) {
             parse_endpoint(value(), o);
         }
         else if (a == L"--net-rejoin-key") o.rejoin_key = utils::from_wstring(value());
+        else if (a == L"--net-rejoin-pause") {}  // Older test scripts opt into the current default.
+        else if (a == L"--net-rejoin-replay") o.rejoin_replay = true;
         else if (a == L"--net-host-back") {
             o.role = Role::Host;
             o.host_back = true;
@@ -2024,13 +2317,14 @@ std::string start_line(const Start &s) {
         any = any || PlayerName::valid(name);
         names += (names.empty() ? "" : ",") + (PlayerName::valid(name) ? utils::from_wstring(name) : std::string("-"));
     }
-    return std::format("start side={} host={} seed={} humans={} turn={} delay={} step={}{}{}{}{}{}{} map={}", s.side, s.host_side,
+    return std::format("start side={} host={} seed={} humans={} turn={} delay={} step={}{}{}{}{}{}{}{} map={}", s.side, s.host_side,
                        s.seed, side_list(s.human_sides), s.config.turn_ms, s.config.delay, s.config.step_ms,
                        any ? " names=" + names : std::string(), s.key.empty() ? std::string() : " key=" + s.key,
                        s.map_hash.empty() ? std::string() : " maphash=" + s.map_hash,
                        clients.empty() ? std::string() : " clients=" + clients,
                        players.empty() ? std::string() : " players=" + players,
-                       s.pilot ? std::format(" pilot={}", s.pilot) : std::string(), utils::from_wstring(s.map));
+                       s.pilot ? std::format(" pilot={}", s.pilot) : std::string(),
+                       s.rejoin_snapshot ? " snapshot=1" : "", utils::from_wstring(s.map));
 }
 
 std::optional<Start> parse_start(std::string_view line) {
@@ -2064,6 +2358,11 @@ std::optional<Start> parse_start(std::string_view line) {
         else if (key == "turn") s.config.turn_ms = std::atoi(value.c_str());
         else if (key == "delay") s.config.delay = std::atoi(value.c_str());
         else if (key == "step") s.config.step_ms = std::atoi(value.c_str());
+        else if (key == "snapshot") {
+            if (value != "1" || s.rejoin_snapshot) return std::nullopt;
+            s.rejoin_snapshot = true;
+            continue;
+        }
         else if (key == "names") {  // optional
             std::string_view list = value;
             for (std::size_t side = 0; side < s.names.size() && !list.empty(); ++side) {
@@ -2163,7 +2462,8 @@ std::optional<Start> connect_back(const Options &options, const StandaloneSettin
         return std::nullopt;
     }
     const std::wstring name = !options.lobby_name.empty() ? options.lobby_name : PlayerName::load();
-    link->send_line(Lobby::hello_line(settings.battle_bonus, GameData::data_fingerprint(), GameData::build_fingerprint(), name, key));
+    link->send_line(Lobby::hello_line(settings.battle_bonus, GameData::data_fingerprint(), GameData::build_fingerprint(),
+                                     name, key, {}, {}, options.rejoin_replay));
     link->flush(5000);
     std::optional<BattleRules::Rules> rules;
     std::optional<Start> start;
@@ -2705,8 +3005,8 @@ int run(const Options &given, const Start &start) {
         b.catching = true;
         CMatrixMap::m_CatchingUp = true;
         Commands::set_interface_input(false);
-        SoundBridge::master_volume(0.0f);
-        b.muted = true;
+        CSound::Clear();
+        SoundBridge::set_replay_silent(true);
     }
 
     // A shared battle: people act only through commands; nobody's menu or dialog stops it.
@@ -2790,7 +3090,11 @@ int run(const Options &given, const Start &start) {
     BattleStats::set_names(shown_names);
     g_pilot_names = start.players;
     g_side_pilot_names = start.names;
-    b.session.ready();
+    if (options.rejoin && start.rejoin_snapshot && !options.rejoin_replay) {
+        if (auto identity = snapshot_identity(b)) b.snapshot_receiver.emplace(std::move(*identity));
+        else note(b, "return snapshot unavailable: could not fingerprint the loaded map");
+    }
+    b.session.ready(b.snapshot_receiver.has_value());
     b.clock = std::chrono::steady_clock::now();
     update_title(b);
     preload_turrets(b);
@@ -2849,6 +3153,7 @@ int run(const Options &given, const Start &start) {
     if (b.rejoin_restart) {
         g_return_to_menu = true;
         g_restart_arguments = rejoin_arguments(options.address, options.port, options.lobby_name);
+        if (b.options.rejoin_replay) g_restart_arguments += L" --net-rejoin-replay";
         // A test's trace, bot and end go on in the battle come back to (a resync's replay is compared there).
         if (!options.trace.empty()) g_restart_arguments += L" --net-trace \"" + options.trace + L".back\"";
         if (!options.bot.empty()) g_restart_arguments += L" --net-bot \"" + options.bot + L"\"";

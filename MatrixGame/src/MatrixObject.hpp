@@ -7,6 +7,8 @@
 
 #include "MatrixMap.hpp"
 
+namespace BattleSnapshot { struct MapPropState; }
+
 enum EBehFlag {
     BEHF_STATIC,   // не реагирует на окружающую действительность
     BEHF_BURN,     // горит (и сгорает)
@@ -33,6 +35,10 @@ class CMatrixMapObject : public CMatrixMapStatic {
 
         SObjectShadowTexture(void) : tex(NULL), tex_burn(NULL) {}
     };
+
+    int m_RuinKind = -1;
+    int m_RuinAngle = 0;
+    bool m_RuinOverlay = false;
 
 public:
     float m_AngleZ;
@@ -110,8 +116,11 @@ public:
     void SetupMatricesForShadowTextureCalc(void);
     void MarkSpecialShadow(void) { SETFLAG(m_ObjectState, OBJECT_STATE_SHADOW_SPECIAL); }
     void Init(int ids);
-    // void         InitAsBaseRuins(CMatrixBuilding *b, const std::wstring &namev, const std::wstring &namet, bool shadow);
-    void InitAsBaseRuins(const D3DXVECTOR2 &pos, int angle, const std::wstring &namev, const std::wstring &namet, bool shadow);
+    std::optional<BattleSnapshot::MapPropState> CaptureSnapshotState() const;
+    bool MatchesSnapshotPlacement(const BattleSnapshot::MapPropState &prop) const;
+    bool PrepareSnapshotModel(const BattleSnapshot::MapPropState &prop);
+    bool RestoreSnapshotState(const BattleSnapshot::MapPropState &prop);
+    void InitAsBaseRuins(const D3DXVECTOR2 &pos, int angle, int kind, bool overlay);
 
     virtual void RNeed(dword need);
 

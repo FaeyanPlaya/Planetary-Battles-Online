@@ -22,6 +22,7 @@ std::unique_ptr<Audio::Service> standalone;
 std::unique_ptr<Audio::Music> music;
 float master = 1.0f;
 float music_setting = 1.0f;
+bool replay_silent = false;
 // Each session starts with the track after the last one played; the first one a random track.
 std::optional<size_t> next_track;
 // battle_frame: music waits for smooth frames (reset by initialize_standalone).
@@ -146,7 +147,8 @@ std::vector<std::wstring> battle_tracks() {
 
 void first_track(size_t index) { next_track = index; }
 
-bool available() { return g_RangersInterface != nullptr || standalone != nullptr; }
+bool available() { return !replay_silent && (g_RangersInterface != nullptr || standalone != nullptr); }
+void set_replay_silent(bool silent) { replay_silent = silent; }
 namespace {
 void replace(std::unique_ptr<Audio::Service> service) {
     // Music plays through the previous service's device, so it ends with that service.
@@ -200,6 +202,7 @@ void shutdown() { install(nullptr); }
 
 void initialize_standalone(bool resources_available) {
     shutdown();
+    replay_silent = false;
     recoveries = 0;
     music_started = false;
     smooth_frames = 0;
@@ -232,6 +235,7 @@ bool recover() {
 }
 
 uint32_t create(wchar_t *name, int group, int loop) {
+    if (replay_silent) return 0;
     if (g_RangersInterface) return g_RangersInterface->m_SoundCreate(name, group, loop);
     if (!standalone) return 0;
     const auto id = standalone->create(name, loop != 0);
@@ -277,6 +281,7 @@ void update_music() {
 }
 void skip_music_wait() { music_started = true; }
 void battle_frame(uint32_t now_ms) {
+    if (replay_silent) return;
     if (!music_started) {
         smooth_frames = last_frame_ms != 0 && now_ms - last_frame_ms <= smooth_frame_ms ? smooth_frames + 1 : 0;
         last_frame_ms = now_ms == 0 ? 1 : now_ms;

@@ -4,9 +4,11 @@
 // Refer to the LICENSE file included
 
 #include "MatrixEffect.hpp"
+#include "../BattleSnapshotProjectiles.hpp"
 #include "../MatrixMap.hpp"
 #include "../MatrixRenderPipeline.hpp"
 #include <math.h>
+#include <memory>
 #include "../MatrixFlyer.hpp"
 
 #include "MatrixEffectMovingObject.hpp"
@@ -23,7 +25,7 @@ void UnloadObject(CVectorObjectAnim *o, CHeap *heap);
 ////////////////////////////////////////////////////////////////////////////////
 
 CMatrixEffectMovingObject::CMatrixEffectMovingObject(const SMOProps &props, DWORD hitmask, CMatrixMapStatic *skip,
-                                                     FIRE_END_HANDLER handler, DWORD user)
+                                                     FIRE_END_HANDLER handler, uintptr_t user)
   : CMatrixEffect(), m_Props(props) {
     DTRACE();
 
@@ -44,10 +46,12 @@ CMatrixEffectMovingObject::CMatrixEffectMovingObject(const SMOProps &props, DWOR
         m_Props.common.bomb.pos = props.common.bomb.pos;
         m_Props.common.bomb.trajectory = props.common.bomb.trajectory;
     }
-    if (props.handler == MO_Gun_Takt || props.handler == MO_Gun_cannon_Takt) {
-        m_Props.common.gun.maxdist = props.common.gun.maxdist;
+    if (IsShell() || IsMissile() || IsBomb()) {
+        m_SkipWeaponOwner = skip && handler == CMatrixEffectWeapon::WeaponHit && user &&
+                            reinterpret_cast<CMatrixEffectWeapon *>(user)->GetOwner() == skip;
     }
-    if (props.handler == MO_Homing_Missile_Takt) {
+    if (IsShell()) m_Props.common.gun.maxdist = props.common.gun.maxdist;
+    if (IsMissile()) {
         // HomingMissiles: the shooter's target, its reference now the missile's.
         m_Props.common.hm.target = props.common.hm.target;
         m_Props.common.hm.reach = props.common.hm.reach;
@@ -55,6 +59,168 @@ CMatrixEffectMovingObject::CMatrixEffectMovingObject(const SMOProps &props, DWOR
 
     if (m_Props.handler)
         m_Props.handler(m_Mat, m_Props, 0);
+}
+
+CMatrixEffectMovingObject::CMatrixEffectMovingObject(const SMOProps &restored_flight)
+  : CMatrixEffect(), m_Props(restored_flight), m_SkipWeaponOwner(restored_flight.skip != nullptr) {
+    m_EffectType = EFFECT_MOVING_OBJECT;
+    // The usual constructor runs a collision check even at zero elapsed time.
+    auto direction = m_Props.velocity;
+    if (IsBomb()) {
+        const auto &arc = m_Props.common.bomb;
+        D3DXVECTOR3 ahead;
+        arc.trajectory->CalcPoint(ahead, arc.pos + 0.001f);
+        direction = ahead - m_Props.curpos;
+    }
+    const float speed = D3DXVec3Length(&direction);
+    direction = speed > 0 ? direction * (1.0f / speed) : D3DXVECTOR3(0, 1, 0);
+    VecToMatrixY(m_Mat, m_Props.curpos, direction);
+}
+
+bool CMatrixEffectMovingObject::IsShell() const {
+    return m_Props.handler == MO_Gun_Takt || m_Props.handler == MO_Gun_cannon_Takt;
+}
+
+bool CMatrixEffectMovingObject::IsMissile() const {
+    return m_Props.handler == MO_Homing_Missile_Takt;
+}
+
+bool CMatrixEffectMovingObject::IsBomb() const {
+    return m_Props.handler == MO_Bomb_Takt;
+}
+
+bool CMatrixEffectMovingObject::CaptureProjectile(BattleSnapshot::ShellProjectile &state) const {
+    if (!IsShell() || m_Props.endoflife || m_Props.endhandler != CMatrixEffectWeapon::WeaponHit ||
+        !m_Props.uservalue || m_Props.hitmask != TRACE_ALL || (m_Props.skip && !m_SkipWeaponOwner))
+        return false;
+    auto *weapon = reinterpret_cast<CMatrixEffectWeapon *>(m_Props.uservalue);
+    const auto type = weapon->GetWeaponType();
+    if (m_Props.handler == MO_Gun_cannon_Takt ? type != WEAPON_CANNON0 :
+        (type != WEAPON_GUN && type != WEAPON_CANNON1))
+        return false;
+    state = {{}, type, m_Props.side, m_Props.time, m_Props.common.gun.dist, m_Props.common.gun.maxdist,
+             0.0f, m_Props.startpos, m_Props.curpos, m_Props.velocity, m_Props.target};
+    if (!weapon->CaptureProjectileSource(m_SkipWeaponOwner, state.source)) return false;
+    if (state.source.weapon_slot < 0) state.retired_range = weapon->GetWeaponDist();
+    return true;
+}
+
+CMatrixEffectMovingObject *CMatrixEffectMovingObject::RestoreProjectile(const BattleSnapshot::ShellProjectile &state,
+                                                                        CMatrixEffectWeapon *weapon) {
+    SMOProps props;
+    props.handler = state.weapon == WEAPON_CANNON0 ? MO_Gun_cannon_Takt : MO_Gun_Takt;
+    props.startpos = state.start;
+    props.curpos = state.position;
+    props.velocity = state.velocity;
+    props.target = state.target;
+    props.time = state.time;
+    props.side = state.side;
+    props.common.gun.dist = state.distance;
+    props.common.gun.maxdist = state.max_distance;
+    return RestoreFlight(props, state.source, state.weapon, state.retired_range, OBJECT_PATH_GUN, weapon);
+}
+
+bool CMatrixEffectMovingObject::CaptureProjectile(BattleSnapshot::MissileProjectile &state) const {
+    if (!IsMissile() || m_Props.endoflife || m_Props.endhandler != CMatrixEffectWeapon::WeaponHit ||
+        !m_Props.uservalue || m_Props.hitmask != TRACE_ALL || (m_Props.skip && !m_SkipWeaponOwner))
+        return false;
+    auto *weapon = reinterpret_cast<CMatrixEffectWeapon *>(m_Props.uservalue);
+    const auto type = weapon->GetWeaponType();
+    if (type != WEAPON_HOMING_MISSILE && type != WEAPON_CANNON3) return false;
+    const auto &guidance = m_Props.common.hm;
+    const auto *target = guidance.target ? guidance.target->m_Object : nullptr;
+    if (target && target->GetSimId() <= 0) return false;
+    state = {{}, type, m_Props.side, target ? target->GetSimId() : 0, guidance.target ? int(guidance.target->m_Type) : 0,
+             guidance.burnt, m_Props.time, guidance.next_seek_time, guidance.reach,
+             0.0f, m_Props.startpos, m_Props.curpos, m_Props.velocity, m_Props.target};
+    if (!weapon->CaptureProjectileSource(m_SkipWeaponOwner, state.source)) return false;
+    if (state.source.weapon_slot < 0) state.retired_range = weapon->GetWeaponDist();
+    return true;
+}
+
+CMatrixEffectMovingObject *CMatrixEffectMovingObject::RestoreProjectile(const BattleSnapshot::MissileProjectile &state,
+        CMatrixEffectWeapon *weapon, CMatrixMapStatic *target) {
+    SMOProps props;
+    props.handler = MO_Homing_Missile_Takt;
+    props.startpos = state.start;
+    props.curpos = state.position;
+    props.velocity = state.velocity;
+    props.target = state.target;
+    props.time = state.time;
+    props.side = state.side;
+    props.common.hm.next_seek_time = state.seek_at;
+    props.common.hm.reach = state.reach;
+    props.common.hm.burnt = state.burnt;
+    return RestoreFlight(props, state.source, state.weapon, state.retired_range, OBJECT_PATH_ROCKET, weapon,
+                         target, state.target_kind);
+}
+
+bool CMatrixEffectMovingObject::CaptureProjectile(BattleSnapshot::BombProjectile &state) const {
+    if (!IsBomb() || m_Props.endoflife || m_Props.endhandler != CMatrixEffectWeapon::WeaponHit ||
+        !m_Props.uservalue || m_Props.hitmask != TRACE_ALL || (m_Props.skip && !m_SkipWeaponOwner))
+        return false;
+    auto *weapon = reinterpret_cast<CMatrixEffectWeapon *>(m_Props.uservalue);
+    const auto &arc = m_Props.common.bomb;
+    if (weapon->GetWeaponType() != WEAPON_BOMB || !arc.trajectory) return false;
+    state.side = m_Props.side;
+    state.time = m_Props.time;
+    state.progress = arc.pos;
+    state.speed = m_Props.velocity.x;
+    state.next_smoke = arc.next_fire_time;
+    state.position = m_Props.curpos;
+    state.points.fill(D3DXVECTOR3(0, 0, 0));
+    state.point_count = arc.trajectory->CopyInputPoints(state.points.data(), int(state.points.size()));
+    return state.point_count != 0 && weapon->CaptureProjectileSource(m_SkipWeaponOwner, state.source);
+}
+
+CMatrixEffectMovingObject *CMatrixEffectMovingObject::RestoreProjectile(const BattleSnapshot::BombProjectile &state,
+        CMatrixEffectWeapon *weapon) {
+    SMOProps props;
+    props.handler = MO_Bomb_Takt;
+    props.startpos = state.points.front();
+    props.curpos = state.position;
+    props.velocity.x = state.speed;
+    props.time = state.time;
+    props.side = state.side;
+    auto &arc = props.common.bomb;
+    arc.pos = state.progress;
+    arc.next_fire_time = state.next_smoke;
+    arc.trajectory = HNew(g_MatrixHeap) CTrajectory(g_MatrixHeap);
+    arc.trajectory->Init2(state.points.data(), state.point_count);
+    return RestoreFlight(props, state.source, WEAPON_BOMB, 0, OBJECT_PATH_MINA, weapon);
+}
+
+CMatrixEffectMovingObject *CMatrixEffectMovingObject::RestoreFlight(SMOProps &props,
+        const BattleSnapshot::ProjectileSource &source, EWeapon type, float retired_range, const wchar_t *model,
+        CMatrixEffectWeapon *weapon, CMatrixMapStatic *target, int target_kind) {
+    const auto release = [](CMatrixEffectWeapon *w) { w->Release(); };
+    std::unique_ptr<CMatrixEffectWeapon, decltype(release)> retired(nullptr, release);
+    if (!weapon) {
+        retired.reset(CMatrixEffectWeapon::CreateRetiredProjectileWeapon(source, type, props.startpos, retired_range));
+        weapon = retired.get();
+    }
+    props.hitmask = TRACE_ALL;
+    props.endhandler = CMatrixEffectWeapon::WeaponHit;
+    props.uservalue = reinterpret_cast<uintptr_t>(weapon);
+    props.skip = source.skip_owner ? weapon->GetOwner() : nullptr;
+    props.object = LoadObject(model, m_Heap);
+    if (props.handler == MO_Homing_Missile_Takt || props.handler == MO_Bomb_Takt) {
+        props.shleif = (SEffectHandler *)HAlloc(sizeof(SEffectHandler), m_Heap);
+        props.shleif->effect = nullptr;
+        CreateShleif(props.shleif);
+    }
+    if (props.handler == MO_Homing_Missile_Takt) {
+        if (target) props.common.hm.target = target->GetCore(DEBUG_CALL_INFO);
+        else if (target_kind) {
+            // Until the next seek the original guidance still sees a retired target's type.
+            props.common.hm.target = SObjectCore::Create(nullptr);
+            props.common.hm.target->m_Type = static_cast<EObjectType>(target_kind);
+            props.common.hm.target->m_GeoCenter = props.target;
+        }
+    }
+    auto *effect = HNew(m_Heap) CMatrixEffectMovingObject(props);
+    weapon->RetainProjectile();
+    return g_MatrixMap->AddEffect(effect) ? effect : nullptr;
 }
 
 CMatrixEffectMovingObject::~CMatrixEffectMovingObject() {
@@ -120,6 +286,8 @@ void CMatrixEffectMovingObject::Takt(float step) {
     DTRACE();
     m_Props.object->Takt(Float2Int(step));
     m_Props.time += step;
+    if (m_SkipWeaponOwner && m_Props.endhandler)
+        m_Props.skip = reinterpret_cast<CMatrixEffectWeapon *>(m_Props.uservalue)->GetOwner();
     m_Props.handler(m_Mat, m_Props, step);
     if (m_Props.endoflife) {
         UnloadObject(m_Props.object, m_Heap);

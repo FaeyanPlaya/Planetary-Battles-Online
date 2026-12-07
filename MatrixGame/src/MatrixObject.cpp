@@ -7,6 +7,8 @@
 #include <algorithm>
 
 #include "MatrixObject.hpp"
+#include "BattleSnapshotWorld.hpp"
+#include "Commands.hpp"
 #include "MatrixObjectBuilding.hpp"
 #include "MatrixShadowManager.hpp"
 #include "ShadowStencil.hpp"
@@ -905,6 +907,9 @@ void CMatrixMapObject::Init(int ids) {
         UnloadObject(m_Graph, g_MatrixHeap);
         m_Graph = NULL;
     }
+    m_RuinKind = -1;
+    m_RuinAngle = 0;
+    m_RuinOverlay = false;
     if (m_ShadowStencil) {
         HDelete(CVOShadowStencil, m_ShadowStencil, g_MatrixHeap);
         m_ShadowStencil = NULL;
@@ -1026,6 +1031,151 @@ void CMatrixMapObject::Init(int ids) {
     }
 }
 
+std::optional<BattleSnapshot::MapPropState> CMatrixMapObject::CaptureSnapshotState() const {
+    using namespace BattleSnapshot;
+    if (IsDIP() || !m_Graph) return std::nullopt;
+    MapPropState state{};
+    state.uid = m_UID;
+    state.model = m_Type;
+    state.behavior = m_BehFlag;
+    state.ruin_kind = m_RuinKind;
+    state.ruin_angle = m_RuinAngle;
+    state.ruin_overlay = m_RuinOverlay;
+    state.flags = m_ObjectState & map_prop_flags;
+    state.position = {GetMatrix()._41, GetMatrix()._42, GetMatrix()._43};
+    state.angles = {m_AngleX, m_AngleY, m_AngleZ};
+    state.scale = m_Scale;
+    state.ablaze_ms = GetAblazeTTL();
+    switch (m_BehFlag) {
+    case BEHF_BURN:
+        state.next_effect = m_NextTime;
+        state.burn_time = m_BurnTimeTotal;
+        state.burn_opacity = m_BurnSkinVis;
+        break;
+    case BEHF_TERRON:
+        if (state.flags & OBJECT_STATE_TERRON_EXPL) {
+            state.next_effect = m_NextExplosionTime;
+            state.next_sound = m_NextExplosionTimeSound;
+        }
+        [[fallthrough]];
+    case BEHF_BREAK:
+    case BEHF_ANIM:
+        state.health = m_BreakHitPoint;
+        state.max_health = m_BreakHitPointMax;
+        if (m_BehFlag == BEHF_ANIM) state.animation_state = m_AnimState;
+        break;
+    case BEHF_SPAWNER:
+        if (m_SpawnRobotCore) {
+            const auto *robot = m_SpawnRobotCore->m_Object;
+            if (robot && (!robot->IsRobot() || robot->GetSimId() <= 0)) return std::nullopt;
+            state.spawned_robot = robot ? robot->GetSimId() : -1;
+        }
+        [[fallthrough]];
+    case BEHF_SENS:
+        state.nearby_state = m_PrevStateRobotsInRadius;
+        state.seek_radius = m_SensRadius;
+        break;
+    case BEHF_PORTRET:
+        state.photo = m_Photo;
+        state.photo_time = m_PhotoTime;
+        break;
+    default: break;
+    }
+    const auto playback = m_Graph->GetState();
+    state.time = playback.time;
+    state.time_next = playback.time_next;
+    state.frame = playback.frame;
+    state.model_frame = playback.vo_frame;
+    state.animation = playback.anim;
+    state.looped = playback.anim_looped;
+    return valid_map_prop(state) ? std::optional(state) : std::nullopt;
+}
+
+bool CMatrixMapObject::MatchesSnapshotPlacement(const BattleSnapshot::MapPropState &prop) const {
+    const auto &m = GetMatrix();
+    return (prop.uid == -1 || (m_UID == prop.uid && m_Type == prop.model)) &&
+           prop.ruin_kind == m_RuinKind && prop.ruin_angle == m_RuinAngle && prop.ruin_overlay == m_RuinOverlay &&
+           D3DXVECTOR3(m._41, m._42, m._43) == prop.position &&
+           D3DXVECTOR3(m_AngleX, m_AngleY, m_AngleZ) == prop.angles && m_Scale == prop.scale;
+}
+
+bool CMatrixMapObject::PrepareSnapshotModel(const BattleSnapshot::MapPropState &prop) {
+    if (!BattleSnapshot::valid_map_prop(prop) || !MatchesSnapshotPlacement(prop)) return false;
+    if (m_Type != prop.model) {
+        const int model_count = g_MatrixMap->IdsGetCount() - 1;
+        if (m_Type < 0 || m_Type >= model_count || prop.model < 0 || prop.model >= model_count) return false;
+        // Only follow model replacements declared by this map's object catalog.
+        int model = m_Type;
+        for (int i = 0; i < model_count && model != prop.model; ++i) {
+            auto behavior = g_MatrixMap->IdsGet(model).GetStrPar(OTP_BEHAVIOUR, L"*");
+            if (!behavior.empty() && behavior[0] == '+') behavior.erase(0, 1);
+            if (!utils::starts_with(behavior, L"Break") &&
+                !(utils::starts_with(behavior, L"Burn") && behavior.GetStrPar(2, L",") == L"Type"))
+                return false;
+            model = behavior.GetStrPar(1, L",").GetInt();
+            if (model < 0 || model >= model_count) return false;
+        }
+        if (model != prop.model) return false;
+        Init(model);
+    }
+    if (m_BehFlag != prop.behavior) {
+        if (prop.behavior != BEHF_STATIC || !(prop.flags & OBJECT_STATE_BURNED)) return false;
+        m_BehFlag = BEHF_STATIC;
+    }
+    RNeed(MR_Graph | MR_Matrix);
+    return m_Graph != nullptr;
+}
+
+bool CMatrixMapObject::RestoreSnapshotState(const BattleSnapshot::MapPropState &prop) {
+    using namespace BattleSnapshot;
+    if (!valid_map_prop(prop) || m_Type != prop.model || m_BehFlag != prop.behavior || !m_Graph) return false;
+    auto *model = m_Graph->VO();
+    if (prop.animation >= model->GetAnimCount() || prop.frame >= model->GetAnimFramesCount(prop.animation) ||
+        prop.model_frame != model->GetAnimFrameIndex(prop.animation, prop.frame))
+        return false;
+    auto *spawned = prop.spawned_robot > 0 ? Commands::find(prop.spawned_robot) : nullptr;
+    if (prop.spawned_robot > 0 && (!spawned || !spawned->IsRobot())) return false;
+    m_UID = prop.uid;
+    m_ObjectState = (m_ObjectState & ~map_prop_flags) | prop.flags;
+    SetAblazeTTL(prop.ablaze_ms);
+    switch (m_BehFlag) {
+    case BEHF_BURN:
+        m_NextTime = prop.next_effect;
+        m_BurnTimeTotal = prop.burn_time;
+        m_BurnSkinVis = prop.burn_opacity;
+        break;
+    case BEHF_TERRON:
+        m_NextExplosionTime = prop.next_effect;
+        m_NextExplosionTimeSound = prop.next_sound;
+        [[fallthrough]];
+    case BEHF_BREAK:
+    case BEHF_ANIM:
+        m_BreakHitPoint = prop.health;
+        m_BreakHitPointMax = prop.max_health;
+        if (m_BehFlag == BEHF_ANIM) m_AnimState = prop.animation_state;
+        break;
+    case BEHF_SPAWNER: {
+        auto *core = spawned ? spawned->GetCore(DEBUG_CALL_INFO) :
+            prop.spawned_robot == -1 ? SObjectCore::Create(nullptr) : nullptr;
+        if (m_SpawnRobotCore) m_SpawnRobotCore->Release();
+        m_SpawnRobotCore = core;
+        [[fallthrough]];
+    }
+    case BEHF_SENS:
+        m_PrevStateRobotsInRadius = prop.nearby_state;
+        m_SensRadius = prop.seek_radius;
+        break;
+    case BEHF_PORTRET:
+        m_Photo = prop.photo;
+        m_PhotoTime = prop.photo_time;
+        break;
+    default: break;
+    }
+    m_Graph->SetState({prop.time, prop.time_next, prop.frame, prop.model_frame, prop.animation, prop.looped});
+    RChange(MR_ShadowStencil | MR_ShadowProjTex);
+    return true;
+}
+
 void CMatrixMapObject::OnLoad(void) {
     DTRACE();
 
@@ -1034,13 +1184,10 @@ void CMatrixMapObject::OnLoad(void) {
     }
 }
 
-// void CMatrixMapObject::InitAsBaseRuins(CMatrixBuilding *b, const std::wstring &namev, const std::wstring &namet, bool shadow)
-void CMatrixMapObject::InitAsBaseRuins(const D3DXVECTOR2 &pos, int angle, const std::wstring &namev, const std::wstring &namet,
-                                       bool shadow) {
-    // m_Core->m_Matrix._41 = b->m_Pos.x;
-    // m_Core->m_Matrix._42 = b->m_Pos.y;
-    // m_Core->m_Matrix._43 = g_MatrixMap->GetZ(b->m_Pos.x, b->m_Pos.y);
-    // m_AngleZ = b->m_Angle * GRAD2RAD(90);
+void CMatrixMapObject::InitAsBaseRuins(const D3DXVECTOR2 &pos, int angle, int kind, bool overlay) {
+    const auto model = std::wstring(OBJECT_PATH_BUILDINGS_RUINS) + L"b" + std::to_wstring(kind);
+    const auto geometry = model + (overlay ? L"p.vo" : L".vo");
+    const auto texture = model + (overlay ? L"?Trans" : L"");
 
     m_Core->m_Matrix._41 = pos.x;
     m_Core->m_Matrix._42 = pos.y;
@@ -1053,15 +1200,18 @@ void CMatrixMapObject::InitAsBaseRuins(const D3DXVECTOR2 &pos, int angle, const 
     m_Scale = 1.0f;
     RESETFLAG(m_ObjectState, OBJECT_STATE_NORMALIZENORMALS);
 
-    m_ShadowType = shadow ? SHADOW_PROJ_DYNAMIC : SHADOW_OFF;
+    m_ShadowType = overlay ? SHADOW_OFF : SHADOW_PROJ_DYNAMIC;
 
     m_TexBias = g_MatrixMap->m_BiasBuildings;
 
     m_Type = -1;
+    m_RuinKind = kind;
+    m_RuinAngle = angle;
+    m_RuinOverlay = overlay;
 
     m_RChange &= ~MR_Graph;
 
-    m_Graph = LoadObject(namev.c_str(), g_MatrixHeap, false, namet.c_str());
+    m_Graph = LoadObject(geometry.c_str(), g_MatrixHeap, false, texture.c_str());
     m_Graph->FirstFrame();
 
     RNeed(MR_Matrix);

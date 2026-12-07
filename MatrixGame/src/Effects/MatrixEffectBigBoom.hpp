@@ -5,6 +5,8 @@
 
 #pragma once
 
+namespace BattleSnapshot { struct BlastProjectile; }
+
 // big boom
 
 #define BB_FVF (D3DFVF_XYZ | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0))
@@ -32,12 +34,13 @@ protected:
 
     float _m_TTL;
 
-    DWORD m_User;
+    uintptr_t m_User;
     FIRE_END_HANDLER m_Handler;
     DWORD m_hitmask;
     CMatrixMapStatic *m_skip;
 
     SEffectHandler m_Light;
+    DWORD m_LightColor;
 
     D3DXMATRIX m_Mat;
     D3DXMATRIX m_TMat;
@@ -48,8 +51,10 @@ protected:
     static int m_VB_ref;
 
     CMatrixEffectBigBoom(const D3DXVECTOR3 &pos, float radius, float ttl, DWORD hitmask, CMatrixMapStatic *skip,
-                         DWORD user, FIRE_END_HANDLER handler, DWORD light);
+                         uintptr_t user, FIRE_END_HANDLER handler, DWORD light,
+                         const BattleSnapshot::BlastProjectile *restored = nullptr);
     virtual ~CMatrixEffectBigBoom();
+    void UpdateVisuals(float progress);
 
     static bool PrepareDX(void);
     static void StaticInit(void) {
@@ -72,6 +77,9 @@ public:
     static bool BoomEnumNaklon(const D3DXVECTOR3 &center, CMatrixMapStatic *ms, uintptr_t user);
 
     const D3DXVECTOR3 &GetPos(void) const { return *(D3DXVECTOR3 *)&m_Mat._41; }
+    bool CaptureProjectile(BattleSnapshot::BlastProjectile &state) const;
+    static CMatrixEffectBigBoom *RestoreProjectile(const BattleSnapshot::BlastProjectile &state,
+                                                   CMatrixMapStatic *owner);
 
     virtual void BeforeDraw(void);
     virtual void Draw(void) const override;

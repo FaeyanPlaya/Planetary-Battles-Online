@@ -302,11 +302,11 @@ std::string brief(std::string_view text) {
 
 std::string hello_line(BattleChoice::Bonus bonus, const std::string &data, const std::string &build,
                        const std::wstring &name, const std::string &rejoin, const std::vector<ModRef> &personal,
-                       const std::string &password) {
-    return std::format("hello pbo {} bonus={} data={} build={} name={}{}{}{}", protocol_version, BattleRules::bonus_name(bonus),
+                       const std::string &password, bool replay_only) {
+    return std::format("hello pbo {} bonus={} data={} build={} name={}{}{}{}{}", protocol_version, BattleRules::bonus_name(bonus),
                        data, build, encode_name(name), rejoin.empty() ? std::string() : " rejoin=" + rejoin,
                        personal.empty() ? std::string() : " personal=" + mods_text(personal, ';'),
-                       password.empty() ? std::string() : " password=" + password);
+                       password.empty() ? std::string() : " password=" + password, replay_only ? " replay=1" : "");
 }
 
 std::string password_hash(const std::wstring &password) {
@@ -337,6 +337,7 @@ std::optional<Hello> parse_hello(std::string_view line) {
         else if (pair.starts_with("name=")) hello.name = decode_name(pair.substr(5));
         else if (pair.starts_with("rejoin=")) hello.rejoin = pair.substr(7, 64);
         else if (pair.starts_with("password=")) hello.password = pair.substr(9, 64);
+        else if (pair == "replay=1") hello.replay_only = true;
         else if (pair.starts_with("personal=")) {
             if (auto mods = parse_mods(pair.substr(9), ';')) hello.personal = std::move(*mods);
         }

@@ -48,7 +48,7 @@ Shown g;
 bool same(const Window &a, const Window &b) {
     if (a.drop_in_ms / 1000 != b.drop_in_ms / 1000 || a.can_remove != b.can_remove || a.dropped != b.dropped ||
         a.host_gone != b.host_gone || a.relay != b.relay || a.host_back != b.host_back || a.dropped_ai != b.dropped_ai ||
-        a.others != b.others || a.catching_up != b.catching_up ||
+        a.others != b.others || a.catching_up != b.catching_up || a.returning != b.returning ||
         a.people.size() != b.people.size())
         return false;
     for (std::size_t i = 0; i < a.people.size(); ++i) {
@@ -110,6 +110,10 @@ Templates compose(const Window &window, bool ru, int hover,
     if (window.catching_up >= 0) {
         title = text(ru, L"Back to the battle", L"Возвращение в бой");
         lines.push_back(std::format(L"{}{}%", text(ru, L"Catching up with the battle: ", L"Догоняем бой: "), window.catching_up));
+    }
+    else if (!window.returning.empty()) {
+        title = text(ru, L"Battle paused", L"Бой на паузе");
+        lines.push_back(window.returning + text(ru, L" is coming back", L" возвращается в бой"));
     }
     else if (window.host_gone) {
         title = text(ru, L"The host is not answering", L"Хост не отвечает");
@@ -212,7 +216,8 @@ void hide() {
 }
 
 bool shown() {
-    return g.frame != nullptr || !g.window.people.empty() || g.window.dropped || g.window.host_gone || g.window.catching_up >= 0;
+    return g.frame != nullptr || !g.window.people.empty() || g.window.dropped || g.window.host_gone ||
+           g.window.catching_up >= 0 || !g.window.returning.empty();
 }
 
 int button_at(int x, int y) {

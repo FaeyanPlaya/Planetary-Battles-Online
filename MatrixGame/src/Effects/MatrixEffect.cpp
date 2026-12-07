@@ -116,9 +116,12 @@ static const SBillboardID2Texname bb2tn[] = {{BBT_SMOKE, BB_TEXTURE_NAME_SMOKE},
 //////////////////////////////
 
 CEffectSpawner::CEffectSpawner(int minperiod, int maxperiod, int ttl, SpawnEffectProps *props)
-  : CMain(), m_MIN_period(minperiod), m_MAX_period(maxperiod),
-    m_NextTime(Double2Int(g_MatrixMap->GetTime() + (RND(minperiod, maxperiod)))), m_Under(TRACE_STOP_NONE),
-    m_TTL((ttl > 1) ? (g_MatrixMap->GetTime() + ttl) : 0) {
+  : CEffectSpawner(minperiod, maxperiod, Double2Int(g_MatrixMap->GetTime() + RND(minperiod, maxperiod)),
+                   ttl > 1 ? g_MatrixMap->GetTime() + ttl : 0, TRACE_STOP_NONE, props) {}
+
+CEffectSpawner::CEffectSpawner(int minperiod, int maxperiod, int next, int expires, CMatrixMapStatic *under,
+                               const SpawnEffectProps *props)
+  : CMain(), m_NextTime(next), m_TTL(expires), m_MIN_period(minperiod), m_MAX_period(maxperiod), m_Under(under) {
     m_Props = (SpawnEffectProps *)HAlloc(props->m_Size, CMatrixEffect::m_Heap);
     memcpy(m_Props, props, props->m_Size);
 }
@@ -733,7 +736,7 @@ void CMatrixEffect::CreateBuoy(SEffectHandler *eh, const D3DXVECTOR3 &pos, EBuoy
 
 CMatrixEffect *CMatrixEffect::CreateSelection(const D3DXVECTOR3 &pos, float r, DWORD color) {
     DTRACE();
-
+    random::CosmeticScope cosmetic;
     CMatrixEffectSelection *e = HNew(m_Heap) CMatrixEffectSelection(pos, r, color);
     return e;
 }

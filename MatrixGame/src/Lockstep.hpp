@@ -60,6 +60,9 @@ public:
     static Session client(const Config &config, int side, int host_side);
     // A client coming back to a battle under way: it steps through the host's history first.
     static Session rejoining(const Config &config, int side, int host_side);
+    // Install the whole-turn archive for a restored simulation at the active return check.
+    // The archived commands have already affected that world and must not be scheduled again.
+    bool install_snapshot_history(int turn, int time, std::vector<std::string> lines);
     // The host started again after it went: the battle's turns come from the clients that held it (member), and it
     // holds until rebuilt.
     static Session rebuilding(const Config &config, int side, std::vector<int> client_sides);
@@ -81,7 +84,7 @@ public:
     void kick(int peer);
     bool peer_kicked(int peer) const { return peer >= 0 && peer < int(m_Peers.size()) && m_Peers[peer].kicked; }
     // This peer has loaded the battle.
-    void ready();
+    void ready(bool request_snapshot = false);
     // World hash after game time `time`, compared with the other peers' hashes for that time.
     void hashed(int time, std::uint64_t hash);
 
@@ -168,7 +171,19 @@ public:
     bool can_rejoin(int peer) const;
     // Host: the peer is back on a new connection: it gets the battle's turns so far, then the live ones; the
     // battle does not wait for it until it has caught up.
-    void rejoin(int peer);
+    void rejoin(int peer, int known = -1);
+    // An authenticated return may stop publication of whole turns. Everyone drains the same last turn.
+    bool pause_for_return(int peer);
+    void release_return_pause();
+    void expire_return_pause();
+    int returning_peer() const { return m_ReturnPeer; }
+    int return_boundary() const { return m_ReturnTime; }
+    int returning_side() const { return m_Host || m_Peers[0].live ? m_ReturnSide : 0; }
+    bool return_hash_due(int now) const;
+    void return_hashed(int now, std::uint64_t hash);
+    bool waiting_for_return_verdict() const { return !m_Host && m_ReturnTime >= 0 && m_CaughtSent; }
+    // Keep the local simulation and the host's whole turns already received. Unconfirmed orders expire.
+    bool resume();
     // Client: still replaying the host's history (until joined).
     bool catching_up() const { return m_Catching; }
     // Client: the last turn of the host's history, -1 until it came; how far this client has got.
@@ -222,9 +237,12 @@ private:
     void aggregate();
     void try_start();
     void compare(int time);
+    void reset_host_link(int side);
     void schedule_whole_turn(int turn, std::vector<Commands::Command> commands);
     // The whole turns after `known`, then history <last>.
     void send_history(int peer, int known);
+    void join_returning(int peer);
+    void verify_return();
     std::size_t history_after(int known) const;  // m_History's index of the first line after turn `known`
     void tell_hold();
     // The Surrender of a side whose person is gone: param 1 left (said bye), 2 lost the connection, 3
@@ -258,6 +276,12 @@ private:
     bool m_RelayHolds = false;  // member: the relay holds the battle (until its holds 0)
     bool m_Catching = false;             // client: replaying the history, not yet joined
     bool m_CaughtSent = false;
+    bool m_ReturnRejected = false;    // this local simulation failed the checkpoint
+    int m_ReturnPeer = -1;  // host: peer for whom this pause was reserved (including loading)
+    int m_ReturnSide = 0;   // players: side whose return holds the battle
+    int m_ReturnTime = -1;  // host and returning peer: last step before the first unpublished turn
+    std::optional<std::uint64_t> m_ReturnHash;
+    std::optional<std::uint64_t> m_ReturnReadyHash;
     int m_HistoryTurn = -1;
     int m_Now = 0;  // the game time of the last step
     std::vector<std::pair<int, std::string>> m_Chat;

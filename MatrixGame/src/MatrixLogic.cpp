@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixLogic.hpp"
+#include "BattleSnapshotWorld.hpp"
 #include "MatrixObject.hpp"
 #include "MatrixObjectBuilding.hpp"
 #include "MatrixRobot.hpp"
@@ -3217,6 +3218,99 @@ void CMatrixMapLogic::Takt(int step) {
             }
         }
     }
+}
+
+BattleSnapshot::MapClock CMatrixMapLogic::CaptureClock() const {
+    BattleSnapshot::MapClock clock{m_Time, m_TaktNext, m_GatherInfoLast, m_PrevTimeCheckStatus,
+                                   m_BeforeWinCount, m_Flags & BattleSnapshot::map_simulation_flags,
+                                   m_AbsentSides, m_HumanSides, {}, {}};
+    std::copy_n(m_MaintenanceTime, clock.maintenance.size(), clock.maintenance.begin());
+    clock.under_fire.reserve(m_RN.m_PlaceCnt);
+    for (int i = 0; i < m_RN.m_PlaceCnt; ++i) clock.under_fire.push_back(m_RN.m_Place[i].m_Underfire);
+    return clock;
+}
+
+std::vector<BattleSnapshot::SideEconomy> CMatrixMapLogic::CaptureSideEconomy() const {
+    std::vector<BattleSnapshot::SideEconomy> result;
+    result.reserve(m_SideCnt);
+    for (const auto &side : std::span(m_Side, m_SideCnt)) {
+        BattleSnapshot::SideEconomy state{side.m_Id, side.m_SideStatus, side.m_RobotsCnt, side.m_BaseResForce,
+                                         side.m_TimeLastBomb, side.m_WaitResForBuildRobot, side.m_BuildRobotLast,
+                                         side.m_BuildRobotLast2, side.m_BuildRobotLast3, {}, {}};
+        std::copy_n(side.m_Resources, state.resources.size(), state.resources.begin());
+        std::copy_n(side.m_Statistic, state.statistics.size(), state.statistics.begin());
+        for (int i = 0; i <= Commands::max_pilot; ++i) {
+            const auto &pilot = side.m_Pilots[i];
+            auto *object = pilot.object;
+            if (!object) continue;
+            const int id = object->DrivingSide() == &side && object->Pilot() == i ? object->GetSimId() : 0;
+            state.pilots.push_back({i, id, pilot.keys, pilot.aim_time, pilot.aim, pilot.aim_rate,
+                                    object->IsRobot() ? object->AsRobot()->GetMaxSpeed() : 0.0f});
+        }
+        result.push_back(std::move(state));
+    }
+    return result;
+}
+
+bool CMatrixMapLogic::RestoreClockAndEconomy(const BattleSnapshot::MapClock &clock,
+                                             std::span<const BattleSnapshot::SideEconomy> sides) {
+    using namespace BattleSnapshot;
+    if (m_NextLogicObject || m_EffectsInTakt || sides.size() != static_cast<std::size_t>(m_SideCnt) ||
+        !valid_map_clock(clock) || !valid_side_economy(sides) || clock.under_fire.size() != std::size_t(m_RN.m_PlaceCnt))
+        return false;
+    for (std::size_t i = 0; i < sides.size(); ++i) {
+        const auto &state = sides[i];
+        if (state.side != m_Side[i].m_Id || state.last_bomb_time > clock.time_ms ||
+            state.waiting_design >= SSpecialBot::m_AIRobotTypeCnt)
+            return false;
+        for (const auto &pilot : state.pilots) {
+            auto *object = Commands::find(pilot.object);
+            if (!object || object->GetSide() != state.side || pilot.aim_time > clock.time_ms ||
+                (!object->IsLiveRobot() && !object->IsLiveCannon()) ||
+                (object->IsCannon() && pilot.robot_max_speed != 0)) return false;
+        }
+    }
+
+    m_Time = clock.time_ms;
+    m_TaktNext = clock.next_side_tick;
+    m_GatherInfoLast = clock.last_gather;
+    m_PrevTimeCheckStatus = clock.status_check;
+    m_BeforeWinCount = clock.remaining_objectives;
+    m_Flags = (m_Flags & ~map_simulation_flags) | clock.flags;
+    m_AbsentSides = clock.absent_sides;
+    // The roster already contains the groups assigned by the host. A temporary controller
+    // change here would regroup those restored robots a second time.
+    m_HumanSides = clock.human_sides;
+    for (int i = 0; i < m_RN.m_PlaceCnt; ++i) m_RN.m_Place[i].m_Underfire = clock.under_fire[i];
+    std::copy(clock.maintenance.begin(), clock.maintenance.end(), m_MaintenanceTime);
+    for (auto &side : std::span(m_Side, m_SideCnt)) {
+        for (auto &pilot : side.m_Pilots)
+            if (pilot.object) pilot.object->SetPilot(nullptr, -1);
+        side.m_Pilots = {};
+        side.m_Arcaded = nullptr;
+    }
+    for (std::size_t i = 0; i < sides.size(); ++i) {
+        auto &side = m_Side[i];
+        const auto &state = sides[i];
+        side.m_SideStatus = static_cast<ESideStatus>(state.status);
+        side.m_RobotsCnt = state.robots;
+        side.m_BaseResForce = state.income_multiplier;
+        side.m_TimeLastBomb = state.last_bomb_time;
+        side.m_WaitResForBuildRobot = state.waiting_design;
+        side.m_BuildRobotLast = state.last_design;
+        side.m_BuildRobotLast2 = state.previous_design;
+        side.m_BuildRobotLast3 = state.third_design;
+        std::copy(state.resources.begin(), state.resources.end(), side.m_Resources);
+        std::copy(state.statistics.begin(), state.statistics.end(), side.m_Statistic);
+        for (const auto &pilot : state.pilots) {
+            auto *object = Commands::find(pilot.object);
+            side.m_Pilots[pilot.pilot] = {object, pilot.keys, pilot.aim, pilot.aim_rate, pilot.aim_time};
+            object->SetPilot(&side, pilot.pilot);
+            if (object->IsRobot()) object->AsRobot()->SetMaxSpeed(pilot.robot_max_speed);
+            if (side.IsLocalPilot(pilot.pilot)) side.m_Arcaded = object;
+        }
+    }
+    return true;
 }
 
 SMatrixPathObj *CMatrixMapLogic::ObjAdd() {

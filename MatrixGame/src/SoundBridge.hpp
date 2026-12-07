@@ -7,6 +7,8 @@
 
 namespace SoundBridge {
 bool available();
+// Replay does not need to create voices or decode battle music.
+void set_replay_silent(bool silent);
 // Creates the standalone device when any audio package is present, with battle music when tracks exist.
 void initialize_standalone(bool resources_available);
 // Installs a service that recover cannot recreate; a device error releases it.

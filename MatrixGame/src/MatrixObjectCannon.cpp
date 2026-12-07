@@ -4,10 +4,14 @@
 // Refer to the LICENSE file included
 
 #include <algorithm>
+#include <memory>
 
 #include "MatrixMap.hpp"
 #include "MatrixShadowManager.hpp"
 #include "MatrixObjectCannon.hpp"
+#include "BattleSnapshotWorld.hpp"
+#include "BattleSnapshotCombat.hpp"
+#include "BattleSnapshotWreck.hpp"
 #include "DelayedDamage.hpp"
 #include "MatrixRobot.hpp"
 #include "MatrixObjectBuilding.hpp"
@@ -128,6 +132,252 @@ CMatrixCannon::~CMatrixCannon() {
     if (m_OrderCore) {
         m_OrderCore->Release();
     }
+}
+
+std::optional<BattleSnapshot::QueuedCannon> CMatrixCannon::CaptureQueuedCannon() const {
+    using namespace BattleSnapshot;
+    if (m_CurrState != CANNON_UNDER_CONSTRUCTION || !IsInvulnerable() || m_TargetCore || m_OrderCore ||
+        m_OrderAtPoint || m_Dismantled || IsAblaze() || IsShorted())
+        return std::nullopt;
+    const QueuedCannon state{m_Num, m_Side, m_Place, m_FireNextThinkTime, m_Pos, m_Angle, m_AddH,
+                             m_HitPoint, m_HitPointMax};
+    if (!valid_queued_cannon(state)) return std::nullopt;
+    return state;
+}
+
+namespace {
+
+CMatrixSideUnit *find_cannon_side(int id) {
+    for (auto &side : std::span(g_MatrixMap->m_Side, g_MatrixMap->m_SideCnt))
+        if (side.m_Id == id) return &side;
+    return nullptr;
+}
+
+CMatrixCannon *recreate_cannon_model(int model, int side, int place, const D3DXVECTOR2 &position,
+                                    float angle, float height, ECannonState state) {
+    if (!g_MatrixMap || position.x < 0 || position.y < 0 ||
+        position.x >= g_MatrixMap->m_Size.x * GLOBAL_SCALE || position.y >= g_MatrixMap->m_Size.y * GLOBAL_SCALE ||
+        place >= g_MatrixMap->m_RN.m_PlaceCnt || (side && !find_cannon_side(side)))
+        return nullptr;
+    auto *cannon = HNew(g_MatrixHeap) CMatrixCannon;
+    cannon->m_CurrState = state;
+    if (state == CANNON_UNDER_CONSTRUCTION) cannon->SetInvulnerability();
+    cannon->m_Pos = position;
+    cannon->m_Place = place;
+    cannon->m_Angle = angle;
+    cannon->m_AddH = height;
+    cannon->SetSide(side);
+    cannon->UnitInit(model);
+    cannon->RNeed(MR_Graph | MR_Matrix);
+    return cannon;
+}
+
+} // namespace
+
+CMatrixCannon *CMatrixCannon::RecreateQueuedCannon(const BattleSnapshot::QueuedCannon &state) {
+    if (!BattleSnapshot::valid_queued_cannon(state)) return nullptr;
+    auto *cannon = recreate_cannon_model(state.model, state.side, state.place, state.position, state.angle,
+                                        state.height_offset, CANNON_UNDER_CONSTRUCTION);
+    if (!cannon) return nullptr;
+    cannon->InitMaxHitpoint(state.max_hit_points);
+    cannon->SetHitPoint(state.hit_points);
+    cannon->m_FireNextThinkTime = state.next_think;
+    return cannon;
+}
+
+std::optional<BattleSnapshot::CannonWreck> CMatrixCannon::CaptureWreck() const {
+    using namespace BattleSnapshot;
+    if (m_CurrState != CANNON_DIP || m_UnitCnt <= 0 || m_UnitCnt > MR_MAXCANNONUNIT ||
+        (m_ParentBuilding && (!m_ParentBuilding->InLT() || m_ParentBuilding->GetSimId() <= 0)))
+        return std::nullopt;
+    CannonWreck state{m_Num, m_Side, m_Place, int(m_Dismantled), m_Pos, m_Angle, m_AddH,
+        {m_ParentBuilding ? m_ParentBuilding->GetSimId() : 0, 0, m_ObjectState & wreck_flags,
+         GetAblazeTTL(), GetShortedTTL(), m_HitPoint, m_HitPointMax, GetRadius(), GetGeoCenter(), m_Core->m_Matrix, {}}};
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Unit[i];
+        if (!unit.m_Graph) return std::nullopt;
+        auto fragment = capture_fragment(*unit.m_Graph, unit.m_Matrix, unit.u1.s2.m_TTL);
+        if (!m_Dismantled && fragment.ttl > 0) {
+            fragment.position = unit.u1.s2.m_Pos;
+            fragment.velocity = unit.u1.s2.m_Velocity;
+            fragment.rotation = D3DXVECTOR3(unit.u1.s2.m_dp, unit.u1.s2.m_dr, unit.u1.s2.m_dy);
+        }
+        state.wreck.fragments.push_back(fragment);
+    }
+    if (!valid_cannon_wreck(state)) return std::nullopt;
+    return state;
+}
+
+CMatrixCannon *CMatrixCannon::RecreateWreck(const BattleSnapshot::CannonWreck &state) {
+    using namespace BattleSnapshot;
+    if (!valid_cannon_wreck(state)) return nullptr;
+    const auto &wreck = state.wreck;
+    const auto destroy = [](CMatrixCannon *cannon) { HDelete(CMatrixCannon, cannon, g_MatrixHeap); };
+    std::unique_ptr<CMatrixCannon, decltype(destroy)> cannon(
+        recreate_cannon_model(state.model, state.side, state.place, state.position, state.angle, state.height_offset,
+                              CANNON_IDLE), destroy);
+    if (!cannon || cannon->m_UnitCnt != int(wreck.fragments.size())) return nullptr;
+    for (int i = 0; i < cannon->m_UnitCnt; ++i) {
+        auto *graph = cannon->m_Unit[i].m_Graph;
+        if (!graph || !valid_fragment_model(wreck.fragments[i], *graph)) return nullptr;
+    }
+    if (!D3DXMatrixInverse(&cannon->m_Core->m_IMatrix, nullptr, &wreck.matrix)) return nullptr;
+    cannon->m_ShadowType = SHADOW_OFF;
+    for (int i = 0; i < cannon->m_WeaponCnt; ++i) {
+        if (cannon->m_Weapons[i]) cannon->m_Weapons[i]->Release();
+        cannon->m_Weapons[i] = nullptr;
+    }
+    cannon->m_WeaponCnt = 0;
+    cannon->m_CurrState = CANNON_DIP;
+    cannon->m_Dismantled = state.dismantled != 0;
+    for (int i = 0; i < cannon->m_UnitCnt; ++i) {
+        auto &unit = cannon->m_Unit[i];
+        const auto &fragment = wreck.fragments[i];
+        unit.u1.s2.m_Pos = fragment.position;
+        unit.u1.s2.m_Velocity = fragment.velocity;
+        unit.u1.s2.m_TTL = fragment.ttl;
+        unit.u1.s2.m_dp = fragment.rotation.x;
+        unit.u1.s2.m_dr = fragment.rotation.y;
+        unit.u1.s2.m_dy = fragment.rotation.z;
+        restore_fragment_model(fragment, *unit.m_Graph, unit.m_Matrix);
+    }
+    cannon->m_Core->m_Matrix = wreck.matrix;
+    cannon->m_Core->m_GeoCenter = wreck.center;
+    cannon->m_Core->m_Radius = wreck.radius;
+    cannon->m_ObjectState = (cannon->m_ObjectState & ~wreck_flags) | wreck.flags;
+    cannon->InitMaxHitpoint(wreck.max_health);
+    cannon->SetHitPoint(wreck.health);
+    cannon->SetAblazeTTL(wreck.ablaze_ms);
+    cannon->SetShortedTTL(wreck.shorted_ms);
+    return cannon.release();
+}
+
+std::optional<BattleSnapshot::CannonState> CMatrixCannon::CaptureSnapshotState() const {
+    using namespace BattleSnapshot;
+    static_assert(cannon_state_flags == (OBJECT_STATE_INVISIBLE | OBJECT_STATE_INVULNERABLE |
+                                        OBJECT_STATE_TRACE_INVISIBLE | OBJECT_STATE_SPECIAL));
+    if (!IsBuilt() || GetSimId() <= 0 || m_Dismantled || IsRefProtect() || (m_RChange & (MR_Graph | MR_Matrix)) ||
+        m_UnitCnt <= 0 || m_UnitCnt > MR_MAXCANNONUNIT || m_WeaponCnt <= 0 || m_WeaponCnt > std::size(m_Weapons))
+        return std::nullopt;
+    const auto id = [](const CMatrixMapStatic *object) { return object ? object->GetSimId() : 0; };
+    auto *target = m_TargetCore ? m_TargetCore->m_Object : nullptr;
+    auto *ordered = OrderTarget();
+    if ((target && (!target->InLT() || id(target) <= 0)) ||
+        (ordered && (!ordered->InLT() || id(ordered) <= 0)) ||
+        (m_ParentBuilding && (!m_ParentBuilding->InLT() || id(m_ParentBuilding) <= 0)))
+        return std::nullopt;
+    const bool retired_target = m_TargetCore && !target;
+    const auto *driver = Driver();
+    CannonState state{m_Num, m_Side, m_Place, id(m_ParentBuilding), retired_target ? -1 : id(target), id(ordered),
+                      driver ? driver->m_Id : -1, Pilot(), m_FireNextThinkTime, m_NullTargetTime, m_TimeFromFire,
+                      m_UnderAttackTime, m_ObjectState & cannon_state_flags, m_OrderAtPoint,
+                      m_Pos, m_Angle, m_AngleX, m_AddH, GetRadius(), retired_target ? m_TargetCore->m_Radius : 0,
+                      GetGeoCenter(), m_FireCenter, m_TargetDisp, m_OrderAtPoint ? m_OrderPoint : D3DXVECTOR3(0, 0, 0),
+                      retired_target ? m_TargetCore->m_GeoCenter : D3DXVECTOR3(0, 0, 0),
+                      {m_HitPoint, m_HitPointMax, m_ObjectState & damage_status_flags,
+                       IsAblaze() ? GetAblazeTTL() : 0, IsShorted() ? GetShortedTTL() : 0,
+                       IsAblaze() ? m_NextTimeAblaze : 0, IsShorted() ? m_NextTimeShorted : 0, m_LastDelayDamageSide},
+                      {}, {}};
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Unit[i];
+        if (!unit.m_Graph) return std::nullopt;
+        const auto playback = unit.m_Graph->GetState();
+        state.units.push_back({unit.u1.s1.m_Angle, unit.m_Matrix, playback.time, playback.time_next,
+                               playback.frame, playback.vo_frame, playback.anim, playback.anim_looped});
+    }
+    for (int i = 0; i < m_WeaponCnt; ++i) {
+        CannonWeaponState weapon{{}, m_FireFrom[i], m_FireDir[i]};
+        if (!m_Weapons[i] || !m_Weapons[i]->CaptureTiming(weapon.timing)) return std::nullopt;
+        state.weapons.push_back(weapon);
+    }
+    if (!valid_cannon_state(state)) return std::nullopt;
+    return state;
+}
+
+CMatrixCannon *CMatrixCannon::RecreateDeployedCannon(const BattleSnapshot::CannonState &state) {
+    if (!BattleSnapshot::valid_cannon_state(state)) return nullptr;
+    return recreate_cannon_model(state.model, state.side, state.place, state.position, state.angle,
+                                 state.height_offset, CANNON_IDLE);
+}
+
+bool CMatrixCannon::RestoreSnapshotState(const BattleSnapshot::CannonState &state) {
+    using namespace BattleSnapshot;
+    if (!g_MatrixMap || !valid_cannon_state(state) || !IsBuilt() || !InLT() || m_Num != state.model ||
+        m_Side != state.side || m_Pos != state.position || m_Place != state.place || m_Angle != state.angle ||
+        m_AddH != state.height_offset || std::size_t(m_UnitCnt) != state.units.size() ||
+        std::size_t(m_WeaponCnt) != state.weapons.size())
+        return false;
+    auto *parent = Commands::find(state.parent);
+    auto *target = state.target > 0 ? Commands::find(state.target) : nullptr;
+    auto *ordered = Commands::find(state.order_target);
+    auto *driver = state.driver < 0 ? nullptr : find_cannon_side(state.driver);
+    if ((state.parent && (!parent || !parent->IsBuilding())) || (state.target > 0 && !target) ||
+        (state.order_target && !ordered) || (state.driver >= 0 && !driver))
+        return false;
+    D3DXMATRIX inverse[MR_MAXCANNONUNIT];
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = state.units[i];
+        auto *model = m_Unit[i].m_Graph ? m_Unit[i].m_Graph->VO() : nullptr;
+        if (!model || unit.animation >= model->GetAnimCount() ||
+            unit.frame >= model->GetAnimFramesCount(unit.animation) ||
+            unit.model_frame >= model->GetFramesCnt() ||
+            unit.model_frame != model->GetAnimFrameIndex(unit.animation, unit.frame) ||
+            !D3DXMatrixInverse(&inverse[i], nullptr, &unit.matrix))
+            return false;
+    }
+    for (int i = 0; i < m_WeaponCnt; ++i)
+        if (!m_Weapons[i] || !m_Weapons[i]->CanRestoreTiming(state.weapons[i].timing)) return false;
+
+    auto *target_core = target ? target->GetCore(DEBUG_CALL_INFO) : nullptr;
+    if (state.target == -1) {
+        target_core = SObjectCore::Create(nullptr);
+        target_core->m_GeoCenter = state.retired_target_center;
+        target_core->m_Radius = state.retired_target_radius;
+    }
+    auto *order_core = ordered ? ordered->GetCore(DEBUG_CALL_INFO) : nullptr;
+    if (m_TargetCore) m_TargetCore->Release();
+    if (m_OrderCore) m_OrderCore->Release();
+    m_TargetCore = target_core;
+    m_OrderCore = order_core;
+    m_ParentBuilding = parent ? parent->AsBuilding() : nullptr;
+    SetPilot(driver, state.pilot);
+
+    JoinToGroup();
+    m_Core->m_GeoCenter = state.center;
+    m_Core->m_Radius = state.radius;
+    m_AngleX = state.pitch;
+    m_FireCenter = state.fire_center;
+    m_TargetDisp = state.target_dispersion;
+    m_OrderAtPoint = state.order_at_point != 0;
+    m_OrderPoint = state.order_point;
+    m_FireNextThinkTime = state.next_think;
+    m_NullTargetTime = state.null_target_time;
+    m_TimeFromFire = state.time_from_fire;
+    m_UnderAttackTime = state.under_attack;
+    const auto &damage = state.damage;
+    m_ObjectState = (m_ObjectState & ~(cannon_state_flags | damage_status_flags)) | state.flags | damage.flags;
+    InitMaxHitpoint(damage.max_health);
+    SetHitPoint(damage.health);
+    SetAblazeTTL(damage.ablaze_ms);
+    SetShortedTTL(damage.shorted_ms);
+    m_NextTimeAblaze = damage.next_ablaze;
+    m_NextTimeShorted = damage.next_shorted;
+    m_LastDelayDamageSide = damage.credited_side;
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = state.units[i];
+        m_Unit[i].u1.s1.m_Angle = unit.angle;
+        m_Unit[i].m_Matrix = unit.matrix;
+        m_Unit[i].u1.s1.m_IMatrix = inverse[i];
+        m_Unit[i].m_Graph->SetState({unit.time, unit.time_next, unit.frame, unit.model_frame, unit.animation, unit.looped});
+    }
+    for (int i = 0; i < m_WeaponCnt; ++i) {
+        const auto &weapon = state.weapons[i];
+        m_FireFrom[i] = weapon.muzzle;
+        m_FireDir[i] = weapon.direction;
+        m_Weapons[i]->RestoreTiming(weapon.timing);
+    }
+    RChange(MR_ShadowStencil | MR_ShadowProjGeom | MR_ShadowProjTex);
+    return true;
 }
 
 void CMatrixCannon::UnitClear(void) {

@@ -2,6 +2,7 @@
 #include "Lockstep.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <format>
 #include <sstream>
@@ -46,6 +47,48 @@ Session Session::rejoining(const Config &config, int side, int host_side) {
     return s;
 }
 
+bool Session::install_snapshot_history(int turn, int time, std::vector<std::string> lines) {
+    if (m_Host || !m_Catching || !peer_live(0) || m_CaughtSent || time < 0 || time != m_ReturnTime ||
+        m_Now != 0 || m_HistoryTurn >= 0 || !m_History.empty() || !m_Scheduled.empty() || !m_Incoming.empty() ||
+        turn < m_Known || std::int64_t{time} + m_Config.step_ms != (std::int64_t{turn} + 1) * m_Config.turn_ms)
+        return false;
+
+    // Build separately so a malformed archive leaves the replay path at the original cursor.
+    auto archive = client(m_Config, m_Side, m_Peers[0].side);
+    archive.m_Known = m_Known;  // The initial empty turns have no archive entries.
+    std::vector<Commands::Command> commands;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto &line = lines[i];
+        if (archive.m_Known == turn) return false;
+        const int expected = archive.m_Known + 1;
+        if (line.starts_with("C ")) {
+            Commands::Command command;
+            if (!Commands::from_line(line, command) || command.time != std::int64_t{expected} * m_Config.turn_ms)
+                return false;
+            commands.push_back(std::move(command));
+        }
+        else if (line.starts_with("A ")) {
+            int archived_turn = -1;
+            const auto [end, error] = std::from_chars(line.data() + 2, line.data() + line.size(), archived_turn);
+            if (error != std::errc{} || end != line.data() + line.size() || archived_turn != expected)
+                return false;
+            archive.schedule_whole_turn(expected, std::move(commands));
+            commands.clear();
+            archive.m_Scheduled.clear();
+            archive.m_TurnEnd[expected] = i + 1;
+        }
+        else return false;
+    }
+    if (archive.m_Known != turn) return false;
+
+    m_Gone = std::move(archive.m_Gone);
+    m_TurnEnd = std::move(archive.m_TurnEnd);
+    m_History = std::move(lines);
+    m_Known = m_Closed = m_HistoryTurn = turn;
+    m_Now = time;
+    return true;
+}
+
 Session Session::rebuilding(const Config &config, int side, std::vector<int> client_sides) {
     Session s = host(config, side, std::move(client_sides));
     for (Peer &p : s.m_Peers) p.live = false;  // each is in again with member()
@@ -62,8 +105,8 @@ bool Session::can_rejoin(int peer) const {
     return !p.gave_up && !p.kicked && p.how_gone >= 1;
 }
 
-void Session::rejoin(int peer) {
-    if (!m_Host || peer < 0 || peer >= int(m_Peers.size())) return;
+void Session::rejoin(int peer, int known) {
+    if (!m_Host || peer < 0 || peer >= int(m_Peers.size()) || known > m_Known) return;
     Peer &p = m_Peers[peer];
     p.live = true;
     p.ready = true;
@@ -73,9 +116,93 @@ void Session::rejoin(int peer) {
     p.tail = false;
     p.open.clear();
     p.turns.clear();
-    send_history(peer, -1);
-    m_Events.push_back(std::format("side {} is back, replaying the battle to turn {}", p.side, m_Known));
+    if (peer == m_ReturnPeer) {
+        send(peer, std::format("return-pause {}", p.side));
+        send(peer, std::format("return-check {}", m_ReturnTime));
+    }
+    send_history(peer, known);
+    if (peer == m_ReturnPeer)
+        m_Events.push_back(std::format("side {} is back, verifying its snapshot at turn {}", p.side, m_Known));
+    else if (known < 0) m_Events.push_back(std::format("side {} is back, replaying the battle to turn {}", p.side, m_Known));
+    else m_Events.push_back(std::format("side {} resumes from turn {}; sending through turn {}", p.side, known, m_Known));
     tell_hold();
+}
+
+bool Session::pause_for_return(int peer) {
+    if (!m_Host || !m_Started || m_Hold || tail_awaited() || m_ReturnPeer >= 0 ||
+        !can_rejoin(peer) || peer_live(peer)) return false;
+    m_ReturnPeer = peer;
+    m_ReturnSide = peer_side(peer);
+    m_ReturnTime = (m_Known + 1) * m_Config.turn_ms - m_Config.step_ms;
+    send(-1, std::format("return-pause {}", m_ReturnSide));
+    m_Events.push_back(std::format("return pause: side {}, boundary t={}", m_ReturnSide, m_ReturnTime));
+    return true;
+}
+
+void Session::release_return_pause() {
+    if (m_ReturnPeer < 0) return;
+    m_ReturnPeer = -1;
+    m_ReturnSide = 0;
+    m_ReturnTime = -1;
+    m_ReturnHash.reset();
+    m_ReturnReadyHash.reset();
+    send(-1, "return-pause 0");
+    m_Events.push_back("return pause released");
+    aggregate();
+}
+
+void Session::expire_return_pause() {
+    if (peer_live(m_ReturnPeer)) {
+        send(m_ReturnPeer, "return-rejected");
+        drop(m_ReturnPeer, true);  // lost() releases the pause
+    }
+    else {
+        release_return_pause();
+    }
+}
+
+bool Session::return_hash_due(int now) const {
+    return m_ReturnTime == now && (m_Host ? !m_ReturnHash : m_Catching && !m_CaughtSent &&
+                                                         m_HistoryTurn >= 0 && m_Known >= m_HistoryTurn);
+}
+
+void Session::return_hashed(int now, std::uint64_t hash) {
+    if (!return_hash_due(now)) return;
+    if (m_Host) {
+        m_ReturnHash = hash;
+        verify_return();
+    }
+    else {
+        m_CaughtSent = true;
+        send(0, std::format("caught {} {:016x}", now, hash));
+    }
+}
+
+void Session::verify_return() {
+    if (!m_ReturnHash || !m_ReturnReadyHash) return;
+    const int peer = m_ReturnPeer;
+    if (*m_ReturnHash != *m_ReturnReadyHash) {
+        m_Events.push_back(std::format("return checkpoint mismatch: side {} at t={}", m_ReturnSide, m_ReturnTime));
+        send(peer, "return-rejected");
+        drop(peer, true);
+        return;
+    }
+    m_Events.push_back(std::format("return checkpoint matched: side {} at t={}", m_ReturnSide, m_ReturnTime));
+    join_returning(peer);
+    release_return_pause();
+}
+
+bool Session::resume() {
+    if (m_Host || m_Solo || m_Peers[0].live || m_Dropped == 3 || m_Resync >= 0 || !m_Started || m_ReturnRejected)
+        return false;
+    reset_host_link(m_Peers[0].side);
+    m_Following = false;
+    m_RelayHolds = false;
+    m_Dropped = 0;
+    m_Closed = m_Known;
+    m_Out.clear();
+    m_Pending.clear();
+    return true;
 }
 
 std::size_t Session::history_after(int known) const {
@@ -173,18 +300,24 @@ void Session::member(int peer, int known) {
 
 void Session::follow(int relay_side) {
     if (m_Host || m_Solo) return;
-    Peer relay;
-    relay.side = relay_side;
-    m_Peers[0] = std::move(relay);
+    reset_host_link(relay_side);
     m_Following = true;
-    m_Catching = true;  // until joined: the relay's turns this peer lacks first
+    m_RelayHolds = true;  // until it says otherwise
+    m_Events.push_back(std::format("follows the relay of side {} from turn {}", relay_side, m_Known));
+}
+
+void Session::reset_host_link(int side) {
+    Peer relay;
+    relay.side = side;
+    m_Peers[0] = std::move(relay);
+    m_Catching = true;
     m_CaughtSent = false;
     m_HistoryTurn = -1;
+    m_ReturnSide = 0;
+    m_ReturnTime = -1;
     m_Incoming.clear();
     m_IncomingLines.clear();
     m_Waits.reset();
-    m_RelayHolds = true;  // until it says otherwise
-    m_Events.push_back(std::format("follows the relay of side {} from turn {}", relay_side, m_Known));
 }
 
 void Session::hold(bool on) {
@@ -228,9 +361,22 @@ bool Session::tail_awaited() const {
 bool Session::peer_catching_up(int peer) const { return peer_live(peer) && m_Peers[peer].catching; }
 
 void Session::caught() {
-    if (!m_Catching || m_CaughtSent || m_HistoryTurn < 0 || m_Known < m_HistoryTurn) return;
+    if (!m_Catching || m_CaughtSent || m_ReturnTime >= 0 || m_HistoryTurn < 0 || m_Known < m_HistoryTurn) return;
     m_CaughtSent = true;
     send(0, "caught");
+}
+
+void Session::join_returning(int peer) {
+    Peer &p = m_Peers[peer];
+    const int turn = m_Known + 1;
+    p.catching = false;
+    p.closed = turn - 1;
+    p.rejoin_turn = m_Gone.contains(p.side) && (p.restarted || (p.surrendered && !p.gave_up && !p.kicked)) ? turn : -1;
+    if (p.rejoin_turn < 0) p.surrendered = false;  // the teammate kept control through this person's absence
+    send(peer, std::format("joined {}", turn));
+    send(peer, std::format("delay {}", m_Config.delay));
+    m_Events.push_back(std::format("side {} caught up; it plays from turn {}", p.side, turn));
+    aggregate();
 }
 
 void Session::send(int peer, std::string line) {
@@ -383,7 +529,7 @@ void Session::stepped(int now) {
 }
 
 void Session::aggregate() {
-    while (!m_Hold) {
+    while (!m_Hold && m_ReturnPeer < 0) {
         const int turn = m_Known + 1;
         if (m_Closed < turn) return;
         for (const Peer &p : m_Peers)
@@ -532,13 +678,13 @@ void Session::try_start() {
     send(-1, "go");
 }
 
-void Session::ready() {
+void Session::ready(bool request_snapshot) {
     if (m_Host) {
         m_OwnReady = true;
         try_start();
     }
     else {
-        send(0, "ready");
+        send(0, request_snapshot ? "ready snapshot" : "ready");
     }
 }
 
@@ -683,17 +829,38 @@ void Session::receive(int peer, const std::string &line) {
     else if (tag == "history" && !m_Host) {
         in >> m_HistoryTurn;
     }
+    else if (tag == "return-pause" && !m_Host) {
+        int side = 0;
+        if (in >> side) {
+            m_ReturnSide = side;
+            if (side == 0 && m_ReturnTime >= 0) {
+                if (m_Catching) m_CaughtSent = false;  // the timed-out checkpoint is replaced by a live catch-up
+                m_ReturnTime = -1;
+            }
+        }
+    }
+    else if (tag == "return-check" && !m_Host && m_Catching) {
+        int time = -1;
+        if (in >> time && time >= m_Now) m_ReturnTime = time;
+    }
+    else if (tag == "return-rejected" && !m_Host && m_Catching) {
+        m_ReturnRejected = true;
+        m_Events.push_back("return checkpoint mismatch: the local battle cannot be resumed");
+    }
     else if (tag == "caught" && m_Host && p.catching) {
-        // From the next turn not yet joined on, the battle waits for this person, whose side is theirs again.
-        const int turn = m_Known + 1;
-        p.catching = false;
-        p.closed = turn - 1;
-        p.rejoin_turn = m_Gone.contains(p.side) && (p.restarted || (p.surrendered && !p.gave_up && !p.kicked)) ? turn : -1;
-        if (p.rejoin_turn < 0) p.surrendered = false;  // the teammate kept control through this person's absence
-        send(peer, std::format("joined {}", turn));
-        send(peer, std::format("delay {}", m_Config.delay));  // the delay now, not the start's
-        m_Events.push_back(std::format("side {} caught up; it plays from turn {}", p.side, turn));
-        aggregate();
+        if (peer != m_ReturnPeer) {
+            std::string extra;
+            if (!(in >> extra)) join_returning(peer);
+        }
+        else {
+            int time = -1;
+            std::uint64_t hash = 0;
+            std::string extra;
+            if (!m_ReturnReadyHash && (in >> time >> std::hex >> hash) && time == m_ReturnTime && !(in >> extra)) {
+                m_ReturnReadyHash = hash;
+                verify_return();
+            }
+        }
     }
     else if (tag == "joined" && !m_Host && m_Catching) {
         int turn = -1;
@@ -782,6 +949,7 @@ void Session::lost(int peer) {
                                ? std::format("a member of shared side {} left after turn {}; teammates retain control", p.side, p.closed)
                                : std::format("side {} left after turn {}; the AI takes it over", p.side, p.closed));
         p.tail = false;
+        if (peer == m_ReturnPeer) release_return_pause();
         try_start();
         aggregate();
         tell_hold();

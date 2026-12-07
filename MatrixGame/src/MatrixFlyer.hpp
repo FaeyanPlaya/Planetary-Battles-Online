@@ -72,6 +72,7 @@ enum EFlyerKind : unsigned int {
 };
 
 class CMatrixFlyer;
+namespace BattleSnapshot { struct FlyerState; }
 // The reinforcements' templates (FlyerOrders/GiveBot): the data's, or a battle mod's data laid on it (ModData).
 CBlockPar *ReinforcementTemplates();
 // How many points a call's robots are worth (it may go 30 over to take a last one): 100, or the data's CallPoints=.
@@ -205,6 +206,7 @@ class CMatrixFlyer : public CMatrixMapStatic {
     // float          m_BaseLandAngle;
     // D3DXVECTOR3    m_BaseLandPos;
     CTrajectory *m_Trajectory;
+    bool m_ExactTrajectory = false;
     D3DXVECTOR3 m_StoreTarget;
     float m_TrajectoryPos;  // [0..1]
     float m_TrajectoryLen;
@@ -292,6 +294,10 @@ public:
 
     void ApplyOrder(const D3DXVECTOR2 &pos, int side, EFlyerOrder order, float ang, int place, const CPoint &bpos,
                     int botpar_i);
+    bool CaptureSnapshotState(BattleSnapshot::FlyerState &state) const;
+    bool RestoreSnapshotState(const BattleSnapshot::FlyerState &state);
+    void RestoreCargo(const BattleSnapshot::FlyerState &state, CMatrixRobot *robot);
+    CMatrixEffectWeapon *ProjectileWeapon(int slot) const;
 
     // carry robot
     bool CarryingRobot(void) const { return m_CarryData.m_Robot != NULL; }

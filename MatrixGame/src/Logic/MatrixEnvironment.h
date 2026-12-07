@@ -54,7 +54,7 @@ public:
     uint32_t m_EnemyKind;
     CMatrixMapStatic *m_Target;
     CMatrixMapStatic *m_TargetAttack;
-    CMatrixMapStatic *m_TargetLast;  // Последняя цель, переменная нужна для определения, когда изменилась цель
+    int m_PreviousAttackTarget;  // ID of the previous target, even after it is removed from the battle.
     int m_TargetChange;              // Время когда цель сменилась
     int m_TargetChangeRepair;        // Время когда цель сменилась
     float m_TargetAngle;
@@ -86,6 +86,7 @@ public:
     ~CInfo();
 
     void Clear(void);
+    bool UpdatePreviousAttackTarget();
 
     int TargetType(void) {
         if (m_Target == nullptr)

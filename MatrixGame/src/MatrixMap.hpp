@@ -11,8 +11,12 @@
 #include "MatrixGame.h"
 
 #include "CStorage.hpp"
+#include "BattleSnapshot.hpp"
 
+#include <span>
 #include <vector>
+
+namespace BattleSnapshot { struct EffectSpawnerState; }
 
 //#define DRAW_LANDSCAPE_SETKA 1
 
@@ -399,6 +403,8 @@ public:
 
     CEffectSpawner *m_EffectSpawners;
     int m_EffectSpawnersCnt;
+    std::optional<std::string> CaptureEffectSpawners() const;
+    void RestoreEffectSpawners(std::span<const BattleSnapshot::EffectSpawnerState> states);
 
     CMatrixMapStatic *m_NextLogicObject;
 
@@ -628,6 +634,16 @@ public:
 
     void StaticClear(void);
     void StaticDelete(CMatrixMapStatic *ms);
+    std::optional<BattleSnapshot::ObjectRoster> CaptureObjectRoster() const;
+    std::optional<BattleSnapshot::Snapshot> CaptureBattleSnapshot(const BattleSnapshot::Identity &identity,
+                                                                  BattleSnapshot::Boundary boundary) const;
+    // Apply to a newly loaded battle. On failure the caller discards the map.
+    bool RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot);
+    // Supply recreated objects in snapshot slot order, before restoring links.
+    // Map-owned objects must be registered and build stacks empty. Detached
+    // robots transfer to their build stacks on success.
+    bool RestoreObjectRoster(const BattleSnapshot::ObjectRoster &roster,
+                             std::span<CMatrixMapStatic *const> recreated);
 #if defined(_DEBUG) && !defined(_RELDEBUG)
     bool DebugContainsObject(const CMatrixMapStatic *object) const;
 #endif
@@ -880,7 +896,8 @@ inline bool CMatrixMap::AddEffect(CMatrixEffect *ef) {
             if (e->IsDIP())
                 continue;
             if (e->IsCosmetic()) {
-                cosmetic2del = e;
+                // Some interface effects remain referenced until their owners unselect.
+                if (e->Priority() < MAX_EFFECT_PRIORITY) cosmetic2del = e;
             }
             else if (e->Priority() < MAX_EFFECT_PRIORITY) {
                 ef2del = e;

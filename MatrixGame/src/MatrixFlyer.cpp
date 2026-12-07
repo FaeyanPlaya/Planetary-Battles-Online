@@ -19,6 +19,8 @@
 #include "MatrixObjectCannon.hpp"
 #include "Mods.hpp"
 #include "ModHooks.hpp"
+#include "BattleSnapshotFlyer.hpp"
+#include "MatrixMapGroup.hpp"
 
 #include "Effects/MatrixEffectSelection.hpp"
 #include "Effects/MatrixEffectSmokeAndFire.hpp"
@@ -50,6 +52,8 @@ CMatrixFlyer::CMatrixFlyer(void) : CMatrixMapStatic(), m_Trajectory(nullptr), m_
     m_Flags = 0;
 
     m_Side = 0;
+    m_Base = nullptr;
+    m_ShowHitpointTime = 0;
 
     m_TargetEngineAngle = ENGINE_ANGLE_STAY;
 
@@ -1113,6 +1117,181 @@ int ReinforcementPoints() {
     return points.empty() ? 100 : points.GetInt();
 }
 
+CMatrixEffectWeapon *CMatrixFlyer::ProjectileWeapon(int slot) const {
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Units[i];
+        if (unit.m_Type != FLYER_UNIT_WEAPON && unit.m_Type != FLYER_UNIT_WEAPON_HOLLOW) continue;
+        if (slot-- == 0) return unit.m_Weapon.m_Weapon;
+    }
+    return nullptr;
+}
+
+bool CMatrixFlyer::CaptureSnapshotState(BattleSnapshot::FlyerState &s) const {
+    using namespace BattleSnapshot;
+    if (!m_Trajectory || m_UnitCnt <= 0 || m_UnitCnt > 128 ||
+        (m_Flags & (FLYER_IN_SPAWN | FLYER_IN_SPAWN_SPINUP | FLYER_MANUAL))) return false;
+    const auto *const end = g_MatrixMap->m_AD_Obj + g_MatrixMap->m_AD_Obj_cnt;
+    const auto *const slot = std::find(g_MatrixMap->m_AD_Obj, g_MatrixMap->m_AD_Obj + g_MatrixMap->m_AD_Obj_cnt, this);
+    if (slot == end || m_Trajectory->CopyInputPoints(s.path.data(), int(s.path.size())) != int(s.path.size())) return false;
+    const auto &cargo = m_CarryData;
+    if (cargo.m_Robot && (cargo.m_Robot->GetSimId() <= 0 || cargo.m_RobotMassFactor != 1)) return false;
+    const D3DXVECTOR3 zero(0, 0, 0);
+    s.kind = m_FlyerKind;
+    s.side = m_Side;
+    s.team = m_Team;
+    s.group = m_Group;
+    s.air_slot = int(slot - g_MatrixMap->m_AD_Obj);
+    s.cargo = cargo.m_Robot ? cargo.m_Robot->GetSimId() : 0;
+    s.exact_path = m_ExactTrajectory;
+    s.flags = m_Flags & flyer_snapshot_flags;
+    s.position = m_Pos;
+    s.center = GetGeoCenter();
+    s.radius = GetRadius();
+    s.target = m_Target;
+    s.fire_target = m_FireTarget;
+    s.health = m_HitPoint;
+    s.max_health = m_HitPointMax;
+    s.angle = m_AngleZ;
+    s.angle_sin = m_AngleZSin;
+    s.angle_cos = m_AngleZCos;
+    s.speed = m_MoveSpeed;
+    s.yaw = m_Yaw;
+    s.pitch = m_Pitch;
+    s.engine_target = m_TargetEngineAngle;
+    s.yaw_target = m_TargetYawAngle;
+    s.pitch_target = m_TargetPitchAngle;
+    s.path_progress = m_TrajectoryPos;
+    s.path_length = m_TrajectoryLen;
+    s.path_inverse_length = m_TrajectoryLenRev;
+    s.path_bearing = m_TrajectoryTargetAngle;
+    s.cargo_forward = cargo.m_Robot ? cargo.m_RobotForward : zero;
+    s.cargo_up = cargo.m_Robot ? cargo.m_RobotUp : zero;
+    s.cargo_up_back = cargo.m_Robot ? cargo.m_RobotUpBack : zero;
+    s.cargo_angle = cargo.m_Robot ? cargo.m_RobotAngle : 0;
+    s.cargo_mass = cargo.m_Robot ? cargo.m_RobotMassFactor : 0;
+    s.near_bases = m_NearBaseCnt;
+    s.spatial_groups.clear();
+    const int groups = g_MatrixMap->m_GroupSize.x * g_MatrixMap->m_GroupSize.y;
+    for (int i = 0; i < m_InCnt; ++i) {
+        int group = 0;
+        while (group < groups && g_MatrixMap->GetGroupByIndex(group) != m_InGroups[i]) ++group;
+        if (group == groups) return false;
+        s.spatial_groups.push_back(group);
+    }
+    s.units.clear();
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Units[i];
+        FlyerUnitState saved{};
+        saved.type = unit.m_Type;
+        saved.animation = -1;
+        if (unit.m_Graph) {
+            const auto play = unit.m_Graph->GetState();
+            saved.time = play.time;
+            saved.time_next = play.time_next;
+            saved.frame = play.frame;
+            saved.model_frame = play.vo_frame;
+            saved.animation = play.anim;
+            saved.looped = play.anim_looped;
+        }
+        if (unit.m_Type == FLYER_UNIT_VINT) {
+            saved.angle = unit.m_Vint.m_Angle;
+            saved.spinup = unit.m_Vint.m_CollapsedCountDown;
+        }
+        else if (unit.m_Type == FLYER_UNIT_ENGINE) saved.angle = unit.m_Engine.m_Angle;
+        else if (unit.m_Type == FLYER_UNIT_WEAPON) {
+            saved.angle = unit.m_Weapon.m_AngleZ;
+            saved.pitch = unit.m_Weapon.m_AngleX;
+        }
+        if ((unit.m_Type == FLYER_UNIT_WEAPON || unit.m_Type == FLYER_UNIT_WEAPON_HOLLOW) &&
+            !unit.m_Weapon.m_Weapon->CaptureTiming(saved.weapon.emplace())) return false;
+        s.units.push_back(saved);
+    }
+    return valid_flyer(s);
+}
+
+bool CMatrixFlyer::RestoreSnapshotState(const BattleSnapshot::FlyerState &s) {
+    if (m_Trajectory || m_Units || !BattleSnapshot::valid_flyer(s)) return false;
+    const int groups = g_MatrixMap->m_GroupSize.x * g_MatrixMap->m_GroupSize.y;
+    for (const int group : s.spatial_groups)
+        if (group >= groups || !g_MatrixMap->GetGroupByIndex(group)) return false;
+    m_FlyerKind = static_cast<EFlyerKind>(s.kind);
+    m_Side = s.side;
+    m_Team = s.team;
+    m_Group = s.group;
+    m_Flags = s.flags;
+    m_Pos = s.position;
+    m_Target = s.target;
+    m_FireTarget = s.fire_target;
+    InitMaxHitpoint(s.max_health);
+    m_HitPoint = s.health;
+    m_AngleZ = s.angle;
+    m_AngleZSin = s.angle_sin;
+    m_AngleZCos = s.angle_cos;
+    m_MoveSpeed = s.speed;
+    m_Yaw = s.yaw;
+    m_Pitch = s.pitch;
+    m_TargetEngineAngle = s.engine_target;
+    m_TargetYawAngle = s.yaw_target;
+    m_TargetPitchAngle = s.pitch_target;
+    m_TrajectoryPos = s.path_progress;
+    m_TrajectoryLen = s.path_length;
+    m_TrajectoryLenRev = s.path_inverse_length;
+    m_TrajectoryTargetAngle = s.path_bearing;
+    m_ExactTrajectory = s.exact_path != 0;
+    m_Trajectory = HNew(g_MatrixHeap) CTrajectory(g_MatrixHeap);
+    if (m_ExactTrajectory) m_Trajectory->Init2(s.path.data(), int(s.path.size()));
+    else m_Trajectory->Init1(s.path.data(), int(s.path.size()));
+    RNeed(MR_Graph);
+    if (std::size_t(m_UnitCnt) != s.units.size()) return false;
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        auto &unit = m_Units[i];
+        const auto &saved = s.units[i];
+        if (unit.m_Type != saved.type || bool(unit.m_Graph) != (saved.animation >= 0)) return false;
+        if (unit.m_Graph) {
+            auto *model = unit.m_Graph->VO();
+            if (saved.animation >= model->GetAnimCount() || saved.frame >= model->GetAnimFramesCount(saved.animation) ||
+                saved.model_frame != model->GetAnimFrameIndex(saved.animation, saved.frame)) return false;
+            unit.m_Graph->SetState({saved.time, saved.time_next, saved.frame, saved.model_frame, saved.animation, saved.looped});
+        }
+        if (unit.m_Type == FLYER_UNIT_VINT) {
+            unit.m_Vint.m_Angle = saved.angle;
+            unit.m_Vint.m_CollapsedCountDown = saved.spinup;
+        }
+        else if (unit.m_Type == FLYER_UNIT_ENGINE) unit.m_Engine.m_Angle = saved.angle;
+        else if (unit.m_Type == FLYER_UNIT_WEAPON) {
+            unit.m_Weapon.m_AngleZ = saved.angle;
+            unit.m_Weapon.m_AngleX = saved.pitch;
+        }
+        if (saved.weapon && !unit.m_Weapon.m_Weapon->CanRestoreTiming(*saved.weapon)) return false;
+    }
+    RNeed(MR_Matrix);
+    for (int i = 0; i < m_UnitCnt; ++i)
+        if (const auto &weapon = s.units[i].weapon) m_Units[i].m_Weapon.m_Weapon->RestoreTiming(*weapon);
+    for (const int index : s.spatial_groups) {
+        auto *group = g_MatrixMap->GetGroupByIndex(index);
+        m_InGroups[m_InCnt++] = group;
+        group->AddObject(this);
+    }
+    m_NearBaseCnt = s.near_bases;
+    m_Core->m_TerainColor = 0xffffffff;
+    m_Core->m_GeoCenter = s.center;
+    m_Core->m_Radius = s.radius;
+    return true;
+}
+
+void CMatrixFlyer::RestoreCargo(const BattleSnapshot::FlyerState &s, CMatrixRobot *robot) {
+    m_CarryData.m_Robot = robot;
+    if (robot) {
+        robot->m_CargoFlyer = this;
+        robot->m_CurrState = ROBOT_CARRYING;
+    }
+    m_CarryData.m_RobotForward = s.cargo_forward;
+    m_CarryData.m_RobotUp = s.cargo_up;
+    m_CarryData.m_RobotUpBack = s.cargo_up_back;
+    m_CarryData.m_RobotAngle = s.cargo_angle;
+    m_CarryData.m_RobotMassFactor = s.cargo_mass;
+}
+
 void CMatrixFlyer::ApplyOrder(
     const D3DXVECTOR2 &pos,
     int side,
@@ -1155,6 +1334,7 @@ void CMatrixFlyer::ApplyOrder(
         m_Trajectory = HNew(g_MatrixHeap) CTrajectory(g_MatrixHeap);
         // m_Trajectory->Init1(pts, 4);
         m_Trajectory->Init1(pts, 4);
+        m_ExactTrajectory = false;
 
         SSpecialBot bot;
         ZeroMemory(&bot, sizeof(SSpecialBot));
@@ -1524,6 +1704,7 @@ void CMatrixFlyer::CalcTrajectory(const D3DXVECTOR3 &target) {
         m_Trajectory = HNew(g_MatrixHeap) CTrajectory(g_MatrixHeap);
         // m_Trajectory->Init1(pts, 4);
         m_Trajectory->Init2(pts, 4);
+        m_ExactTrajectory = true;
 
         m_TrajectoryPos = 0;
     }

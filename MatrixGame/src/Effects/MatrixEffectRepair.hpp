@@ -10,6 +10,10 @@
 #include "../MatrixMapStatic.hpp"
 
 #define REPAIR_BB_CNT 50
+#define REPAIR_CHANGE_TIME 500
+
+namespace BattleSnapshot { struct RepairProjectile; }
+class CMatrixEffectWeapon;
 
 struct SRepairBBoard {
     CBillboardLine bb;
@@ -29,6 +33,7 @@ class CMatrixEffectRepair : public CMatrixEffect {
 
     SObjectCore *m_Target;
     CMatrixMapStatic *m_Skip;
+    CMatrixEffectWeapon *m_Weapon = nullptr;
 
     D3DXVECTOR3 m_Pos;
     D3DXVECTOR3 m_Dir;
@@ -43,6 +48,7 @@ class CMatrixEffectRepair : public CMatrixEffect {
 
 public:
     friend class CMatrixEffect;
+    friend class CMatrixEffectWeapon;
 
     void UpdateData(const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir) {
         DTRACE();
@@ -52,6 +58,10 @@ public:
     }
 
     CMatrixMapStatic *GetTarget(void);
+    bool CaptureProjectile(BattleSnapshot::RepairProjectile &state) const;
+    static bool CanBindSnapshot(const CMatrixEffectWeapon &weapon);
+    static CMatrixEffectRepair *RestoreProjectile(const BattleSnapshot::RepairProjectile &state,
+                                                  CMatrixEffectWeapon &weapon, CMatrixMapStatic *target);
 
     virtual void BeforeDraw(void);
     virtual void Draw(void) const override;

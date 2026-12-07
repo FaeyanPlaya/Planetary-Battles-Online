@@ -663,6 +663,10 @@ class CEffectSpawner : public CMain {
 
     CMatrixMapStatic *m_Under;
 
+    friend class CMatrixMap;
+    CEffectSpawner(int minperiod, int maxperiod, int next, int expires, CMatrixMapStatic *under,
+                   const SpawnEffectProps *props);
+
 public:
     CEffectSpawner(int minperiod, int maxperiod, int ttl, SpawnEffectProps *props);
     ~CEffectSpawner();

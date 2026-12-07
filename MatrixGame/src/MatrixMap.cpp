@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <windows.h>
@@ -885,6 +886,127 @@ void CMatrixMap::StaticClear(void) {
     CMatrixMapObject::ClearTextures();
 }
 
+std::optional<BattleSnapshot::ObjectRoster> CMatrixMap::CaptureObjectRoster() const {
+    if (m_NextLogicObject || m_EffectsInTakt) return std::nullopt;
+    BattleSnapshot::ObjectRoster roster{static_cast<std::uint32_t>(CMatrixMapStatic::m_NextSimId),
+                                        CMatrixRobotAI::nextCollisionId,
+                                        static_cast<std::uint32_t>(m_AllObjects.size()), {}, {}, {}};
+    std::unordered_map<const CMatrixMapStatic *, std::uint32_t> slots;
+    slots.reserve(m_AllObjects.size());
+    roster.objects.reserve(m_AllObjects.size());
+    for (const auto *object : m_AllObjects) {
+        if (!slots.emplace(object, static_cast<std::uint32_t>(roster.objects.size())).second)
+            return std::nullopt;
+        const auto collision_id = object->IsRobot() ? static_cast<const CMatrixRobotAI *>(object)->CollisionId() : 0;
+        roster.objects.push_back({static_cast<std::uint32_t>(object->GetObjectType()),
+                                  static_cast<std::uint32_t>(object->GetSimId()), collision_id});
+    }
+    for (auto *object = CMatrixMapStatic::GetFirstLogic(); object; object = object->GetNextLogic()) {
+        const auto slot = slots.find(object);
+        if (slot == slots.end() || roster.logic_order.size() >= roster.objects.size()) return std::nullopt;
+        roster.logic_order.push_back(slot->second);
+    }
+    for (std::uint32_t slot = 0; slot < roster.map_object_count; ++slot) {
+        const auto *object = m_AllObjects[slot];
+        if (!object->IsBuilding()) continue;
+        const auto *building = static_cast<const CMatrixBuilding *>(object);
+        const auto &stack = building->m_BS;
+        if (stack.m_Items == 0 && stack.m_Timer == 0) continue;
+        BattleSnapshot::ProductionQueue queue{slot, static_cast<std::uint32_t>(stack.m_Timer), {}};
+        for (auto *item = stack.m_Top; item; item = item->m_NextStackItem) {
+            if (queue.items.size() >= MAX_STACK_UNITS || item->GetSide() != building->GetSide())
+                return std::nullopt;
+            if (item->IsRobot()) {
+                if (item->InLT() || item->GetSimId() != 0 || item->AsRobot()->GetBase() != building)
+                    return std::nullopt;
+                const auto detached = static_cast<std::uint32_t>(roster.objects.size());
+                if (!slots.emplace(item, detached).second) return std::nullopt;
+                roster.objects.push_back({OBJECT_TYPE_ROBOTAI, 0, item->AsRobot()->CollisionId()});
+                queue.items.push_back(detached);
+            }
+            else if (item->IsCannon()) {
+                const auto found = slots.find(item);
+                if (found == slots.end() || item->AsCannon()->m_ParentBuilding != building ||
+                    item->AsCannon()->m_CurrState != CANNON_UNDER_CONSTRUCTION)
+                    return std::nullopt;
+                queue.items.push_back(found->second);
+            }
+            else return std::nullopt;
+        }
+        if (queue.items.size() != static_cast<std::size_t>(stack.m_Items)) return std::nullopt;
+        roster.production.push_back(std::move(queue));
+    }
+    if (!BattleSnapshot::valid_object_roster(roster)) return std::nullopt;
+    return roster;
+}
+
+bool CMatrixMap::RestoreObjectRoster(const BattleSnapshot::ObjectRoster &roster,
+                                    std::span<CMatrixMapStatic *const> recreated) {
+    if (m_NextLogicObject || m_EffectsInTakt || roster.map_object_count != m_AllObjects.size() ||
+        recreated.size() != roster.objects.size() || !BattleSnapshot::valid_object_roster(roster))
+        return false;
+
+    std::unordered_set<CMatrixMapStatic *> owned(m_AllObjects.begin(), m_AllObjects.end());
+    if (owned.size() != m_AllObjects.size()) return false;
+    for (auto *object = CMatrixMapStatic::GetFirstLogic(); object; object = object->GetNextLogic())
+        if (!owned.contains(object)) return false;
+    std::unordered_set<CMatrixMapStatic *> detached;
+    for (std::size_t slot = 0; slot < recreated.size(); ++slot) {
+        auto *object = recreated[slot];
+        if (!object || object->GetObjectType() != roster.objects[slot].type ||
+            object->m_PrevStackItem || object->m_NextStackItem)
+            return false;
+        if (slot < roster.map_object_count) {
+            if (!owned.contains(object)) return false;
+        }
+        else if (owned.contains(object) || object->InLT() || object->GetSimId() != 0 || !detached.insert(object).second)
+            return false;
+        if (object->IsBuilding() && object->AsBuilding()->m_BS.GetItemsCnt() != 0)
+            return false;
+    }
+    // Validate the full map binding before changing IDs, links or ownership.
+    for (const auto slot : recreated.first(roster.map_object_count))
+        if (!owned.erase(slot)) return false;
+    const auto map_objects = recreated.first(roster.map_object_count);
+    for (const auto &queue : roster.production) {
+        const auto *building = recreated[queue.building_slot]->AsBuilding();
+        for (const auto slot : queue.items) {
+            auto *item = recreated[slot];
+            if (item->IsCannon() && item->AsCannon()->m_CurrState != CANNON_UNDER_CONSTRUCTION)
+                return false;
+            if (item->GetSide() != building->GetSide()) return false;
+        }
+    }
+    std::vector<CMatrixMapStatic *> ordered(map_objects.begin(), map_objects.end());
+
+    for (auto *object : m_AllObjects) object->DelLT();
+    for (std::size_t slot = 0; slot < recreated.size(); ++slot) {
+        auto *object = recreated[slot];
+        const auto &identity = roster.objects[slot];
+        object->m_SimId = static_cast<int>(identity.sim_id);
+        if (object->IsRobot())
+            object->AsRobot()->m_CollisionId = static_cast<std::size_t>(identity.collision_id);
+        if (object->IsBuilding())
+            object->AsBuilding()->m_BS.m_Timer = 0;
+    }
+    for (const auto &queue : roster.production) {
+        auto *building = recreated[queue.building_slot]->AsBuilding();
+        auto &stack = building->m_BS;
+        stack.m_Timer = static_cast<int>(queue.elapsed_ms);
+        for (const auto slot : queue.items) {
+            auto *item = recreated[slot];
+            if (item->IsRobot()) item->AsRobot()->SetBase(building);
+            else item->AsCannon()->m_ParentBuilding = building;
+            LIST_ADD(item, stack.m_Top, stack.m_Bottom, m_PrevStackItem, m_NextStackItem);
+            ++stack.m_Items;
+        }
+    }
+    for (const auto slot : roster.logic_order) ordered[slot]->AddLT();
+    CMatrixMapStatic::m_NextSimId = static_cast<int>(roster.last_sim_id);
+    CMatrixRobotAI::nextCollisionId = static_cast<std::size_t>(roster.last_collision_id);
+    m_AllObjects.swap(ordered);
+    return true;
+}
 #ifdef _DEBUG
 #include "stdio.h"
 #endif

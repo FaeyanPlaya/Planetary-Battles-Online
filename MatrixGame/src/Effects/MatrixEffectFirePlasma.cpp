@@ -4,17 +4,21 @@
 // Refer to the LICENSE file included
 
 #include "MatrixEffect.hpp"
+#include "../BattleSnapshotProjectiles.hpp"
 #include "../MatrixMap.hpp"
 #include <math.h>
+#include <memory>
 
 #include "MatrixEffectFirePlasma.hpp"
 #include "MatrixEffectPointLight.hpp"
 
 CMatrixEffectFirePlasma::CMatrixEffectFirePlasma(const D3DXVECTOR3 &start, const D3DXVECTOR3 &end, float speed,
                                                  DWORD hitmask, CMatrixMapStatic *skip, FIRE_END_HANDLER handler,
-                                                 DWORD user)
+                                                 uintptr_t user)
   : CMatrixEffect(), m_Pos(start), m_End(end), m_Speed(speed), m_UserData(user), m_Handler(handler), m_HitMask(hitmask),
-    m_Skip(skip), m_BBLine(TRACE_PARAM_CALL start, start, FIRE_PLASMA_W * 1.4f, 0xFFFFFFFF, GetBBTexI(BBT_PLASMA1)),
+    m_Skip(skip), m_SkipWeaponOwner(skip && handler == CMatrixEffectWeapon::WeaponHit && user &&
+                                  reinterpret_cast<CMatrixEffectWeapon *>(user)->GetOwner() == skip),
+    m_BBLine(TRACE_PARAM_CALL start, start, FIRE_PLASMA_W * 1.4f, 0xFFFFFFFF, GetBBTexI(BBT_PLASMA1)),
     m_BB1(TRACE_PARAM_CALL start, FIRE_PLASMA_W, 0, 0xFFFFFFFF, GetBBTexI(BBT_PLASMA2)),
     m_BB2(TRACE_PARAM_CALL start, FIRE_PLASMA_W, 0, 0xFFFFFFFF, GetBBTexI(BBT_PLASMA2)),
     m_BB3(TRACE_PARAM_CALL start, FIRE_PLASMA_W, 0, 0xFFFFFFFF, GetBBTexI(BBT_PLASMA2)),
@@ -57,6 +61,34 @@ void CMatrixEffectFirePlasma::Release(void) {
     HDelete(CMatrixEffectFirePlasma, this, m_Heap);
 }
 
+bool CMatrixEffectFirePlasma::CaptureProjectile(BattleSnapshot::PlasmaProjectile &state) const {
+    if (m_Handler != CMatrixEffectWeapon::WeaponHit || !m_UserData || m_HitMask != TRACE_ALL || m_Speed != 0.5f)
+        return false;
+    auto *weapon = reinterpret_cast<CMatrixEffectWeapon *>(m_UserData);
+    if (weapon->GetWeaponType() != WEAPON_PLASMA || (m_Skip && !m_SkipWeaponOwner))
+        return false;
+    state = {{}, m_Prevdist, m_Pos, m_Dir, m_End};
+    return weapon->CaptureProjectileSource(m_SkipWeaponOwner, state.source);
+}
+
+CMatrixEffectFirePlasma *CMatrixEffectFirePlasma::RestoreProjectile(const BattleSnapshot::PlasmaProjectile &state,
+                                                                     CMatrixEffectWeapon *weapon) {
+    const auto release = [](CMatrixEffectWeapon *w) { w->Release(); };
+    std::unique_ptr<CMatrixEffectWeapon, decltype(release)> retired(nullptr, release);
+    if (!weapon) {
+        retired.reset(CMatrixEffectWeapon::CreateRetiredProjectileWeapon(state.source, WEAPON_PLASMA,
+                                                                        state.position, 0));
+        weapon = retired.get();
+    }
+    auto *effect = HNew(m_Heap) CMatrixEffectFirePlasma(state.position, state.end, 0.5f, TRACE_ALL,
+            state.source.skip_owner ? weapon->GetOwner() : nullptr, CMatrixEffectWeapon::WeaponHit,
+            reinterpret_cast<uintptr_t>(weapon));
+    effect->m_Dir = state.direction;
+    effect->m_Prevdist = state.remaining;
+    weapon->RetainProjectile();
+    return g_MatrixMap->AddEffect(effect) ? effect : nullptr;
+}
+
 void CMatrixEffectFirePlasma::Draw(void) const
 {
     DTRACE();
@@ -77,7 +109,8 @@ void CMatrixEffectFirePlasma::Takt(float step) {
 
     D3DXVECTOR3 newpos(m_Pos + m_Dir * dtime);
 
-    CMatrixMapStatic *hito = g_MatrixMap->Trace(&hitpos, m_Pos, newpos, m_HitMask, m_Skip);
+    auto *skip = m_SkipWeaponOwner ? reinterpret_cast<CMatrixEffectWeapon *>(m_UserData)->GetOwner() : m_Skip;
+    CMatrixMapStatic *hito = g_MatrixMap->Trace(&hitpos, m_Pos, newpos, m_HitMask, skip);
     if (hito != TRACE_STOP_NONE) {
         hit = true;
     }

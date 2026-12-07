@@ -13,6 +13,7 @@
 
 class CMatrixEffectWeapon;
 class CMatrixEffectElevatorField;
+namespace BattleSnapshot { struct BuildingState; }
 
 #define BASE_FLOOR_Z      (-63.0f)
 #define BASE_FLOOR_SPEED  0.0008f
@@ -107,6 +108,7 @@ struct SResource {
 };
 
 class CBuildStack : public CMain {
+    friend class CMatrixMap;
     int m_Items;
     int m_Timer;
     CMatrixMapStatic *m_Top;
@@ -152,6 +154,7 @@ struct STurretPlace {
 };
 
 class CMatrixBuilding : public CMatrixMapStatic {
+    void UpdateBaseFloorMatrices();
     union {
         struct  // dip
         {
@@ -246,6 +249,10 @@ public:
 
     CMatrixBuilding(void);
     ~CMatrixBuilding();
+
+    std::optional<BattleSnapshot::BuildingState> CaptureSnapshotState() const;
+    // Apply after the original map building and the capturer are registered.
+    bool RestoreSnapshotState(const BattleSnapshot::BuildingState &state);
 
     /**
      * Call for reinforcements with this building as the point of arrival.

@@ -218,6 +218,7 @@ typedef CMatrixMapStatic *PCMatrixMapStatic;
  * P.S. why is it called static? - exweilt 07/05/2025
  */
 class CMatrixMapStatic : public CMain {
+    friend class CMatrixMap;
     friend struct SelectionFixture;
     SRemindCore m_RemindCore; // frees object's resources if not used for some time.
 
@@ -254,8 +255,8 @@ protected:
     // Shorted and Ablaze applies only for robots and turrets.
     void SetShortedTTL(int ttl) { m_ObjectStateTTLShorted = ttl; };
     void SetAblazeTTL(int ttl) { m_ObjectStateTTLAblaze = ttl; };
-    int GetShortedTTL(void) { return m_ObjectStateTTLShorted; }
-    int GetAblazeTTL(void) { return m_ObjectStateTTLAblaze; }
+    int GetShortedTTL(void) const { return m_ObjectStateTTLShorted; }
+    int GetAblazeTTL(void) const { return m_ObjectStateTTLAblaze; }
     bool IsAblaze(void) const { return FLAG(m_ObjectState, OBJECT_STATE_ABLAZE); }
     bool IsShorted(void) const { return FLAG(m_ObjectState, OBJECT_STATE_SHORTED); }
     void MarkAblaze(void) { SETFLAG(m_ObjectState, OBJECT_STATE_ABLAZE); }

@@ -43,6 +43,7 @@ struct Window {
     bool host_back = false;  // 2: the relay is the host itself, started again and rebuilding the battle
     bool others = true;
     int catching_up = -1;     // back in the battle, replaying it: how far, in percent; no buttons
+    std::wstring returning;  // the battle is paused while this player returns
 };
 
 // "Rover (Келлер)" or the faction alone.

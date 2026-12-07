@@ -147,6 +147,11 @@ struct SMatrixRobotUnit {
             float m_dp, m_dr, m_dy;
 
             BYTE m_SmokeEffect[sizeof(SEffectHandler)];
+
+            // Constructor parts remain available while the robot is debris.
+            ERobotUnitKind m_Kind;
+            int m_Slot, m_LinkMatrix;
+            bool m_Invert;
         } s2;
     } u1;
 
@@ -166,6 +171,8 @@ struct SPneumaticData {
  *
  * For difference between CMatrixRobot and CMatrixRobotAI see CMatrixRobotAI.
  */
+namespace BattleSnapshot { struct RobotPose; }
+
 class CMatrixRobot : public CMatrixMapStatic {
     EAnimation m_Animation;
     CMatrixBuilding *m_Base;  //база из который вышел робот
@@ -317,6 +324,8 @@ public:
     void WeaponSelectMatrix(void);
 
     void DoAnimation(int cms);
+    std::optional<BattleSnapshot::RobotPose> CaptureSnapshotPose() const;
+    bool RestoreSnapshotPose(const BattleSnapshot::RobotPose &pose);
 
     virtual bool Damage(EWeapon weap, const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir, int attacker_side,
                         CMatrixMapStatic *attaker) = 0;

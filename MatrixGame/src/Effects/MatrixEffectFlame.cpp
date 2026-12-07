@@ -6,15 +6,17 @@
 #include "MatrixEffect.hpp"
 #include "MatrixEffectShleif.hpp"
 #include "../MatrixMap.hpp"
+#include "../BattleSnapshotProjectiles.hpp"
 
 #include "MatrixEffectFlame.hpp"
 #include "MatrixEffectPointLight.hpp"
 
 #include <new>
+#include <memory>
 #include <math.h>
 
 CFlamePuff::CFlamePuff(CMatrixEffectFlame *owner, const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir,
-                       const D3DXVECTOR3 &speed)
+                       const D3DXVECTOR3 &speed, const BattleSnapshot::FlamePuffState *restored)
   : m_Owner(owner), m_Pos(pos), m_Dir(dir), m_Speed(speed), m_Next(NULL), m_Prev(NULL), m_Shleif(NULL), m_CurAlpha(0),
     m_Break(0)
 #ifdef _DEBUG
@@ -24,7 +26,7 @@ CFlamePuff::CFlamePuff(CMatrixEffectFlame *owner, const D3DXVECTOR3 &pos, const 
 {
     DTRACE();
 
-    m_Time = 0;
+    m_Time = restored ? restored->time : 0;
 
     // static int n = 0;
     //++n;
@@ -52,11 +54,27 @@ CFlamePuff::CFlamePuff(CMatrixEffectFlame *owner, const D3DXVECTOR3 &pos, const 
             new(&m_Flames[i].m_Flame) CBillboard(TRACE_PARAM_CALL m_Pos, 1, 0, 0xFFFFFFFF,
                                                        &m_Owner->m_BBTextures[BBT_FLAME].bbt);
         }
-        m_Flames[i].m_Sign = (FRND(1) > 0.5f) ? 1.0f : -1.0f;
+        const bool positive = restored ? ((restored->signs & (1u << i)) != 0) : FRND(1) > 0.5f;
+        m_Flames[i].m_Sign = positive ? 1.0f : -1.0f;
     }
 
-    m_NextSeekTime = 0;
-    m_NextSmokeTime = 0;
+    m_NextSeekTime = restored ? restored->seek_at : 0;
+    m_NextSmokeTime = restored ? restored->smoke_at : 0;
+    if (restored) {
+        m_Break = restored->broken;
+        const float k = m_Time * m_Owner->_m_TTL;
+        const float scale = k * FLAME_SCALE_FACTOR + 1.5f;
+        m_Scale = scale * scale;
+        m_CurAlpha = BYTE(m_Alpha * (1.0f - KSCALE(k, 0.5f, 1.0f)));
+        for (auto &bill : m_Flames) bill.m_Flame.SetScale(m_Scale);
+    }
+}
+
+BattleSnapshot::FlamePuffState CFlamePuff::CaptureSnapshotState() const {
+    std::uint32_t signs = 0;
+    for (int i = 0; i < FLAME_NUM_BILLS; ++i)
+        if (m_Flames[i].m_Sign > 0) signs |= 1u << i;
+    return {m_Time, m_NextSeekTime, m_NextSmokeTime, m_Pos, m_Dir, m_Speed, int(m_Break), signs};
 }
 
 CFlamePuff::~CFlamePuff() {
@@ -106,7 +124,7 @@ void CFlamePuff::Draw(void) const {
 struct FlameData {
     D3DXVECTOR3 norm;
     FIRE_END_HANDLER handler;
-    DWORD uvalue;
+    uintptr_t uvalue;
 };
 
 static bool FlameEnum(const D3DXVECTOR3 &center, CMatrixMapStatic *ms, uintptr_t user) {
@@ -190,7 +208,9 @@ void CFlamePuff::Takt(float step) {
     if (m_Time > m_NextSeekTime) {
         m_NextSeekTime = m_Time + FLAME_TIME_SEEK_PERIOD;
         if (m_Owner->m_hitmask & TRACE_ANYOBJECT) {
-            hit = g_MatrixMap->FindObjects(m_Pos, m_Scale, 0.7f, m_Owner->m_hitmask, m_Owner->m_skip, FlameEnum,
+            auto *skip = m_Owner->m_SkipWeaponOwner ?
+                reinterpret_cast<CMatrixEffectWeapon *>(m_Owner->m_User)->GetOwner() : m_Owner->m_skip;
+            hit = g_MatrixMap->FindObjects(m_Pos, m_Scale, 0.7f, m_Owner->m_hitmask, skip, FlameEnum,
                                            (uintptr_t)&data);
         }
     }
@@ -263,10 +283,13 @@ void CFlamePuff::Takt(float step) {
 
 ////////////////
 
-CMatrixEffectFlame::CMatrixEffectFlame(float ttl, DWORD hitmask, CMatrixMapStatic *skip, DWORD user,
+CMatrixEffectFlame::CMatrixEffectFlame(float ttl, DWORD hitmask, CMatrixMapStatic *skip, uintptr_t user,
                                        FIRE_END_HANDLER handler)
-  : CMatrixEffect(), m_User(user), m_Handler(handler), m_hitmask(hitmask), m_skip(skip), m_TTL(ttl),
-    _m_TTL(INVERT(ttl)), m_First(NULL), m_Last(NULL)
+  : CMatrixEffect(), m_First(nullptr), m_Last(nullptr), m_Stream(nullptr), m_User(user), m_Handler(handler),
+    m_hitmask(hitmask), m_skip(skip),
+    m_SkipWeaponOwner(skip && handler == CMatrixEffectWeapon::WeaponHit && user &&
+                      reinterpret_cast<CMatrixEffectWeapon *>(user)->GetOwner() == skip),
+    m_TTL(ttl), _m_TTL(INVERT(ttl))
 #ifdef _DEBUG
     ,
     m_Smokes(DEBUG_CALL_INFO)
@@ -287,9 +310,52 @@ CMatrixEffectFlame::~CMatrixEffectFlame() {
     m_Smokes.Release();
 #endif
 
+    if (auto *link = GetHandler()) link->Unconnect();
     if (m_Handler)
         m_Handler(TRACE_STOP_NONE, D3DXVECTOR3(0, 0, 0), m_User, FEHF_LASTHIT);
     // m_Owner->Release();
+}
+
+bool CMatrixEffectFlame::CaptureProjectile(BattleSnapshot::FlameProjectile &state) const {
+    if (m_Handler != CMatrixEffectWeapon::WeaponHit || !m_User || m_hitmask != TRACE_ALL ||
+        (m_skip && !m_SkipWeaponOwner) || (m_Stream && m_Stream != m_First)) return false;
+    auto *weapon = reinterpret_cast<CMatrixEffectWeapon *>(m_User);
+    if (weapon->GetWeaponType() != WEAPON_FLAMETHROWER || weapon->m_Effect.effect != this ||
+        !weapon->CaptureProjectileSource(m_SkipWeaponOwner, state.source)) return false;
+    state.lifetime = m_TTL;
+    state.emitting = m_Stream != nullptr;
+    state.puffs.clear();
+    for (auto *puff = m_First; puff; puff = puff->m_Next) state.puffs.push_back(puff->CaptureSnapshotState());
+    return true;
+}
+
+bool CMatrixEffectFlame::CanBindSnapshot(const CMatrixEffectWeapon &weapon) {
+    return weapon.GetWeaponType() == WEAPON_FLAMETHROWER && !weapon.m_Effect.effect;
+}
+
+CMatrixEffectFlame *CMatrixEffectFlame::RestoreProjectile(const BattleSnapshot::FlameProjectile &state,
+                                                            CMatrixEffectWeapon *weapon) {
+    const auto release_weapon = [](CMatrixEffectWeapon *w) { w->Release(); };
+    std::unique_ptr<CMatrixEffectWeapon, decltype(release_weapon)> retired(nullptr, release_weapon);
+    if (!weapon) {
+        retired.reset(CMatrixEffectWeapon::CreateRetiredProjectileWeapon(
+            state.source, WEAPON_FLAMETHROWER, D3DXVECTOR3(0, 0, 0), 0));
+        weapon = retired.get();
+    }
+    const auto release_effect = [](CMatrixEffectFlame *flame) { flame->Release(); };
+    std::unique_ptr<CMatrixEffectFlame, decltype(release_effect)> effect(
+        HNew(m_Heap) CMatrixEffectFlame(state.lifetime, TRACE_ALL,
+            state.source.skip_owner ? weapon->GetOwner() : nullptr, reinterpret_cast<uintptr_t>(weapon),
+            CMatrixEffectWeapon::WeaponHit), release_effect);
+    ++weapon->m_Ref;
+    for (auto puff = state.puffs.rbegin(); puff != state.puffs.rend(); ++puff)
+        effect->LinkPuff(HNew(m_Heap) CFlamePuff(effect.get(), puff->position, puff->direction, puff->velocity, &*puff));
+    effect->m_Stream = state.emitting ? effect->m_First : nullptr;
+    auto *registered = effect.release();
+    if (!g_MatrixMap->AddEffect(registered)) return nullptr;
+    weapon->m_Effect.effect = registered;
+    registered->SetHandler(&weapon->m_Effect);
+    return registered;
 }
 
 void CMatrixEffectFlame::Release(void) {
@@ -300,7 +366,12 @@ void CMatrixEffectFlame::Release(void) {
 
 void CMatrixEffectFlame::AddPuff(const D3DXVECTOR3 &start, const D3DXVECTOR3 &dir, const D3DXVECTOR3 &speed) {
     CFlamePuff *p = HNew(m_Heap) CFlamePuff(this, start, dir, speed);
+    LinkPuff(p);
+    if (m_Stream == NULL && p->m_Next) p->m_Next->m_Break = 1;
+    m_Stream = p;
+}
 
+void CMatrixEffectFlame::LinkPuff(CFlamePuff *p) {
     p->m_Next = m_First;
     if (m_First) {
         m_First->m_Prev = p;
@@ -310,11 +381,6 @@ void CMatrixEffectFlame::AddPuff(const D3DXVECTOR3 &start, const D3DXVECTOR3 &di
     }
     p->m_Prev = NULL;
     m_First = p;
-    if (m_Stream == NULL && p->m_Next) {
-        p->m_Next->m_Break = 1;
-    }
-
-    m_Stream = p;
 }
 
 void CMatrixEffectFlame::SubPuff(CFlamePuff *puf) {

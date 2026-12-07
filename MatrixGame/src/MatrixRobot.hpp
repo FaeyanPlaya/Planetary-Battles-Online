@@ -14,6 +14,9 @@
 #include "Logic/MatrixAIGroup.h"
 #include "Effects/MatrixEffectWeapon.hpp"
 
+#include <optional>
+#include <span>
+
 #if defined _DEBUG || defined _TRACE
 #define CHECK_ROBOT_POS()                                                                                           \
     {                                                                                                               \
@@ -53,6 +56,8 @@ class CMatrixEffectSelection;
 #define MAX_CAPTURE_CANDIDATES 4
 
 struct SBotWeapon {
+    friend class CMatrixRobotAI;
+    friend class CMatrixEffectWeapon;
 private:
     CMatrixEffectWeapon *m_Weapon;
 
@@ -171,6 +176,33 @@ struct SCaptureCandidate {
     int tbc;  // time before capture
 };
 
+struct RobotOrderState {
+    OrderType type;
+    OrderPhase phase;
+    float x, y, z;
+    int extra;
+    int target_sim_id;
+    bool operator==(const RobotOrderState &) const = default;
+};
+
+struct RobotMotionState {
+    CPoint cell;
+    CPoint destination;
+    int current_zone, destination_zone, next_zone_index;
+    std::vector<int> zones;
+    int waypoint_index;
+    std::vector<CPoint> waypoints;
+    float path_length, path_progress;
+    D3DXVECTOR2 last_progress_position;
+    int last_progress_time;
+
+    D3DXVECTOR2 position;
+    D3DXVECTOR3 forward, velocity, avoidance;
+    float speed, group_speed, collision_speed, step_scale;
+    int collisions, collision_weight, collision_weight_2;
+    bool operator==(const RobotMotionState &) const = default;
+};
+
 struct SOrder {
     OrderType m_OrderType;
     OrderPhase m_OrderPhase;
@@ -237,6 +269,8 @@ public:
 /**
  * @brief Robot with AI: pathfinding, order processing and other logic...
  */
+namespace BattleSnapshot { struct RobotAssembly; struct RobotCombat; struct RobotAirState; struct RobotWreck; }
+
 class CMatrixRobotAI : public CMatrixRobot
 {
     CTextureManaged *m_BigTexture;
@@ -321,9 +355,13 @@ private:
 // each robot will have its own unique ID, so collision detection will
 // compare them by ID instead of memory addresses
 private:
+    friend class CMatrixMap;
     static size_t nextUID;
+    static size_t nextCollisionId;
+    size_t m_CollisionId{++nextCollisionId};
 public:
     const size_t UID{++nextUID};
+    size_t CollisionId() const { return m_CollisionId; }
 ///////////////////////////////////////////////////////////////////////
 
 public:
@@ -377,10 +415,25 @@ public:
     int GetGroup() { return m_Group; }
     void SetGroup(int g) { m_Group = g; }
     int *GetGroupP() { return &m_Group; }
-    float GetMaxSpeed() { return m_maxSpeed; }
+    float GetMaxSpeed() const { return m_maxSpeed; }
     void SetMaxSpeed(float s) { m_maxSpeed = s; }
     int GetOrdersInPool() { return m_OrdersInPool; }
     SOrder *GetOrder(int no) { return m_OrdersList + no; }
+    std::optional<BattleSnapshot::RobotAssembly> CaptureAssembly(bool wreck_model = false) const;
+    std::optional<BattleSnapshot::RobotWreck> CaptureWreck() const;
+    static CMatrixRobotAI *RecreateWreck(const BattleSnapshot::RobotWreck &state);
+    // Returns a heap-owned robot with no map registration or queue ownership.
+    static CMatrixRobotAI *RecreateAssembly(const BattleSnapshot::RobotAssembly &assembly);
+    std::optional<BattleSnapshot::RobotCombat> CaptureCombat() const;
+    bool RestoreCombat(const BattleSnapshot::RobotCombat &state);
+    std::optional<std::vector<RobotOrderState>> CaptureOrders() const;
+    // Load into a newly created robot after all target entities have been registered.
+    bool RestoreOrders(std::span<const RobotOrderState> orders);
+    RobotMotionState CaptureMotion() const;
+    bool CaptureAirState(BattleSnapshot::RobotAirState &state) const;
+    bool RestoreAirState(const BattleSnapshot::RobotAirState &state, CMatrixFlyer *carrier);
+    // Load after creating the robot on the same terrain with the same chassis.
+    bool RestoreMotion(const RobotMotionState &motion);
     const D3DXVECTOR3 &GetWeaponDir() const { return m_WeaponDir; }
     CMatrixEffectSelection *GetSelection() { return m_Selection; }
     // std::wstring      &GetName()                                           { return m_Name; }

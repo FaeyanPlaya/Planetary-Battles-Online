@@ -5,8 +5,10 @@
 
 #include <new>
 #include <algorithm>
+#include <memory>
 
 #include "MatrixObjectBuilding.hpp"
+#include "BattleSnapshotWorld.hpp"
 #include "Commands.hpp"
 #include "MatrixShadowManager.hpp"
 #include "MatrixRenderPipeline.hpp"
@@ -59,6 +61,8 @@ CMatrixBuilding::CMatrixBuilding()
     m_capture = NULL;
     m_TrueColorReady = false;
     m_InCaptureTime = 0;
+    m_InCaptureNextTimeErase = 0;
+    m_InCaptureNextTimePaint = 0;
     m_CaptureSeekRobotNextTime = 0;
 
     m_ResourcePeriod = 0;
@@ -723,26 +727,14 @@ void CMatrixBuilding::LogicTakt(int cms) {
             HDelete(CVectorObjectGroup, m_GGraph, g_MatrixHeap);
             m_GGraph = NULL;
 
-            // replace geometry
-            int n = (int)m_Kind;
-
-            std::wstring namet(OBJECT_PATH_BUILDINGS_RUINS);
-            namet += L"b";
-            namet += utils::format(L"%d", n);
-            std::wstring namev(namet);
-            namev += L".vo";
-
             CMatrixMapObject *mo = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
-            mo->InitAsBaseRuins(m_Pos, m_Angle, namev, namet, true);
-
-            if (n != 0) {
-                namev = namet + L"p.vo";
-                namet += L"?Trans";
-                CMatrixMapObject *momo = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
-                momo->InitAsBaseRuins(m_Pos, m_Angle, namev, namet, false);
+            mo->InitAsBaseRuins(m_Pos, m_Angle, m_Kind, false);
+            if (m_Kind != BUILDING_BASE) {
+                auto *overlay = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
+                overlay->InitAsBaseRuins(m_Pos, m_Angle, m_Kind, true);
             }
 
-            n = IRND(30) + 20;
+            const int n = IRND(30) + 20;
             for (int i = 0; i < n; ++i) {
                 std::wstring type(L"1,1000,5000,");
                 type += utils::format(L"%d", IRND(500) + 700);
@@ -838,23 +830,7 @@ void CMatrixBuilding::LogicTakt(int cms) {
             }
         }
 
-        if (m_BaseFloor != oldf) {
-            CVectorObjectGroupUnit *gu;
-
-            gu = m_GGraph->GetById(1);
-            SETFLAG(gu->m_Flags, VOUF_MATRIX_USE);
-            D3DXMatrixTranslation(&(gu->m_Matrix), 0, 0, -(1.0f - m_BaseFloor) * 63.0f - 3.0f);
-
-            gu = m_GGraph->GetById(2);
-            SETFLAG(gu->m_Flags, VOUF_MATRIX_USE);
-            D3DXMatrixTranslation(&(gu->m_Matrix), std::min(m_BaseFloor * 2, 1.0f) * 25.0f, 0, 0);
-
-            gu = m_GGraph->GetById(3);
-            SETFLAG(gu->m_Flags, VOUF_MATRIX_USE);
-            D3DXMatrixTranslation(&(gu->m_Matrix), -std::min(m_BaseFloor * 2, 1.0f) * 25.0f, 0, 0);
-
-            RChange(MR_Matrix);
-        }
+        if (m_BaseFloor != oldf) UpdateBaseFloorMatrices();
     }
 
     // ESound snd = S_BASE_AMBIENT;
@@ -985,6 +961,108 @@ void CMatrixBuilding::DrawShadowProj() {
     //   m._41 = m_ShadowProj->GetDX();
     //   m._42 = m_ShadowProj->GetDY();
     // ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD,&m));
+}
+
+void CMatrixBuilding::UpdateBaseFloorMatrices() {
+    auto *platform = m_GGraph->GetById(1);
+    auto *left = m_GGraph->GetById(2);
+    auto *right = m_GGraph->GetById(3);
+    SETFLAG(platform->m_Flags, VOUF_MATRIX_USE);
+    SETFLAG(left->m_Flags, VOUF_MATRIX_USE);
+    SETFLAG(right->m_Flags, VOUF_MATRIX_USE);
+    const float door = std::min(m_BaseFloor * 2, 1.0f) * 25.0f;
+    D3DXMatrixTranslation(&platform->m_Matrix, 0, 0, (1.0f - m_BaseFloor) * BASE_FLOOR_Z - 3.0f);
+    D3DXMatrixTranslation(&left->m_Matrix, door, 0, 0);
+    D3DXMatrixTranslation(&right->m_Matrix, -door, 0, 0);
+    RChange(MR_Matrix);
+}
+
+std::optional<BattleSnapshot::BuildingState> CMatrixBuilding::CaptureSnapshotState() const {
+    using namespace BattleSnapshot;
+    if (!m_GGraph || !m_GGraph->IsAlreadyLoaded() ||
+        m_TurretsPlacesCnt < 0 || m_TurretsPlacesCnt > MAX_PLACES)
+        return std::nullopt;
+    const bool dying = m_State == BUILDING_DIP || m_State == BUILDING_DIP_EXPLODED;
+    const int capturer_id = IsCaptured() && m_Capturer ? m_Capturer->GetSimId() : 0;
+    BuildingState state{m_Kind, m_Angle, m_Side, m_State, m_Pos, m_BaseFloor, m_HitPoint, m_HitPointMax,
+                        m_ObjectState & building_snapshot_flags, m_TrueColor.m_Color, dying ? 0 : m_ResourcePeriod,
+                        m_InCaptureTime, m_InCaptureNextTimeErase, m_InCaptureNextTimePaint,
+                        m_CaptureSeekRobotNextTime, m_CaptureMeNextTime, capturer_id, m_TrueColor.m_ColoredCnt,
+                        m_TrueColorReady, m_UnderAttackTime, m_HasRally ? m_RallySide : 0,
+                        m_HasRally ? m_Rally : D3DXVECTOR2(0, 0), m_TurretsHave,
+                        dying ? m_NextExplosionTime : 0, dying ? m_NextExplosionTimeSound : 0, {}};
+    for (int i = 0; i < m_TurretsPlacesCnt; ++i) state.turret_slots.push_back(m_TurretsPlaces[i].m_CannonType);
+    state.repair_idle = m_RepairIdle;
+    for (std::size_t i = 0; i < state.repair_weapons.size(); ++i)
+        if (m_RepairWeapon[i] && !m_RepairWeapon[i]->CaptureTiming(state.repair_weapons[i].emplace()))
+            return std::nullopt;
+    if (!valid_building_state(state)) return std::nullopt;
+    return state;
+}
+
+bool CMatrixBuilding::RestoreSnapshotState(const BattleSnapshot::BuildingState &state) {
+    using namespace BattleSnapshot;
+    const auto sides = std::span(g_MatrixMap->m_Side, g_MatrixMap->m_SideCnt);
+    if (m_State == BUILDING_DIP || m_State == BUILDING_DIP_EXPLODED || !m_GGraph || !m_GGraph->IsAlreadyLoaded() ||
+        !valid_building_state(state) || state.kind != m_Kind || state.angle != m_Angle || state.position != m_Pos ||
+        state.turret_slots.size() != static_cast<std::size_t>(m_TurretsPlacesCnt) ||
+        (state.side != 0 && std::none_of(sides.begin(), sides.end(),
+                                       [&](const CMatrixSideUnit &side) { return side.m_Id == state.side; })) ||
+        (m_Kind == BUILDING_BASE &&
+         (!m_GGraph->GetByIdNE(1) || !m_GGraph->GetByIdNE(2) || !m_GGraph->GetByIdNE(3))))
+        return false;
+    auto *capturer = state.capturer_id ? Commands::find(state.capturer_id) : nullptr;
+    if (state.capturer_id && (!capturer || !capturer->IsLiveRobot())) return false;
+
+    const auto release = [](CMatrixEffectWeapon *weapon) { weapon->Release(); };
+    std::array<std::unique_ptr<CMatrixEffectWeapon, decltype(release)>, 2> probes;
+    for (std::size_t i = 0; i < probes.size(); ++i) {
+        if (m_RepairWeapon[i]) return false;
+        if (!state.repair_weapons[i]) continue;
+        probes[i].reset(static_cast<CMatrixEffectWeapon *>(CMatrixEffect::CreateWeapon(
+            GetGeoCenter(), D3DXVECTOR3(0, 0, 1), 0, nullptr, WEAPON_REPAIR)));
+        probes[i]->SetOwner(this);
+        probes[i]->ModifyCoolDown(-0.5f);
+        if (!probes[i]->CanRestoreTiming(*state.repair_weapons[i])) return false;
+    }
+    const bool dying = state.state == BUILDING_DIP || state.state == BUILDING_DIP_EXPLODED;
+    if (dying) DeletePlacesShow();
+    m_Side = state.side;
+    m_State = static_cast<EBaseState>(state.state);
+    m_BaseFloor = state.floor;
+    InitMaxHitpoint(state.max_hit_points);
+    m_HitPoint = state.hit_points;
+    m_ObjectState = (m_ObjectState & ~building_snapshot_flags) | state.flags;
+    if (dying) {
+        m_NextExplosionTime = state.next_explosion;
+        m_NextExplosionTimeSound = state.next_explosion_sound;
+    }
+    else m_ResourcePeriod = state.resource_elapsed;
+    m_InCaptureTime = state.capture_left;
+    m_InCaptureNextTimeErase = state.capture_erase;
+    m_InCaptureNextTimePaint = state.capture_paint;
+    m_CaptureSeekRobotNextTime = state.capture_seek;
+    m_CaptureMeNextTime = state.capture_request;
+    m_Capturer = capturer;
+    m_TrueColor.m_Color = state.capture_color;
+    m_TrueColor.m_ColoredCnt = state.capture_points;
+    m_TrueColorReady = state.color_ready != 0;
+    m_UnderAttackTime = state.under_attack;
+    m_HasRally = state.rally_side != 0;
+    m_RallySide = state.rally_side;
+    m_Rally = state.rally;
+    m_TurretsHave = state.turret_count;
+    for (std::size_t i = 0; i < state.turret_slots.size(); ++i)
+        m_TurretsPlaces[i].m_CannonType = state.turret_slots[i];
+    m_RepairIdle = state.repair_idle;
+    for (std::size_t i = 0; i < probes.size(); ++i) {
+        if (!probes[i]) continue;
+        probes[i]->RestoreTiming(*state.repair_weapons[i]);
+        m_RepairWeapon[i] = probes[i].release();
+    }
+    if (m_Kind == BUILDING_BASE) UpdateBaseFloorMatrices();
+    RChange(MR_MiniMap);
+    return true;
 }
 
 float CMatrixBuilding::GetFloorZ(void) {

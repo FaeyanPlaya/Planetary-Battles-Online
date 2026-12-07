@@ -233,6 +233,8 @@ CMatrixSideUnit::CMatrixSideUnit()
     m_Resources[ELECTRONICS] = 300;
     m_Resources[ENERGY] = 300;
     m_Resources[PLASMA] = 300;
+    m_BaseResForce = 0;
+    ClearStatistics();
 
     m_CurrentAction = NOTHING_SPECIAL;
     m_Arcaded = NULL;
@@ -6072,8 +6074,7 @@ void CMatrixSideUnit::WarTL(int group) {
             //            des.z+=(float)g_MatrixMap->RndFloat(-5.0f,+5.0f);
 
             CInfo *env = GetEnv(rl[i]);
-            if (env->m_TargetAttack != env->m_TargetLast) {
-                env->m_TargetLast = env->m_TargetAttack;
+            if (env->UpdatePreviousAttackTarget()) {
                 env->m_TargetChange = curTime;
             }
 
@@ -8437,9 +8438,7 @@ bool CMatrixSideUnit::FirePL(int group) {
             //            des.z+=(float)g_MatrixMap->RndFloat(-5.0f,+5.0f);
 
             CInfo *env = GetEnv(rl[i]);
-            if (env->m_TargetAttack != env->m_TargetLast) {
-                env->m_TargetLast = env->m_TargetAttack;
-            }
+            env->UpdatePreviousAttackTarget();
 
             if (fireline) {
                 D3DXVECTOR3 v1 = rl[i]->GetGeoCenter();
@@ -9123,8 +9122,7 @@ void CMatrixSideUnit::WarPL(int group) {
             //            des.z+=(float)g_MatrixMap->RndFloat(-5.0f,+5.0f);
 
             CInfo *env = GetEnv(rl[i]);
-            if (env->m_TargetAttack != env->m_TargetLast) {
-                env->m_TargetLast = env->m_TargetAttack;
+            if (env->UpdatePreviousAttackTarget()) {
                 env->m_TargetChange = curTime;
             }
 

@@ -102,7 +102,8 @@ std::optional<Received> from_line(std::string_view line);
 
 std::string hello_line(BattleChoice::Bonus bonus, const std::string &data, const std::string &build,
                        const std::wstring &name = {}, const std::string &rejoin = {},
-                       const std::vector<ModRef> &personal = {}, const std::string &password = {});
+                       const std::vector<ModRef> &personal = {}, const std::string &password = {},
+                       bool replay_only = false);
 // What a hello carries of a lobby's password (not the text itself); empty for none.
 std::string password_hash(const std::wstring &password);
 struct Hello {
@@ -113,6 +114,7 @@ struct Hello {
     std::string rejoin;  // the key of a person back to the battle; empty: joins the lobby
     std::vector<ModRef> personal;
     std::string password;  // password_hash; empty: none given
+    bool replay_only = false;
 };
 
 // A person's own mods that this build does not vouch for (Mods::verified).

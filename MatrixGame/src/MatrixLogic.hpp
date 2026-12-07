@@ -10,6 +10,8 @@
 extern CMatrixRobotAI *g_TestRobot;
 extern bool g_TestLocal;
 
+namespace BattleSnapshot { struct MapClock; struct SideEconomy; struct SideTactics; }
+
 #define LOGIC_TAKT_PERIOD 10
 
 #define MAX_UNIT_ON_PATH 64
@@ -189,6 +191,13 @@ public:
     void CalcCannonPlace(void);
 
     void Takt(int step);
+
+    BattleSnapshot::MapClock CaptureClock() const;
+    std::optional<std::string> CaptureSideTactics(const CMatrixSideUnit &side) const;
+    bool RestoreSideTactics(CMatrixSideUnit &side, const BattleSnapshot::SideTactics &state);
+    std::vector<BattleSnapshot::SideEconomy> CaptureSideEconomy() const;
+    bool RestoreClockAndEconomy(const BattleSnapshot::MapClock &clock,
+                                std::span<const BattleSnapshot::SideEconomy> sides);
 
     bool IsLogicVisible(CMatrixMapStatic *ofrom, CMatrixMapStatic *oto, float second_z = 0.0f);
 

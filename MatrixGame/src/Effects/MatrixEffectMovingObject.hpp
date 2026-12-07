@@ -25,6 +25,7 @@
 
 struct SObjectCore;
 struct SMOProps;
+namespace BattleSnapshot { struct ShellProjectile; struct MissileProjectile; struct BombProjectile; struct ProjectileSource; }
 typedef void (*MO_MOVE_HANDLER)(D3DXMATRIX &m, SMOProps &pops,
                                 float takt);  // function to build matrix for moving object
 struct SMOProps {
@@ -43,7 +44,7 @@ struct SMOProps {
     int endoflife;   // set this flag to initiate death of object
     float distance;  // temporary. use it for your own purpose. initialy it is and distance between start and end pos
     FIRE_END_HANDLER endhandler;
-    DWORD uservalue;
+    uintptr_t uservalue;
     // SObjectCore        *attacker;  // attacker    // ха, вроде не нужно :)
     int side;  // side of attacker (if it dead)
     union {
@@ -87,15 +88,33 @@ struct SMOProps {
 class CMatrixEffectMovingObject : public CMatrixEffect {
     SMOProps m_Props;
     D3DXMATRIX m_Mat;
+    bool m_SkipWeaponOwner = false;
 
     CMatrixEffectMovingObject(const SMOProps &props, DWORD hitmask, CMatrixMapStatic *skip, FIRE_END_HANDLER handler,
-                              DWORD user);
+                              uintptr_t user);
+    explicit CMatrixEffectMovingObject(const SMOProps &restored_flight);
+    static CMatrixEffectMovingObject *RestoreFlight(SMOProps &props, const BattleSnapshot::ProjectileSource &source,
+        EWeapon type, float retired_range, const wchar_t *model, CMatrixEffectWeapon *weapon,
+        CMatrixMapStatic *target = nullptr, int target_kind = 0);
     virtual ~CMatrixEffectMovingObject();
 
 public:
     friend class CMatrixEffect;
     friend class CMatrixEffectBuoy;
     friend class CMatrixEffectMoveto;
+
+    bool IsShell() const;
+    bool IsMissile() const;
+    bool IsBomb() const;
+    bool CaptureProjectile(BattleSnapshot::ShellProjectile &state) const;
+    static CMatrixEffectMovingObject *RestoreProjectile(const BattleSnapshot::ShellProjectile &state,
+                                                        CMatrixEffectWeapon *weapon);
+    bool CaptureProjectile(BattleSnapshot::MissileProjectile &state) const;
+    static CMatrixEffectMovingObject *RestoreProjectile(const BattleSnapshot::MissileProjectile &state,
+        CMatrixEffectWeapon *weapon, CMatrixMapStatic *target);
+    bool CaptureProjectile(BattleSnapshot::BombProjectile &state) const;
+    static CMatrixEffectMovingObject *RestoreProjectile(const BattleSnapshot::BombProjectile &state,
+        CMatrixEffectWeapon *weapon);
 
     virtual void BeforeDraw(void);
     virtual void Draw(void) const override;

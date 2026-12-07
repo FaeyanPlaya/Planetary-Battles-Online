@@ -38,6 +38,7 @@
 #define WEAPON_MAX_HEAT 1000
 
 class CMatrixMapStatic;
+namespace BattleSnapshot { struct WeaponTiming; struct ProjectileSource; }
 
 enum EWeapon : unsigned int {
     WEAPON_NONE,
@@ -260,20 +261,16 @@ class CMatrixEffectWeapon : public CMatrixEffect {
 
     D3DXVECTOR3 m_Pos;
     D3DXVECTOR3 m_Dir;
-    D3DXVECTOR3 m_Speed;
+    D3DXVECTOR3 m_Speed{0, 0, 0};
 
     float m_Time;
     float m_CoolDown;
-    CMatrixMapStatic *m_Skip;
+    CMatrixMapStatic *m_Skip = nullptr;
 
-    int m_FireCount;
+    int m_FireCount = 0;
 
     SEffectHandler m_Effect;
-    union {
-        CLaser *m_Laser;
-        CVolcano *m_Volcano;
-        CMatrixEffectRepair *m_Repair;
-    };
+    CMatrixEffectRepair *m_Repair = nullptr;
 
     SObjectCore *m_Owner;
     int m_SideStorage;  // side storage (if owner will be killed)
@@ -282,6 +279,7 @@ class CMatrixEffectWeapon : public CMatrixEffect {
                         EWeapon type, int cooldown);
     virtual ~CMatrixEffectWeapon();
     void Fire(void);
+    static CMatrixEffectWeapon *ProjectileWeapon(CMatrixMapStatic &owner, int slot);
 
 public:
     D3DXVECTOR3 GetPos() { return m_Pos; }
@@ -290,12 +288,20 @@ public:
     EWeapon GetWeaponType(void) const { return m_Type; }
     float GetWeaponDist(void) const { return m_WeaponDist * m_WeaponCoefficient; }
     friend class CMatrixEffect;
+    friend class CMatrixEffectFlame;
+    friend class CMatrixEffectRepair;
 
     static void WeaponHit(CMatrixMapStatic *hiti, const D3DXVECTOR3 &pos, uintptr_t user, DWORD flags);
 
     void SetOwner(CMatrixMapStatic *ms);
     int GetSideStorage(void) const { return m_SideStorage; };
     CMatrixMapStatic *GetOwner(void);
+
+    bool CaptureProjectileSource(bool skip_owner, BattleSnapshot::ProjectileSource &state);
+    static CMatrixEffectWeapon *FindProjectileWeapon(const BattleSnapshot::ProjectileSource &state, EWeapon type);
+    static CMatrixEffectWeapon *CreateRetiredProjectileWeapon(const BattleSnapshot::ProjectileSource &state,
+        EWeapon type, const D3DXVECTOR3 &position, float range, CMatrixMapStatic *owner = nullptr);
+    void RetainProjectile();
 
     virtual void BeforeDraw(void){};
     virtual void Draw(void) const override{};
@@ -320,6 +326,12 @@ public:
 
     void ResetFireCount(void) { m_FireCount = 0; }
     int GetFireCount(void) const { return m_FireCount; }
+
+    // The owner and callback come from normal object construction. The effects
+    // restore stage reconnects any in-flight projectiles separately.
+    bool CaptureTiming(BattleSnapshot::WeaponTiming &state) const;
+    bool CanRestoreTiming(const BattleSnapshot::WeaponTiming &state) const;
+    void RestoreTiming(const BattleSnapshot::WeaponTiming &state);
 
     void ModifyCoolDown(float addk) { m_CoolDown += m_CoolDown * addk; }
     void ModifyDist(float addk) { m_WeaponDist += m_WeaponDist * addk; }

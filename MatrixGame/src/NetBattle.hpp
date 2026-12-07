@@ -121,6 +121,7 @@ struct Options {
     int manual_control = 1, manual_bonus = 1;
     int wait_s = 300;  // how long the host waits for people and a client for the host
     bool rejoin = false;  // --net-rejoin
+    bool rejoin_replay = false; // a rejected snapshot reloads using the command history
     bool host_back = false;  // --net-host-back
     std::string rejoin_key;
     int test_crash_ms = -1;
@@ -166,6 +167,7 @@ struct Start {
     std::string map_hash;  // the host's map file (Lobby::State::map_hash): a client that lacks it reads its copy
                            // (MapShare); empty: not given
     // Host: the lobby's delay was Auto: in the battle it follows the pings both ways; else config.delay is the least.
+    bool rejoin_snapshot = false;
     bool delay_auto = true;
     std::vector<int> client_sides;  // host's connected clients, in lobby join order; sides may repeat in co-op
 };

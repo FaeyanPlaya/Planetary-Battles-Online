@@ -8,10 +8,13 @@
 #include "MatrixProgressBar.hpp"
 #include "Effects/MatrixEffect.hpp"
 
+#include <optional>
+
 class CMatrixBuilding;
 class CMatrixRovotAI;
 class CMatrixSideUnit;
 class CMatrixEffectSelection;
+namespace BattleSnapshot { struct QueuedCannon; struct CannonState; struct CannonWreck; }
 
 #define CANNON_FIRE_THINK_PERIOD 100
 #define CANNON_NULL_TARGET_TIME  1000
@@ -169,6 +172,16 @@ public:
 public:
     CMatrixCannon(void);
     ~CMatrixCannon();
+
+    std::optional<BattleSnapshot::QueuedCannon> CaptureQueuedCannon() const;
+    // The roster registers the restored turret and binds it to its factory.
+    static CMatrixCannon *RecreateQueuedCannon(const BattleSnapshot::QueuedCannon &cannon);
+    std::optional<BattleSnapshot::CannonState> CaptureSnapshotState() const;
+    // The map takes ownership and restores the roster before linking targets.
+    static CMatrixCannon *RecreateDeployedCannon(const BattleSnapshot::CannonState &cannon);
+    bool RestoreSnapshotState(const BattleSnapshot::CannonState &cannon);
+    std::optional<BattleSnapshot::CannonWreck> CaptureWreck() const;
+    static CMatrixCannon *RecreateWreck(const BattleSnapshot::CannonWreck &state);
 
     void DIPTakt(float ms);
 

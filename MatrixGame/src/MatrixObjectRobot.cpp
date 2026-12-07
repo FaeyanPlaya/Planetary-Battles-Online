@@ -15,6 +15,7 @@
 #include "MatrixRenderPipeline.hpp"
 #include "ShadowStencil.hpp"
 #include "MatrixRobot.hpp"
+#include "BattleSnapshotRobot.hpp"
 #include "ModHooks.hpp"
 
 #include "Effects/MatrixEffectElevatorField.hpp"
@@ -38,6 +39,8 @@ CMatrixRobot::CMatrixRobot() : CMatrixMapStatic(), m_Animation(ANIMATION_OFF), m
     m_PosX = m_PosY = 0.0f;
 
     m_Side = 0;
+    SetBase(nullptr);
+    m_HitPoint = m_HitPointMax = m_MaxHitPointInversed = 0.0f;
 
     m_UnitCnt = 0;
     ZeroMemory(m_Unit, sizeof(m_Unit));
@@ -1002,6 +1005,11 @@ endanim:;
 
 void SMatrixRobotUnit::PrepareForDIP(void) {
     DTRACE();
+    const auto kind = u1.s1.m_Kind;
+    const bool mounted = m_Type == MRT_WEAPON;
+    const int slot = mounted ? u1.s1.m_Slot : 0;
+    const int link = mounted ? u1.s1.m_LinkMatrix : 0;
+    const bool invert = mounted && u1.s1.m_Invert != 0;
     if (u1.s1.m_ShadowStencil) {
         HDelete(CVOShadowStencil, u1.s1.m_ShadowStencil, g_MatrixHeap);
         u1.s1.m_ShadowStencil = nullptr;
@@ -1014,6 +1022,10 @@ void SMatrixRobotUnit::PrepareForDIP(void) {
     new(&Smoke()) SEffectHandler(DEBUG_CALL_INFO);
 #endif
     Smoke().effect = NULL;
+    u1.s2.m_Kind = kind;
+    u1.s2.m_Slot = slot;
+    u1.s2.m_LinkMatrix = link;
+    u1.s2.m_Invert = invert;
 }
 
 void CMatrixRobot::ApplyNaklon(const D3DXVECTOR3 &dir) {
@@ -1628,6 +1640,73 @@ void CMatrixRobot::SwitchAnimation(EAnimation a) {
 SPneumaticData *CMatrixRobot::m_Pneumaic;
 
 int g_fcnt;
+
+std::optional<BattleSnapshot::RobotPose> CMatrixRobot::CaptureSnapshotPose() const {
+    using namespace BattleSnapshot;
+    if (m_CurrState == ROBOT_DIP || m_UnitCnt <= 0 || m_UnitCnt > MR_MAXUNIT) return std::nullopt;
+    const bool cached = std::abs(std::int64_t(m_CalcBoundsLastTime) - g_MatrixMap->GetTime()) < 100;
+    const bool linked = FLAG(m_ObjectState, ROBOT_FLAG_LINKED);
+    const D3DXVECTOR3 zero(0, 0, 0);
+    RobotPose pose{m_Core->m_Matrix, m_Core->m_IMatrix, GetGeoCenter(),
+                   cached ? m_CalcBoundMin : zero, cached ? m_CalcBoundMax : zero,
+                   linked ? m_ChassisData.u1.s4.m_LinkPos : D3DXVECTOR2(0, 0),
+                   GetRadius(), static_cast<const CMatrixRobotAI *>(this)->GetMaxSpeed(),
+                   m_Animation, cached ? m_CalcBoundsLastTime : -1,
+                   linked ? m_ChassisData.u1.s4.m_LinkPrevFrame : 0, m_TimeWithBase,
+                   m_RChange & robot_pose_dirty, m_ObjectState & robot_pose_flags, {}};
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Unit[i];
+        if (!unit.m_Graph) return std::nullopt;
+        pose.units.push_back({unit.m_Matrix, unit.u1.s1.m_IMatrix, unit.m_Graph->GetState(),
+                              unit.u1.s1.m_Angle, unit.u1.s1.m_NextAnimTime});
+    }
+    if (!valid_robot_pose(pose)) return std::nullopt;
+    return pose;
+}
+
+bool CMatrixRobot::RestoreSnapshotPose(const BattleSnapshot::RobotPose &pose) {
+    using namespace BattleSnapshot;
+    if (!valid_robot_pose(pose) || pose.units.size() != std::size_t(m_UnitCnt) ||
+        (pose.bounds_time >= 0 && (pose.bounds_time > g_MatrixMap->GetTime() ||
+                                   g_MatrixMap->GetTime() - pose.bounds_time >= 100)))
+        return false;
+    const bool linked = FLAG(pose.flags, ROBOT_FLAG_LINKED);
+    if (linked && (m_Unit[0].u1.s1.m_Kind != RUK_CHASSIS_PNEUMATIC || !m_Pneumaic || pose.linked_frame >= g_fcnt))
+        return false;
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &a = pose.units[i].animation;
+        auto *model = m_Unit[i].m_Graph ? m_Unit[i].m_Graph->VO() : nullptr;
+        if (!model || a.anim >= model->GetAnimCount() || a.frame >= model->GetAnimFramesCount(a.anim) ||
+            a.vo_frame >= model->GetFramesCnt() || a.vo_frame != model->GetAnimFrameIndex(a.anim, a.frame))
+            return false;
+    }
+    m_Core->m_Matrix = pose.matrix;
+    m_Core->m_IMatrix = pose.inverse;
+    m_Core->m_GeoCenter = pose.center;
+    m_Core->m_Radius = pose.radius;
+    m_CalcBoundsLastTime = pose.bounds_time < 0 ? g_MatrixMap->GetTime() - 101 : pose.bounds_time;
+    m_CalcBoundMin = pose.bounds_min;
+    m_CalcBoundMax = pose.bounds_max;
+    m_Animation = static_cast<EAnimation>(pose.animation);
+    m_RChange = (m_RChange & ~robot_pose_dirty) | pose.dirty_transform;
+    m_ObjectState = (m_ObjectState & ~robot_pose_flags) | pose.flags;
+    m_TimeWithBase = pose.base_time;
+    AsRobot()->SetMaxSpeed(pose.max_speed);
+    if (linked) {
+        m_ChassisData.u1.s4.m_LinkPos = pose.linked_foot;
+        m_ChassisData.u1.s4.m_LinkPrevFrame = pose.linked_frame;
+    }
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        auto &unit = m_Unit[i];
+        const auto &part = pose.units[i];
+        unit.m_Matrix = part.matrix;
+        unit.u1.s1.m_IMatrix = part.inverse;
+        unit.u1.s1.m_Angle = part.angle;
+        unit.u1.s1.m_NextAnimTime = part.next_animation_time;
+        unit.m_Graph->SetState(part.animation);
+    }
+    return true;
+}
 
 void CMatrixRobot::LinkPneumatic(void) {
     if (!FLAG(m_ObjectState, ROBOT_FLAG_LINKED))

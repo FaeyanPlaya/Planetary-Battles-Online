@@ -5,6 +5,8 @@
 
 #pragma once
 
+namespace BattleSnapshot { struct FlameProjectile; struct FlamePuffState; }
+
 // flame for flamethrower
 
 #define FLAME_NUM_BILLS 10
@@ -49,8 +51,10 @@ class CFlamePuff : public CMain {
     CFlamePuff *m_Next;
     CFlamePuff *m_Prev;
 
-    CFlamePuff(CMatrixEffectFlame *owner, const D3DXVECTOR3 &start, const D3DXVECTOR3 &dir, const D3DXVECTOR3 &speed);
+    CFlamePuff(CMatrixEffectFlame *owner, const D3DXVECTOR3 &start, const D3DXVECTOR3 &dir, const D3DXVECTOR3 &speed,
+               const BattleSnapshot::FlamePuffState *restored = nullptr);
     ~CFlamePuff();
+    BattleSnapshot::FlamePuffState CaptureSnapshotState() const;
 
 public:
     friend class CMatrixEffectFlame;
@@ -68,20 +72,22 @@ class CMatrixEffectFlame : public CMatrixEffect {
 
     CFlamePuff *m_Stream;
 
-    DWORD m_User;
+    uintptr_t m_User;
     FIRE_END_HANDLER m_Handler;
     DWORD m_hitmask;
     CMatrixMapStatic *m_skip;
+    bool m_SkipWeaponOwner;
 
     float m_TTL;
     float _m_TTL;
 
     SEffectHandler m_Smokes;
 
-    CMatrixEffectFlame(float ttl, DWORD hitmask, CMatrixMapStatic *skip, DWORD user, FIRE_END_HANDLER handler);
+    CMatrixEffectFlame(float ttl, DWORD hitmask, CMatrixMapStatic *skip, uintptr_t user, FIRE_END_HANDLER handler);
     virtual ~CMatrixEffectFlame();
 
     void CreateSmoke(const D3DXVECTOR3 &pos);
+    void LinkPuff(CFlamePuff *puff);
 
 public:
     friend class CMatrixEffect;
@@ -97,4 +103,8 @@ public:
     void AddPuff(const D3DXVECTOR3 &start, const D3DXVECTOR3 &dir, const D3DXVECTOR3 &speed);
     void SubPuff(CFlamePuff *puf);
     void Break(void) { m_Stream = NULL; };
+    bool CaptureProjectile(BattleSnapshot::FlameProjectile &state) const;
+    static bool CanBindSnapshot(const CMatrixEffectWeapon &weapon);
+    static CMatrixEffectFlame *RestoreProjectile(const BattleSnapshot::FlameProjectile &state,
+                                                 CMatrixEffectWeapon *weapon);
 };

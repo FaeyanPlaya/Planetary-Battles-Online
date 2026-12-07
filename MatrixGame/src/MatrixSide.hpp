@@ -377,6 +377,8 @@ struct SMatrixLogicRegion {
  *
  */
 class CMatrixSideUnit : public CMain {
+    friend class CMatrixMapLogic;
+
 public:
     // In map options
     int m_TimeNextBomb;

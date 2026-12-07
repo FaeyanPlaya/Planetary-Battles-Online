@@ -5,8 +5,14 @@
 
 #include <new>
 #include <algorithm>
+#include <cmath>
 
 #include "MatrixRobot.hpp"
+#include "BattleSnapshotRobot.hpp"
+#include "BattleSnapshotWreck.hpp"
+#include <memory>
+#include "BattleSnapshotCombat.hpp"
+#include "Commands.hpp"
 #include "DelayedDamage.hpp"
 #include "Mods.hpp"
 #include "ModHooks.hpp"
@@ -16,6 +22,7 @@
 #include "MatrixObjectCannon.hpp"
 #include "MatrixFlyer.hpp"
 #include "Interface/CInterface.h"
+#include "Interface/CConstructor.h"
 
 #include "Effects/MatrixEffectShleif.hpp"
 #include "Effects/MatrixEffectElevatorField.hpp"
@@ -36,6 +43,7 @@ using Input::isKeyPressed;
 } // namespace
 
 size_t CMatrixRobotAI::nextUID{0};
+size_t CMatrixRobotAI::nextCollisionId{0};
 
 void SWeaponRepairData::Release(void) {
     m_b0.Release();
@@ -154,6 +162,10 @@ CMatrixRobotAI::CMatrixRobotAI()
 
     m_MovePathCnt = 0;
     m_MovePathCur = 0;
+    m_MovePathDist = 0;
+    m_MovePathDistFollow = 0;
+    m_MoveTestPos = D3DXVECTOR2(0, 0);
+    m_MoveTestChange = 0;
 
     m_defHitPoint = Float2Int(m_HitPoint);
     m_nLastCollideFrame = 0;
@@ -432,46 +444,35 @@ void CMatrixRobotAI::LogicTakt(int ms) {
             CMatrixEffect::CreateShleif(&m_Ablaze);
         }
 
-        if (m_Ablaze.effect != NULL) {
-            //((CMatrixEffectShleif *)m_Ablaze.effect)->SetTTL(1000);
+        // The visual trail may be absent on a restoring client or at the effect cap.
+        while (g_MatrixMap->GetTime() > m_NextTimeAblaze) {
+            m_NextTimeAblaze += OBJECT_ROBOT_ABLAZE_PERIOD_EFFECT;
 
-            while (g_MatrixMap->GetTime() > m_NextTimeAblaze) {
-                m_NextTimeAblaze += OBJECT_ROBOT_ABLAZE_PERIOD_EFFECT;
+            D3DXVECTOR3 dir, pos;
+            float t;
 
-                D3DXVECTOR3 dir, pos;
-                float t;
-
-                int cnt = 4;
-                do {
-                    pos.x = m_Core->m_Matrix._41 + FSRND(m_Core->m_Radius);
-                    pos.y = m_Core->m_Matrix._42 + FSRND(m_Core->m_Radius);
-                    pos.z = m_Core->m_Matrix._43 + FRND(m_Core->m_Radius * 2);
-                    auto tmp = D3DXVECTOR3(m_Core->m_Matrix._41 - pos.x,
-                                           m_Core->m_Matrix._42 - pos.y,
-                                           m_Core->m_Matrix._43 - pos.z);
-                    D3DXVec3Normalize(&dir, &tmp);
-                }
-                while (!PickFull(pos, dir, &t) && (--cnt > 0));
-
-                if (cnt > 0) {
-                    ((CMatrixEffectShleif *)m_Ablaze.effect)
-                            ->AddFire(pos + dir * (t + 2), 100, 1500, 30, 2.5f, false, 1.0f / 35.0f);
-                }
-
-                for (int i = 0; i < OBJECT_ROBOT_ABLAZE_PERIOD_EFFECT; i += OBJECT_ROBOT_ABLAZE_PERIOD)
-                    if (Damage(WEAPON_ABLAZE, pos, dir, m_LastDelayDamageSide, NULL))
-                        return;
+            int cnt = 4;
+            do {
+                pos.x = m_Core->m_Matrix._41 + FSRND(m_Core->m_Radius);
+                pos.y = m_Core->m_Matrix._42 + FSRND(m_Core->m_Radius);
+                pos.z = m_Core->m_Matrix._43 + FRND(m_Core->m_Radius * 2);
+                auto tmp = D3DXVECTOR3(m_Core->m_Matrix._41 - pos.x,
+                                       m_Core->m_Matrix._42 - pos.y,
+                                       m_Core->m_Matrix._43 - pos.z);
+                D3DXVec3Normalize(&dir, &tmp);
             }
+            while (!PickFull(pos, dir, &t) && (--cnt > 0));
+
+            if (cnt > 0 && m_Ablaze.effect) {
+                static_cast<CMatrixEffectShleif *>(m_Ablaze.effect)
+                        ->AddFire(pos + dir * (t + 2), 100, 1500, 30, 2.5f, false, 1.0f / 35.0f);
+            }
+
+            for (int i = 0; i < OBJECT_ROBOT_ABLAZE_PERIOD_EFFECT; i += OBJECT_ROBOT_ABLAZE_PERIOD)
+                if (Damage(WEAPON_ABLAZE, pos, dir, m_LastDelayDamageSide, NULL))
+                    return;
         }
     }
-    // else
-    //{
-    //    if (m_Ablaze.effect != NULL)
-    //    {
-    //        m_Ablaze.Release();
-    //    }
-
-    //}
 
     DCP();
     if (IsShorted()) {
@@ -1971,7 +1972,7 @@ bool CMatrixRobotAI::Damage(
         if ((!GetEnv()->m_TargetAttack || GetEnv()->m_TargetAttack->IsCannon()) &&
             (g_MatrixMap->GetTime() - GetEnv()->m_LastHitTarget) > 4000 &&
             (g_MatrixMap->GetTime() - GetEnv()->m_TargetChange) > 1000) {
-            GetEnv()->m_TargetLast = GetEnv()->m_TargetAttack;
+            GetEnv()->UpdatePreviousAttackTarget();
             GetEnv()->m_TargetAttack = attaker;
             GetEnv()->m_TargetChange = g_MatrixMap->GetTime();
         }
@@ -2117,7 +2118,7 @@ bool CMatrixRobotAI::Damage(
 
         DCP();
 
-        if (m_Unit[0].u1.s1.m_Kind == RUK_CHASSIS_ANTIGRAVITY && m_Unit[0].m_Type == MRT_CHASSIS) {
+        if (m_Unit[0].u1.s2.m_Kind == RUK_CHASSIS_ANTIGRAVITY && m_Unit[0].m_Type == MRT_CHASSIS) {
             m_ChassisData.u1.s1.m_LStream->Release();
             m_ChassisData.u1.s1.m_RStream->Release();
         }
@@ -3046,7 +3047,7 @@ static bool CollisionCallback(
                                     0) {  // И движется приблезительно в одну сторону
 
                                     if ((pCurrBot->m_Velocity.x * vDist.x + pCurrBot->m_Velocity.y * vDist.y) > 0 &&
-                                        pCurrBot->UID < data->robot->UID)
+                                        pCurrBot->CollisionId() < data->robot->CollisionId())
                                         ;  // Только один из двух роботов моежт двигатся
                                     else {
                                         data->stop = true;
@@ -3148,7 +3149,7 @@ static bool CollisionCallback(
                                 0) {  // И движется приблезительно в одну сторону
 
                                 if ((pCurrBot->m_Velocity.x * vDist.x + pCurrBot->m_Velocity.y * vDist.y) > 0 &&
-                                    pCurrBot->UID < data->robot->UID)
+                                    pCurrBot->CollisionId() < data->robot->CollisionId())
                                     ;  // Только один из двух роботов моежт двигатся
                                 else {
                                     data->far_col = true;
@@ -4209,7 +4210,7 @@ void CMatrixRobotAI::HitTo(
             if (robot->GetEnv()->m_TargetAttack != NULL &&
                 robot->GetEnv()->m_TargetAttack->GetObjectType() == OBJECT_TYPE_CANNON &&
                 robot->GetEnv()->SearchEnemy(this) && (g_MatrixMap->GetTime() - GetEnv()->m_TargetChange) > 1000) {
-                GetEnv()->m_TargetLast = GetEnv()->m_TargetAttack;
+                GetEnv()->UpdatePreviousAttackTarget();
                 robot->GetEnv()->m_TargetAttack = this;
                 GetEnv()->m_TargetChange = g_MatrixMap->GetTime();
             }
@@ -4312,7 +4313,7 @@ void CMatrixRobotAI::CalcRobotMass() {
     bool normalweapon = false;
 
     float hp = 0;
-    for (int nC = 0; nC <= m_UnitCnt; nC++) {
+    for (int nC = 0; nC < m_UnitCnt; nC++) {
         if (m_Unit[nC].m_Type == MRT_CHASSIS) {
             switch (m_Unit[nC].u1.s1.m_Kind) {
                 case RUK_CHASSIS_PNEUMATIC:
@@ -4783,6 +4784,400 @@ void CMatrixRobotAI::GatherInfo(int type) {
     DCP();
 }
 
+std::optional<std::vector<RobotOrderState>> CMatrixRobotAI::CaptureOrders() const {
+    std::vector<RobotOrderState> orders;
+    orders.reserve(m_OrdersInPool);
+    for (int i = 0; i < m_OrdersInPool; ++i) {
+        const auto &order = m_OrdersList[i];
+        const auto *target = order.m_ObjCore ? order.m_ObjCore->m_Object : nullptr;
+        if (target && target->GetSimId() <= 0) return std::nullopt;
+        orders.push_back({order.m_OrderType, order.m_OrderPhase, order.m_Param1, order.m_Param2, order.m_Param3,
+                          order.m_Param4, target ? target->GetSimId() : 0});
+    }
+    return orders;
+}
+
+bool CMatrixRobotAI::RestoreOrders(std::span<const RobotOrderState> orders) {
+    if (m_OrdersInPool != 0 || orders.size() > MAX_ORDERS) return false;
+    CMatrixMapStatic *targets[MAX_ORDERS]{};
+    for (std::size_t i = 0; i < orders.size(); ++i) {
+        const auto &order = orders[i];
+        if (order.type < ROT_EMPTY_ORDER || order.type > ROT_STOP_CAPTURE ||
+            order.phase < ROP_EMPTY_PHASE || order.phase > ROP_GETING_LOST ||
+            !std::isfinite(order.x) || !std::isfinite(order.y) || !std::isfinite(order.z) || order.target_sim_id < 0)
+            return false;
+        if (order.target_sim_id != 0) {
+            targets[i] = Commands::find(order.target_sim_id);
+            const bool capture = order.type == ROT_CAPTURE_FACTORY || order.type == ROT_STOP_CAPTURE;
+            if (!targets[i] || !capture || !targets[i]->IsBuilding()) return false;
+        }
+    }
+    for (std::size_t i = 0; i < orders.size(); ++i) {
+        const auto &order = orders[i];
+        auto &slot = m_OrdersList[i];
+        slot.SetOrder(order.type, order.x, order.y, order.z, order.extra);
+        slot.SetPhase(order.phase);
+        if (targets[i]) slot.m_ObjCore = targets[i]->GetCore(DEBUG_CALL_INFO);
+    }
+    m_OrdersInPool = static_cast<int>(orders.size());
+    return true;
+}
+
+std::optional<BattleSnapshot::RobotAssembly> CMatrixRobotAI::CaptureAssembly(bool wreck_model) const {
+    using namespace BattleSnapshot;
+    if (m_UnitCnt <= 0 || m_UnitCnt > MR_MAXUNIT || wreck_model != (m_CurrState == ROBOT_DIP))
+        return std::nullopt;
+    RobotAssembly assembly{m_Side, m_Team, m_GroupLogic,
+                           static_cast<std::uint32_t>(wreck_model ? ROBOT_FALLING : m_CurrState),
+                           m_ObjectState & robot_assembly_flags, wreck_model ? 0.0f : m_HitPoint, m_HitPointMax, m_SelfRepair,
+                           {m_PosX, m_PosY}, m_Forward, m_HullForward, {}};
+    assembly.parts.reserve(m_UnitCnt);
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Unit[i];
+        RobotPart part{unit.m_Type, wreck_model ? unit.u1.s2.m_Kind : unit.u1.s1.m_Kind, 0, 0, 0};
+        if (wreck_model) {
+            part.slot = unit.u1.s2.m_Slot;
+            part.mount = unit.u1.s2.m_LinkMatrix;
+            part.inverted = unit.u1.s2.m_Invert;
+        }
+        else if (unit.m_Type == MRT_WEAPON) {
+            part.slot = unit.u1.s1.m_Slot;
+            part.mount = unit.u1.s1.m_LinkMatrix;
+            part.inverted = unit.u1.s1.m_Invert != 0;
+        }
+        assembly.parts.push_back(part);
+    }
+    if (!valid_robot_assembly(assembly)) return std::nullopt;
+    return assembly;
+}
+
+CMatrixRobotAI *CMatrixRobotAI::RecreateAssembly(const BattleSnapshot::RobotAssembly &assembly) {
+    using namespace BattleSnapshot;
+    if (!g_MatrixMap || !valid_robot_assembly(assembly)) return nullptr;
+    const auto &map = *g_MatrixMap;
+    const auto &p = assembly.position;
+    const bool airborne = assembly.state == ROBOT_CARRYING || assembly.state == ROBOT_FALLING;
+    if (airborne ? (std::abs(p.x) > 1000000 || std::abs(p.y) > 1000000) :
+        (p.x < 0 || p.y < 0 || p.x >= map.m_SizeMove.x * GLOBAL_SCALE_MOVE || p.y >= map.m_SizeMove.y * GLOBAL_SCALE_MOVE))
+        return nullptr;
+    const auto sides = std::span(map.m_Side, map.m_SideCnt);
+    if (assembly.side != 0 && std::none_of(sides.begin(), sides.end(), [&](const auto &side) {
+            return side.m_Id == assembly.side;
+        }))
+        return nullptr;
+
+    // The logical constructor slot and the physical attachment can differ.
+    // Validate the captured attachment against the loaded hull before using it.
+    if (assembly.parts.size() > 2) {
+        const auto &mounts = map.m_RobotWeaponMatrix[assembly.parts[1].kind - 1];
+        if (mounts.cnt < 0 || mounts.cnt > ROBOT_WEAPONS_PER_ROBOT_CNT) return nullptr;
+        unsigned used = 0;
+        for (const auto &part : assembly.parts) {
+            if (part.type != MRT_WEAPON) continue;
+            int i = 0;
+            for (; i < mounts.cnt; ++i) {
+                const auto &mount = mounts.list[i];
+                if (mount.id == part.mount && (mount.access_invert & (1u << (part.kind - 1))) &&
+                    ((mount.access_invert >> 31) != 0) == (part.inverted != 0))
+                    break;
+            }
+            if (i == mounts.cnt || (used & (1u << i))) return nullptr;
+            used |= 1u << i;
+        }
+    }
+
+    auto *robot = HNew(g_MatrixHeap) CMatrixRobotAI;
+    robot->SetBase(nullptr);
+    for (const auto &part : assembly.parts) {
+        const int i = robot->m_UnitCnt;
+        robot->UnitInsert(i, static_cast<ERobotUnitType>(part.type), static_cast<ERobotUnitKind>(part.kind));
+        if (part.type == MRT_WEAPON) {
+            auto &unit = robot->m_Unit[i].u1.s1;
+            unit.m_LinkMatrix = part.mount;
+            unit.m_Slot = part.slot;
+            unit.m_Invert = part.inverted;
+        }
+    }
+    robot->m_Side = assembly.side;
+    robot->SetTeam(assembly.team);
+    robot->SetGroupLogic(assembly.logic_group);
+    // A staged robot has no carrier until both objects are registered and their IDs are assigned.
+    robot->m_CurrState = assembly.state == ROBOT_CARRYING ? ROBOT_FALLING : static_cast<ERobotState>(assembly.state);
+    robot->m_ObjectState |= assembly.flags;
+    robot->m_PosX = p.x;
+    robot->m_PosY = p.y;
+    robot->m_Forward = assembly.forward;
+    robot->m_HullForward = assembly.hull_forward;
+    robot->m_ShadowType = g_Config.m_RobotShadow;
+    robot->RobotWeaponInit();
+    robot->CalcRobotMass();
+    robot->InitMaxHitpoint(assembly.max_hit_points);
+    robot->m_HitPoint = assembly.hit_points;
+    robot->m_SelfRepair = assembly.self_repair;
+    robot->MapPosCalc();
+    robot->RNeed(MR_Graph);
+    GetConstructionName(robot);
+    return robot;
+}
+
+std::optional<BattleSnapshot::RobotWreck> CMatrixRobotAI::CaptureWreck() const {
+    using namespace BattleSnapshot;
+    auto model = CaptureAssembly(true);
+    if (!model) return std::nullopt;
+    auto *base = GetBase();
+    if (base && (!base->InLT() || base->GetSimId() <= 0)) return std::nullopt;
+    WreckState wreck{base ? base->GetSimId() : 0, base ? m_TimeWithBase : 0, m_ObjectState & wreck_flags,
+                     GetAblazeTTL(), GetShortedTTL(), m_HitPoint, m_HitPointMax, GetRadius(),
+                     GetGeoCenter(), m_Core->m_Matrix, {}};
+    for (int i = 0; i < m_UnitCnt; ++i) {
+        const auto &unit = m_Unit[i];
+        if (!unit.m_Graph) return std::nullopt;
+        auto fragment = capture_fragment(*unit.m_Graph, unit.m_Matrix, unit.u1.s2.m_TTL);
+        if (fragment.ttl > 0) {
+            fragment.position = unit.u1.s2.m_Pos;
+            fragment.velocity = unit.u1.s2.m_Velocity;
+            fragment.rotation = D3DXVECTOR3(unit.u1.s2.m_dp, unit.u1.s2.m_dr, unit.u1.s2.m_dy);
+        }
+        wreck.fragments.push_back(fragment);
+    }
+    if (!valid_wreck(wreck, MR_MAXUNIT)) return std::nullopt;
+    return RobotWreck{std::move(*model), std::move(wreck)};
+}
+
+CMatrixRobotAI *CMatrixRobotAI::RecreateWreck(const BattleSnapshot::RobotWreck &state) {
+    using namespace BattleSnapshot;
+    const auto &wreck = state.wreck;
+    if (state.model.state != ROBOT_FALLING || state.model.hit_points != 0 ||
+        state.model.parts.size() != wreck.fragments.size() || !valid_wreck(wreck, MR_MAXUNIT))
+        return nullptr;
+    const auto destroy = [](CMatrixRobotAI *robot) { HDelete(CMatrixRobotAI, robot, g_MatrixHeap); };
+    std::unique_ptr<CMatrixRobotAI, decltype(destroy)> robot(RecreateAssembly(state.model), destroy);
+    if (!robot) return nullptr;
+    for (int i = 0; i < robot->m_UnitCnt; ++i) {
+        auto *graph = robot->m_Unit[i].m_Graph;
+        if (!graph || !valid_fragment_model(wreck.fragments[i], *graph)) return nullptr;
+    }
+    if (!D3DXMatrixInverse(&robot->m_Core->m_IMatrix, nullptr, &wreck.matrix)) return nullptr;
+    robot->m_ShadowType = SHADOW_OFF;
+    for (int i = 0; i < robot->m_WeaponsCnt; ++i) {
+        if (robot->m_Weapons[i].IsEffectPresent()) robot->m_Weapons[i].Release();
+    }
+    robot->m_WeaponsCnt = 0;
+    if (robot->m_Unit[0].u1.s1.m_Kind == RUK_CHASSIS_ANTIGRAVITY) {
+        robot->m_ChassisData.u1.s1.m_LStream->Release();
+        robot->m_ChassisData.u1.s1.m_RStream->Release();
+    }
+    robot->m_CurrState = ROBOT_DIP;
+    for (int i = 0; i < robot->m_UnitCnt; ++i) {
+        auto &unit = robot->m_Unit[i];
+        const auto &fragment = wreck.fragments[i];
+        unit.PrepareForDIP();
+        unit.u1.s2.m_Pos = fragment.position;
+        unit.u1.s2.m_Velocity = fragment.velocity;
+        unit.u1.s2.m_TTL = fragment.ttl;
+        unit.u1.s2.m_dp = fragment.rotation.x;
+        unit.u1.s2.m_dr = fragment.rotation.y;
+        unit.u1.s2.m_dy = fragment.rotation.z;
+        restore_fragment_model(fragment, *unit.m_Graph, unit.m_Matrix);
+    }
+    robot->m_Core->m_Matrix = wreck.matrix;
+    robot->m_Core->m_GeoCenter = wreck.center;
+    robot->m_Core->m_Radius = wreck.radius;
+    robot->m_ObjectState = (robot->m_ObjectState & ~wreck_flags) | wreck.flags;
+    robot->InitMaxHitpoint(wreck.max_health);
+    robot->m_HitPoint = wreck.health;
+    robot->SetAblazeTTL(wreck.ablaze_ms);
+    robot->SetShortedTTL(wreck.shorted_ms);
+    return robot.release();
+}
+
+std::optional<BattleSnapshot::RobotCombat> CMatrixRobotAI::CaptureCombat() const {
+    using namespace BattleSnapshot;
+    if (!IsLiveRobot() || m_WeaponsCnt < 0 || m_WeaponsCnt > MAX_WEAPON_CNT)
+        return std::nullopt;
+    RobotCombat state{{m_HitPoint, m_HitPointMax, m_ObjectState & damage_status_flags,
+                       GetAblazeTTL(), GetShortedTTL(), IsAblaze() ? m_NextTimeAblaze : 0,
+                       IsShorted() ? m_NextTimeShorted : 0, m_LastDelayDamageSide},
+                      m_WeaponDir, m_Strength, static_cast<int>(m_PrevTurnSign), static_cast<int>(m_HullRotCnt), {}, {}};
+    state.weapons.reserve(m_WeaponsCnt);
+    for (int i = 0; i < m_WeaponsCnt; ++i) {
+        const auto &weapon = m_Weapons[i];
+        BotWeaponState saved{{}, weapon.m_Heat, weapon.m_HeatPeriod, weapon.m_CoolDownPeriod,
+                             weapon.m_HeatMod, weapon.m_CoolDownMod, weapon.m_On != 0};
+        if (!weapon.m_Weapon || !weapon.m_Weapon->CaptureTiming(saved.timing)) return std::nullopt;
+        state.weapons.push_back(saved);
+    }
+    for (int i = 0; i < m_CaptureCandidatesCnt; ++i) {
+        const auto &candidate = m_CaptureCandidates[i];
+        auto *building = candidate.bcore ? candidate.bcore->m_Object : nullptr;
+        if (building && (!building->IsBuilding() || !building->InLT() || building->GetSimId() <= 0))
+            return std::nullopt;
+        state.capture_candidates.push_back({building ? building->GetSimId() : 0, candidate.tbc});
+    }
+    if (!valid_robot_combat(state)) return std::nullopt;
+    return state;
+}
+
+bool CMatrixRobotAI::RestoreCombat(const BattleSnapshot::RobotCombat &state) {
+    using namespace BattleSnapshot;
+    if (!IsLiveRobot() || !valid_robot_combat(state) || state.weapons.size() != static_cast<std::size_t>(m_WeaponsCnt))
+        return false;
+    for (std::size_t i = 0; i < state.weapons.size(); ++i)
+        if (!m_Weapons[i].m_Weapon || !m_Weapons[i].m_Weapon->CanRestoreTiming(state.weapons[i].timing))
+            return false;
+    std::array<CMatrixBuilding *, MAX_CAPTURE_CANDIDATES> candidates{};
+    for (std::size_t i = 0; i < state.capture_candidates.size(); ++i) {
+        const int id = state.capture_candidates[i].building;
+        if (!id) continue;
+        auto *building = Commands::find(id);
+        if (!building || !building->IsBuilding()) return false;
+        candidates[i] = building->AsBuilding();
+    }
+
+    const auto &status = state.damage;
+    InitMaxHitpoint(status.max_health);
+    m_HitPoint = status.health;
+    m_ObjectState = (m_ObjectState & ~damage_status_flags) | status.flags;
+    SetAblazeTTL(status.ablaze_ms);
+    SetShortedTTL(status.shorted_ms);
+    m_NextTimeAblaze = status.next_ablaze;
+    m_NextTimeShorted = status.next_shorted;
+    m_LastDelayDamageSide = status.credited_side;
+    m_WeaponDir = state.aim;
+    m_Strength = state.strength;
+    m_PrevTurnSign = state.turn_sign;
+    m_HullRotCnt = state.hull_turn_ticks;
+    for (std::size_t i = 0; i < state.weapons.size(); ++i) {
+        const auto &saved = state.weapons[i];
+        auto &weapon = m_Weapons[i];
+        weapon.m_Heat = saved.heat;
+        weapon.m_HeatPeriod = saved.heat_ms;
+        weapon.m_CoolDownPeriod = saved.cooling_ms;
+        weapon.m_HeatMod = saved.heat_gain;
+        weapon.m_CoolDownMod = saved.cooling_loss;
+        weapon.m_On = saved.enabled;
+        weapon.m_Weapon->RestoreTiming(saved.timing);
+    }
+    ClearCaptureCandidates();
+    for (std::size_t i = 0; i < state.capture_candidates.size(); ++i) {
+        auto *building = candidates[i];
+        m_CaptureCandidates[m_CaptureCandidatesCnt++] = {
+            building ? building->GetCore(DEBUG_CALL_INFO) : nullptr, state.capture_candidates[i].time_left};
+    }
+    return true;
+}
+
+RobotMotionState CMatrixRobotAI::CaptureMotion() const {
+    RobotMotionState motion{
+        {m_MapX, m_MapY}, {m_DesX, m_DesY}, m_ZoneCur, m_ZoneDes, m_ZonePathNext, {},
+        m_MovePathCur, {m_MovePath, m_MovePath + m_MovePathCnt}, m_MovePathDist, m_MovePathDistFollow,
+        m_MoveTestPos, m_MoveTestChange, {m_PosX, m_PosY}, m_Forward, m_Velocity, m_CollAvoid,
+        m_Speed, m_GroupSpeed, m_ColSpeed, m_SyncMul, m_Cols, m_ColsWeight, m_ColsWeight2
+    };
+    if (m_ZonePathCnt > 0) motion.zones.assign(m_ZonePath, m_ZonePath + m_ZonePathCnt);
+    return motion;
+}
+
+bool CMatrixRobotAI::CaptureAirState(BattleSnapshot::RobotAirState &state) const {
+    const bool carried = m_CurrState == ROBOT_CARRYING;
+    if (!carried && m_CurrState != ROBOT_FALLING) return false;
+    if (carried && (!m_CargoFlyer || m_CargoFlyer->GetCarryingRobot() != this || m_CargoFlyer->GetSimId() <= 0))
+        return false;
+    state = {carried ? m_CargoFlyer->GetSimId() : 0, m_Core->m_Matrix, m_Core->m_GeoCenter,
+             m_Core->m_Radius, m_FallingSpeed};
+    return BattleSnapshot::valid_robot_air(state);
+}
+
+bool CMatrixRobotAI::RestoreAirState(const BattleSnapshot::RobotAirState &state, CMatrixFlyer *carrier) {
+    const bool carried = m_CurrState == ROBOT_CARRYING;
+    if ((!carried && m_CurrState != ROBOT_FALLING) || !BattleSnapshot::valid_robot_air(state) ||
+        carried != (carrier != nullptr) || state.carrier != (carrier ? carrier->GetSimId() : 0) ||
+        (carrier && carrier->GetCarryingRobot() != this)) return false;
+    if (carried) {
+        m_CargoFlyer = carrier;
+        UnjoinGroup();
+    }
+    m_Core->m_Matrix = state.matrix;
+    m_FallingSpeed = state.falling_speed;
+    if (!carried) JoinToGroup();
+    m_Core->m_GeoCenter = state.center;
+    m_Core->m_Radius = state.radius;
+    return true;
+}
+
+bool CMatrixRobotAI::RestoreMotion(const RobotMotionState &motion) {
+    const int zone_count = g_MatrixMap->m_RN.m_ZoneCnt;
+    const auto &size = g_MatrixMap->m_SizeMove;
+    const auto in_map = [&](const CPoint &point) {
+        return point.x >= 0 && point.x < size.x && point.y >= 0 && point.y < size.y;
+    };
+    const auto in_zones = [&](int zone) { return zone >= 0 && zone < zone_count; };
+    if (zone_count < 0 || motion.zones.size() > static_cast<std::size_t>(zone_count) ||
+        motion.waypoints.size() > MatrixPathMoveMax)
+        return false;
+    const int zones = static_cast<int>(motion.zones.size());
+    const int waypoints = static_cast<int>(motion.waypoints.size());
+    if (!in_map(motion.cell) || !in_map(motion.destination) ||
+        (motion.current_zone != -1 && !in_zones(motion.current_zone)) ||
+        (motion.destination_zone != -1 && !in_zones(motion.destination_zone)) ||
+        motion.next_zone_index < -1 || motion.next_zone_index - 1 > zone_count ||
+        (zones > 0 && (motion.next_zone_index < 1 || motion.next_zone_index > zones)) ||
+        motion.waypoint_index < 0 ||
+        (waypoints == 0 ? motion.waypoint_index != 0 : motion.waypoint_index >= waypoints - 1) ||
+        !std::all_of(motion.zones.begin(), motion.zones.end(), in_zones) ||
+        !std::all_of(motion.waypoints.begin(), motion.waypoints.end(), in_map) ||
+        motion.last_progress_time < 0 || motion.last_progress_time > g_MatrixMap->GetTime())
+        return false;
+    for (float value : {motion.path_length, motion.path_progress, motion.last_progress_position.x,
+                        motion.last_progress_position.y, motion.position.x, motion.position.y,
+                        motion.forward.x, motion.forward.y, motion.forward.z, motion.velocity.x,
+                        motion.velocity.y, motion.velocity.z, motion.avoidance.x, motion.avoidance.y,
+                        motion.avoidance.z, motion.speed, motion.group_speed, motion.collision_speed, motion.step_scale})
+        if (!std::isfinite(value)) return false;
+    const bool airborne = m_CurrState == ROBOT_CARRYING || m_CurrState == ROBOT_FALLING;
+    if (motion.path_length < 0 || motion.path_progress < 0 || (airborne ?
+        (std::abs(motion.position.x) > 1000000 || std::abs(motion.position.y) > 1000000) :
+        (motion.position.x < 0 || motion.position.x >= size.x * GLOBAL_SCALE_MOVE ||
+         motion.position.y < 0 || motion.position.y >= size.y * GLOBAL_SCALE_MOVE)))
+        return false;
+
+    if (zones > 0 && !m_ZonePath)
+        m_ZonePath = static_cast<int *>(HAlloc(zone_count * sizeof(int), g_MatrixHeap));
+    if (zones > 0) std::copy(motion.zones.begin(), motion.zones.end(), m_ZonePath);
+    std::copy(motion.waypoints.begin(), motion.waypoints.end(), m_MovePath);
+    m_MapX = motion.cell.x;
+    m_MapY = motion.cell.y;
+    m_DesX = motion.destination.x;
+    m_DesY = motion.destination.y;
+    m_ZoneCur = motion.current_zone;
+    m_ZoneDes = motion.destination_zone;
+    m_ZonePathNext = motion.next_zone_index;
+    m_ZonePathCnt = zones;
+    m_MovePathCur = motion.waypoint_index;
+    m_MovePathCnt = waypoints;
+    m_MovePathDist = motion.path_length;
+    m_MovePathDistFollow = motion.path_progress;
+    m_MoveTestPos = motion.last_progress_position;
+    m_MoveTestChange = motion.last_progress_time;
+    m_PosX = motion.position.x;
+    m_PosY = motion.position.y;
+    m_Forward = motion.forward;
+    m_Velocity = motion.velocity;
+    m_CollAvoid = motion.avoidance;
+    m_Speed = motion.speed;
+    m_GroupSpeed = motion.group_speed;
+    m_ColSpeed = motion.collision_speed;
+    m_SyncMul = motion.step_scale;
+    m_Cols = motion.collisions;
+    m_ColsWeight = motion.collision_weight;
+    m_ColsWeight2 = motion.collision_weight_2;
+    // Discard the bounds calculated at the replacement robot's spawn.
+    m_CalcBoundsLastTime = g_MatrixMap->GetTime() - 101;
+    RChange(MR_Matrix | MR_Rotate | MR_Pos | MR_ShadowStencil | MR_ShadowProjGeom | MR_ShadowProjTex);
+    if (!airborne) JoinToGroup();
+    return true;
+}
+
 SOrder *CMatrixRobotAI::AllocPlaceForOrderOnTop(void) {
     if (m_OrdersInPool >= MAX_ORDERS)
         return NULL;
@@ -5060,7 +5455,8 @@ void CMatrixRobotAI::TaktCaptureCandidate(int ms) {
     for (int i = 0; i < m_CaptureCandidatesCnt;) {
         m_CaptureCandidates[i].tbc -= ms;
         if (m_CaptureCandidates[i].tbc < 0) {
-            CMatrixBuilding *b = (CMatrixBuilding *)m_CaptureCandidates[i].bcore->m_Object;
+            auto *core = m_CaptureCandidates[i].bcore;
+            auto *b = core && core->m_Object ? core->m_Object->AsBuilding() : nullptr;
             if (b != NULL && b->m_Side != m_Side) {
                 if (b->m_Capturer == NULL) {
                     if (bc) {
@@ -5077,7 +5473,7 @@ void CMatrixRobotAI::TaktCaptureCandidate(int ms) {
                 }
             }
             else {
-                m_CaptureCandidates[i].bcore->Release();
+                if (core) core->Release();
                 m_CaptureCandidates[i] = m_CaptureCandidates[--m_CaptureCandidatesCnt];
                 continue;
             }
@@ -5093,9 +5489,8 @@ void CMatrixRobotAI::TaktCaptureCandidate(int ms) {
 
 void CMatrixRobotAI::ClearCaptureCandidates(void) {
     DTRACE();
-    for (int i = 0; i < m_CaptureCandidatesCnt; ++i) {
-        m_CaptureCandidates[i].bcore->Release();
-    }
+    for (int i = 0; i < m_CaptureCandidatesCnt; ++i)
+        if (auto *core = m_CaptureCandidates[i].bcore) core->Release();
     m_CaptureCandidatesCnt = 0;
 }
 
@@ -5112,7 +5507,7 @@ void CMatrixRobotAI::AddCaptureCandidate(CMatrixBuilding *b) {
 
     int i;
     for (i = 0; i < m_CaptureCandidatesCnt; ++i) {
-        if (m_CaptureCandidates[i].bcore->m_Object == b)
+        if (auto *core = m_CaptureCandidates[i].bcore; core && core->m_Object == b)
             return;
     }
     m_CaptureCandidates[i].bcore = b->GetCore(DEBUG_CALL_INFO);
@@ -5123,8 +5518,8 @@ void CMatrixRobotAI::AddCaptureCandidate(CMatrixBuilding *b) {
 void CMatrixRobotAI::RemoveCaptureCandidate(CMatrixBuilding *b) {
     DTRACE();
     for (int i = 0; i < m_CaptureCandidatesCnt; ++i) {
-        if (m_CaptureCandidates[i].bcore->m_Object == b) {
-            m_CaptureCandidates[i].bcore->Release();
+        if (auto *core = m_CaptureCandidates[i].bcore; core && core->m_Object == b) {
+            core->Release();
             m_CaptureCandidates[i] = m_CaptureCandidates[--m_CaptureCandidatesCnt];
             return;
         }

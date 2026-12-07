@@ -10,11 +10,15 @@
 #define FIRE_PLASMA_W 3
 #define FIRE_PLASMA_L 7
 
+class CMatrixEffectWeapon;
+namespace BattleSnapshot { struct PlasmaProjectile; }
+
 class CMatrixEffectFirePlasma : public CMatrixEffect {
-    DWORD m_UserData;
+    uintptr_t m_UserData;
     FIRE_END_HANDLER m_Handler;
     DWORD m_HitMask;
     CMatrixMapStatic *m_Skip;
+    bool m_SkipWeaponOwner;
 
     float m_Speed;
     float m_Prevdist;
@@ -31,12 +35,16 @@ class CMatrixEffectFirePlasma : public CMatrixEffect {
     CBillboard m_BB4;
 
     CMatrixEffectFirePlasma(const D3DXVECTOR3 &start, const D3DXVECTOR3 &end, float speed, DWORD hitmask,
-                            CMatrixMapStatic *skip, FIRE_END_HANDLER handler, DWORD user);
+                            CMatrixMapStatic *skip, FIRE_END_HANDLER handler, uintptr_t user);
     virtual ~CMatrixEffectFirePlasma();
 
 public:
     friend class CMatrixEffect;
     friend class CPolygon;
+
+    bool CaptureProjectile(BattleSnapshot::PlasmaProjectile &state) const;
+    static CMatrixEffectFirePlasma *RestoreProjectile(const BattleSnapshot::PlasmaProjectile &state,
+                                                       CMatrixEffectWeapon *weapon);
 
     virtual void BeforeDraw(void) {}
     virtual void Draw(void) const override;

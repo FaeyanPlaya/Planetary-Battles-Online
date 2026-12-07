@@ -89,6 +89,8 @@ struct SObjectCore;
  * It also includes inshore waves! They are rendered in chunks as well.
  */
 class CMatrixMapGroup : public CMain {
+    friend class CMatrixMap;
+
     // must be at begining of class!!!!!!!!
     // Effectively releases resources after some seconds of not using them by calling DX_Free()
     SRemindCore m_RemindCore;

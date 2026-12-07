@@ -8,9 +8,8 @@
 #include "MatrixEffect.hpp"
 #include "../MatrixMap.hpp"
 #include "../ShaderLights.hpp"
+#include "../BattleSnapshotProjectiles.hpp"
 #include <math.h>
-
-#define REPAIR_CHANGE_TIME 500
 
 #define REPAIR_SEEK_TARGET_PERIOD 100
 #define REPAIR_SPAWN_PERIOD       13
@@ -37,6 +36,7 @@ CMatrixEffectRepair::CMatrixEffectRepair(const D3DXVECTOR3 &pos, const D3DXVECTO
 }
 CMatrixEffectRepair::~CMatrixEffectRepair() {
     DTRACE();
+    if (m_Weapon && m_Weapon->m_Repair == this) m_Weapon->m_Repair = nullptr;
     int i;
     for (i = 0; i < m_BBCnt; ++i) {
         m_BBoards[i].bb.Release();
@@ -48,6 +48,59 @@ CMatrixEffectRepair::~CMatrixEffectRepair() {
 
     if (m_Target)
         m_Target->Release();
+}
+
+bool CMatrixEffectRepair::CaptureProjectile(BattleSnapshot::RepairProjectile &s) const {
+    if (!m_Weapon || m_Weapon->m_Repair != this || !m_Weapon->IsFire() || !m_Skip ||
+        m_Weapon->GetOwner() != m_Skip || !m_Weapon->CaptureProjectileSource(true, s.source) || s.source.owner_id <= 0)
+        return false;
+    const auto *patient = m_Target ? m_Target->m_Object : nullptr;
+    if (patient && patient->GetSimId() <= 0) return false;
+    s.target = patient ? patient->GetSimId() : (m_Target ? -1 : 0);
+    s.flags = m_Flags;
+    s.time = m_Time;
+    s.seek_at = m_NextSeekTime;
+    s.spawn_at = m_NextSpawnTime;
+    s.radius = m_SeekRadius;
+    s.amplitude = m_OffTargetAmp;
+    s.transition = m_ChangeTime;
+    s.position = m_Pos;
+    s.direction = m_Dir;
+    std::array<D3DXVECTOR3, 9> points;
+    const int count = m_KordOnTarget.CopyInputPoints(points.data(), int(points.size()));
+    s.target_curve.assign(points.begin(), points.begin() + count);
+    s.particles.clear();
+    for (int i = 0; i < m_BBCnt; ++i) s.particles.push_back({m_BBoards[i].t, m_BBoards[i].dt});
+    return true;
+}
+
+bool CMatrixEffectRepair::CanBindSnapshot(const CMatrixEffectWeapon &weapon) {
+    return weapon.m_Type == WEAPON_REPAIR && FLAG(weapon.m_Flags, WEAPFLAGS_FIRE) &&
+           !weapon.m_Repair && weapon.m_Owner && weapon.m_Owner->m_Object;
+}
+
+CMatrixEffectRepair *CMatrixEffectRepair::RestoreProjectile(const BattleSnapshot::RepairProjectile &s,
+                                                             CMatrixEffectWeapon &weapon, CMatrixMapStatic *patient) {
+    auto *effect = HNew(m_Heap) CMatrixEffectRepair(s.position, s.direction, s.radius, weapon.GetOwner());
+    if (!g_MatrixMap->AddEffect(effect)) return nullptr;
+    weapon.m_Repair = effect;
+    effect->m_Weapon = &weapon;
+    effect->m_Flags = s.flags;
+    effect->m_Time = s.time;
+    effect->m_NextSeekTime = s.seek_at;
+    effect->m_NextSpawnTime = s.spawn_at;
+    effect->m_OffTargetAmp = s.amplitude;
+    effect->m_ChangeTime = s.transition;
+    effect->m_Target = patient ? patient->GetCore(DEBUG_CALL_INFO) : s.target == -1 ? SObjectCore::Create(nullptr) : nullptr;
+    if (!s.target_curve.empty()) effect->m_KordOnTarget.Init2(s.target_curve.data(), int(s.target_curve.size()));
+    for (const auto &state : s.particles) {
+        auto &particle = effect->m_BBoards[effect->m_BBCnt++];
+        new (&particle.bb) CBillboardLine(TRACE_PARAM_CALL s.position, s.position, 4, 0x00FFFFFF,
+                                          GetBBTexI(BBT_REPGLOWEND));
+        particle.t = state.time;
+        particle.dt = state.step;
+    }
+    return effect;
 }
 
 void CMatrixEffectRepair::BeforeDraw(void) {}
