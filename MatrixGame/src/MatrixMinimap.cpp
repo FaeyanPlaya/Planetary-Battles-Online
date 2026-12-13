@@ -95,6 +95,11 @@ void CMinimap::StoreTexture(void)
     {
         return;
     }
+    if (!m_Texture->DX()) {
+        CCache::Destroy(m_Texture);
+        m_Texture = nullptr;
+        return;
+    }
 
     IDirect3DSurface9 *surf_to, *surf_from;
     if (D3D_OK != g_D3DD->CreateTexture(MINIMAP_SIZE, MINIMAP_SIZE, 1, 0, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM,
@@ -110,7 +115,7 @@ void CMinimap::StoreTexture(void)
         goto really_lost;
     }
 
-    if (D3D_OK != m_Texture->Tex()->GetSurfaceLevel(0, &surf_from))
+    if (D3D_OK != m_Texture->DX()->GetSurfaceLevel(0, &surf_from))
     {
         surf_to->Release();
         m_TextureStore->Release();
@@ -614,7 +619,7 @@ void CMinimap::Draw(void) {
     ASSERT_DX(g_Sampler.SetState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR));
     ASSERT_DX(g_Sampler.SetState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
 
-    if (m_Texture) {
+    if (m_Texture && m_Texture->DX()) {
         CInstDraw::BeginDraw(IDFVF_V4_UV);
         CInstDraw::AddVerts(m_Verts, m_Texture);
         CInstDraw::ActualDraw();
@@ -1005,8 +1010,10 @@ void CMinimap::RenderBackground(const std::wstring &name, DWORD uniq)
 
     LPDIRECT3DTEXTURE9 newTexture;
 
-    if (D3D_OK != g_D3DD->CreateTexture(MINIMAP_SIZE, MINIMAP_SIZE, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
-                                        D3DPOOL_DEFAULT, &newTexture, NULL)) {
+    const auto created = g_D3DD->CreateTexture(MINIMAP_SIZE, MINIMAP_SIZE, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
+                                              D3DPOOL_DEFAULT, &newTexture, nullptr);
+    if (FAILED(created)) {
+        lgr.warning("Minimap background unavailable (Direct3D error {:#x}); keeping unit markers")(unsigned(created));
         return;
     }
 
@@ -1241,6 +1248,7 @@ void CMinimap::RenderBackground(const std::wstring &name, DWORD uniq)
 
 void CMinimap::RenderObjectToBackground(CMatrixMapStatic *s) {
     DTRACE();
+    if (!m_Texture || !m_Texture->DX()) return;
     SETFLAG(g_MatrixMap->m_Flags, MMFLAG_DISABLE_DRAW_OBJECT_LIGHTS);
 
     bool f1 = g_Config.m_ShowStencilShadows;
@@ -1286,7 +1294,7 @@ void CMinimap::RenderObjectToBackground(CMatrixMapStatic *s) {
 
     // MessageBox(NULL, CStr(int(m_Texture->Tex())), "", MB_OK);
 
-    ASSERT_DX(m_Texture->Tex()->GetSurfaceLevel(0, &newTarget));
+    ASSERT_DX(m_Texture->DX()->GetSurfaceLevel(0, &newTarget));
     ASSERT_DX(g_D3DD->SetRenderTarget(0, newTarget));
 
     if (FLAG(g_Flags, GFLAG_STENCILAVAILABLE)) {

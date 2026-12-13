@@ -122,6 +122,28 @@ bool has_alpha(const CBuf &buf) {
 LPDIRECT3DTEXTURE9 CBaseTexture::LoadTextureFromFile(bool to16, D3DPOOL pool) {
     DTRACE();
     LPDIRECT3DTEXTURE9 ret = NULL;
+    if (m_Name.empty() || m_Name.front() == L'?') {
+        // A missing image in the configuration has no file or flag sidecar.
+        // Use a transparent texel so geometry and UV calculations remain valid.
+        lgr.warning("Texture name is empty; using a transparent image");
+        m_Flags = TF_ALPHABLEND | TF_NOMIPMAP;
+        m_PackShift = 0;
+        const auto image_pool = pool == D3DPOOL_SYSTEMMEM ? pool : D3DPOOL_MANAGED;
+        FAILED_DX(g_D3DD->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, image_pool, &ret, nullptr));
+        D3DLOCKED_RECT lock{};
+        const auto locked = ret->LockRect(0, &lock, nullptr, 0);
+        if (FAILED(locked)) {
+            ret->Release();
+            FAILED_DX(locked);
+        }
+        *static_cast<DWORD *>(lock.pBits) = 0x00ffffff;
+        const auto unlocked = ret->UnlockRect(0);
+        if (FAILED(unlocked)) {
+            ret->Release();
+            FAILED_DX(unlocked);
+        }
+        return ret;
+    }
     ParseFlags(m_Name);
     m_PackShift = 0;
     const std::wstring picture = ParamParser{m_Name}.GetStrPar(0, L"?");
@@ -512,6 +534,9 @@ void CTexture::Unload(void) {
 void CTexture::Load(void) {
     DTRACE();
 
+    // Procedural textures are filled by their owner and cannot be reloaded from disk.
+    if (m_Name.empty() && !m_Cache)
+        return;
     if (FLAG(m_Flags, TF_LOST))
         return;  // нехуй тут делать. текстура потеряна блять!
 
@@ -640,10 +665,6 @@ void CTextureManaged::Load(void) {
 
 #ifdef USE_DX_MANAGED_TEXTURES
     if (m_Tex == NULL) {
-#ifdef _DEBUG
-        if (m_Name.length() == 0)
-            ERROR_E;
-#endif
         Init(false);
     }
 
@@ -651,10 +672,6 @@ void CTextureManaged::Load(void) {
     ASSERT(m_Tex == NULL);
 
     if (m_TexFrom == NULL) {
-#ifdef _DEBUG
-        if (m_Name.length() == 0)
-            ERROR_E;
-#endif
         Init(false);
     }
 
@@ -939,73 +956,35 @@ void CTextureManaged::LoadFromBitmap(const CBitmap &bm, bool convert_to_16bit, i
     m_Size.y = ly;
     //    m_SizeInMemory=0;
 
-    if (bm.BytePP() == 4) {
+    if (bm.BytePP() == 3 || bm.BytePP() == 4) {
+#ifdef USE_DX_MANAGED_TEXTURES
+        auto &texture = m_Tex;
+        constexpr auto pool = D3DPOOL_MANAGED;
+#else
+        auto &texture = m_TexFrom;
+        texture = nullptr;
+        constexpr auto pool = D3DPOOL_SYSTEMMEM;
+#endif
+        D3DFORMAT format = D3DFMT_A8R8G8B8;
         if (convert_to_16bit) {
-#ifdef USE_DX_MANAGED_TEXTURES
-            if (D3D_OK != (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_A4R4G4B4, D3DPOOL_MANAGED, &m_Tex, 0))) {
-                m_Tex = NULL;
-                return;
-            }
-#else
-            if (D3D_OK !=
-                (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_A4R4G4B4, D3DPOOL_SYSTEMMEM, &m_TexFrom, 0))) {
-                m_TexFrom = NULL;
-                return;
-            }
-            m_Format = D3DFMT_A4R4G4B4;
-            m_Levelcnt = m_TexFrom->GetLevelCount();
-#endif
+            format = bm.BytePP() == 4 ? D3DFMT_A4R4G4B4 : D3DFMT_X1R5G5B5;
         }
-        else {
-#ifdef USE_DX_MANAGED_TEXTURES
-            if (D3D_OK != (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &m_Tex, 0))) {
-                m_Tex = NULL;
-                return;
-            }
-#else
-            if (D3D_OK !=
-                (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &m_TexFrom, 0))) {
-                m_TexFrom = NULL;
-                return;
-            }
-            m_Format = D3DFMT_A8R8G8B8;
-            m_Levelcnt = m_TexFrom->GetLevelCount();
-#endif
+        HRESULT result = g_D3DD->CreateTexture(lx, ly, levelcnt, 0, format, pool, &texture, nullptr);
+        if (FAILED(result) && convert_to_16bit && result != D3DERR_OUTOFVIDEOMEMORY && result != E_OUTOFMEMORY) {
+            lgr.warning("Texture upload {}x{}: 16-bit format {} failed ({}), retrying in 32-bit")(
+                lx, ly, int(format), uint32_t(result));
+            convert_to_16bit = false;
+            format = D3DFMT_A8R8G8B8;
+            result = g_D3DD->CreateTexture(lx, ly, levelcnt, 0, format, pool, &texture, nullptr);
         }
-    }
-    else if (bm.BytePP() == 3) {
-        if (convert_to_16bit) {
-#ifdef USE_DX_MANAGED_TEXTURES
-            if (D3D_OK != (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_X1R5G5B5, D3DPOOL_MANAGED, &m_Tex, 0))) {
-                m_Tex = NULL;
-                return;
-            }
-#else
-            if (D3D_OK !=
-                (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_X1R5G5B5, D3DPOOL_SYSTEMMEM, &m_TexFrom, 0))) {
-                m_TexFrom = NULL;
-                return;
-            }
-            m_Format = D3DFMT_X1R5G5B5;
-            m_Levelcnt = m_TexFrom->GetLevelCount();
-#endif
+        if (FAILED(result)) {
+            lgr.error("Texture upload {}x{}: format {} failed ({})")(lx, ly, int(format), uint32_t(result));
+            return;
         }
-        else {
-#ifdef USE_DX_MANAGED_TEXTURES
-            if (D3D_OK != (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &m_Tex, 0))) {
-                m_Tex = NULL;
-                return;
-            }
-#else
-            if (D3D_OK !=
-                (g_D3DD->CreateTexture(lx, ly, levelcnt, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &m_TexFrom, 0))) {
-                m_TexFrom = NULL;
-                return;
-            }
-            m_Format = D3DFMT_A8R8G8B8;
-            m_Levelcnt = m_TexFrom->GetLevelCount();
+#ifndef USE_DX_MANAGED_TEXTURES
+        m_Format = format;
+        m_Levelcnt = texture->GetLevelCount();
 #endif
-        }
     }
     else if (bm.BytePP() == 1) {
 #ifdef USE_DX_MANAGED_TEXTURES
