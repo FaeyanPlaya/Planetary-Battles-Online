@@ -186,7 +186,7 @@ void forget_rejoin_ticket();
 // The host's way back to its battle (CFG\host-back.txt, written when it starts, forgotten once it is decided).
 bool host_back_ticket();
 // The startup menu's "Back to the battle": the game starts again with --net-rejoin, or --net-host-back for the latest
-// ticket being the host's (restart_to_menu).
+// ticket being the host's.
 void request_rejoin(const std::wstring &name);
 // The same for a battle found by joining its host's lobby ("refused started back"): the host knows the person by name.
 void request_rejoin_at(const std::string &address, int port, const std::wstring &name);
@@ -214,16 +214,15 @@ bool test_pointer();
 void after_local_battle(bool to_lobby);
 // The game does not start again after all (its window was closed).
 void cancel_return();
-// What the game starts again with (restart_to_menu): empty for the startup menu.
+// Arguments for the next standalone session, empty for the startup menu.
 const std::wstring &restart_arguments();
+void reset_session();
 
 // After a battle started from the menu's lobby ends (not by closing the window), the game starts again:
 // at the same lobby when the battle was decided and this person stayed to its end (the host opens it
-// again on its map, the clients join it), else at the startup menu. True when run asked for that;
-// restart_to_menu starts it.
+// again on its map, the clients join it), else at the startup menu.
 bool return_to_menu();
 void draw_pilot_names();
-bool restart_to_menu();
 
 // Before the battle loads. Host: waits for the other people and sends them the map, seed and rules.
 // Client: connects to the host and receives them. nullopt: no battle (the reason is logged).

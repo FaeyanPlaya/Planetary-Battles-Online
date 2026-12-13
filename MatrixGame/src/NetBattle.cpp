@@ -5,7 +5,6 @@
 #include "GameLanguage.hpp"
 
 #include "NetLink.hpp"
-#include "ExecutablePath.hpp"
 #include "BattleChat.hpp"
 #include "BattleNotice.hpp"
 #include "BattleHistory.hpp"
@@ -20,6 +19,7 @@
 #include "LogFolder.hpp"
 #include "Mods.hpp"
 #include "SettingsModel.hpp"
+#include "StartupMenu.hpp"
 #include "MatrixGame.h"
 #include "StringConstants.hpp"
 #include "CBlockPar.hpp"
@@ -224,16 +224,27 @@ std::wstring host_map(const Options &options, const StandaloneSettings::Values &
 }
 
 void fail(const std::string &reason) {
+    if (FLAG(g_Flags, GFLAG_APPCLOSE)) return;
     lgr.error("Net: {}")(reason);
     MessageBoxA(nullptr, reason.c_str(), "Planetary Battles Online", MB_OK | MB_ICONWARNING);
 }
 
-// The way back to a client's battle (rejoin_ticket): written when it starts.
+// The way back to a client's battle, including a failure during loading.
 void save_ticket(const Options &options, const Start &start) {
-    std::ofstream out{std::filesystem::path(ticket_file), std::ios::trunc};
+    if (start.key.empty()) return;
+    const std::filesystem::path path(ticket_file);
+    auto temporary = path;
+    temporary += L".tmp";
+    std::ofstream out(temporary, std::ios::trunc);
     out << std::format("host={}\nport={}\nkey={}\nside={}\nmap={}\ntime={}\n", options.address, options.port, start.key,
                        start.side, utils::from_wstring(std::filesystem::path(start.map).stem().wstring()),
                        static_cast<long long>(std::time(nullptr)));
+    out.close();
+    if (!out || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        lgr.warning("Net: could not save the return ticket");
+        std::error_code error;
+        std::filesystem::remove(temporary, error);
+    }
 }
 
 std::wstring rejoin_arguments(const std::string &address, int port, const std::wstring &name) {
@@ -243,7 +254,6 @@ std::wstring rejoin_arguments(const std::string &address, int port, const std::w
 }
 
 // Before the battle's data is loaded: the language chosen (GameLanguage).
-bool system_russian() { return GameLanguage::russian(); }
 
 struct Battle {
     Options options;
@@ -280,7 +290,7 @@ struct Battle {
     std::vector<Time> blocking_since;   // host: since when each peer keeps the battle waiting
     Time last_announce{};               // host: the last W line
     bool announced = false;             // host: the clients were told of a wait not yet over
-    std::vector<std::pair<int, int>> host_waits;  // client: the host's latest W line
+    std::vector<Lockstep::Session::Wait> host_waits;  // client: the host's latest W line
     Time waits_at{};                    // client: when it came
     bool swallow_up = false;            // the button press was the window's: so is the release
     bool device_lost = false;           // noted: the device is lost (the battle goes on undrawn)
@@ -529,12 +539,15 @@ std::wstring side_name(const Battle &b, int side) {
     return side >= 1 && side <= BattleRules::side_count ? b.start.names[std::size_t(side - 1)] : std::wstring();
 }
 
+std::wstring pilot_name(const Battle &b, int side, int pilot) {
+    if (pilot > 0 && std::size_t(pilot) <= b.start.players.size() && b.start.players[pilot - 1].first == side)
+        return b.start.players[pilot - 1].second;
+    return side_name(b, side);
+}
+
 // "Player Rover (Keller)"; without a name, the faction alone.
 std::wstring person_of(const Battle &b, int side, bool ru, int pilot = 0) {
-    const std::wstring &name = pilot > 0 && std::size_t(pilot) <= b.start.players.size() &&
-                                      b.start.players[pilot - 1].first == side
-                                   ? b.start.players[pilot - 1].second
-                                   : b.start.names[std::size_t(side - 1) % b.start.names.size()];
+    const auto name = pilot_name(b, side, pilot);
     return name.empty() ? std::wstring(Factions::name(side, ru))
                         : (ru ? L"Игрок " : L"Player ") + name + L" (" + Factions::name(side, ru) + L")";
 }
@@ -718,7 +731,9 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
     theirs.pilot = b.session.peer_pilot(peer);
     theirs.key = peer >= 0 && peer < int(b.peer_keys.size()) ? b.peer_keys[std::size_t(peer)] : b.keys[side - 1];
     const auto now = std::chrono::steady_clock::now();
-    if (authenticated && !hello->replay_only && !b.gone_host) {
+    // A client that never signalled readiness can catch up from the initial
+    // map state. In particular, avoid rebuilding a world only a few turns old.
+    if (authenticated && b.session.peer_ready(peer) && !hello->replay_only && !b.gone_host) {
         if (b.session.pause_for_return(peer))
             b.return_pause_until = now + return_pause_limit;
         theirs.rejoin_snapshot = b.session.returning_peer() == peer;
@@ -730,7 +745,7 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
     back.peer = peer;
     note(b, std::format("side {} is coming back: loading the battle", side));
     const bool ru = russian();
-    BattleNotice::show(person_of(b, side, ru) + (ru ? L" возвращается в бой" : L" is coming back"));
+    BattleNotice::show(person_of(b, side, ru, theirs.pilot) + (ru ? L" возвращается в бой" : L" is coming back"));
     return true;
 }
 
@@ -1745,10 +1760,10 @@ int ms_between(Battle::Time from, Battle::Time to) {
     return int(std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count());
 }
 
-BattleWait::Person waited_person(const Battle &b, int side, int ms) {
+BattleWait::Person waited_person(const Battle &b, int side, int ms, int pilot = 0) {
     BattleWait::Person p;
     p.side = side;
-    p.name = b.start.names[std::size_t(side - 1) % b.start.names.size()];
+    p.name = pilot_name(b, side, pilot);
     p.waited_ms = ms;
     p.loading = !b.session.started();
     return p;
@@ -1780,7 +1795,7 @@ void watch_waits(Battle &b, int now) {
         b.stall_since = {};
         b.blocking_since.clear();
         BattleWait::Window w;
-        w.returning = person_of(b, side, ru);
+        w.returning = person_of(b, side, ru, b.session.returning_pilot());
         BattleWait::show(w, ru);
         return;
     }
@@ -1815,7 +1830,7 @@ void watch_waits(Battle &b, int now) {
     if (b.session.is_host()) {
         const std::vector<int> peers = b.session.waiting_for(now);
         b.blocking_since.resize(std::size_t(b.session.peer_count()));
-        std::vector<std::pair<int, int>> waits;
+        std::vector<Lockstep::Session::Wait> waits;
         int longest = 0;
         for (int i = 0; i < b.session.peer_count(); ++i) {
             Battle::Time &since = b.blocking_since[std::size_t(i)];
@@ -1836,8 +1851,9 @@ void watch_waits(Battle &b, int now) {
                 b.session.drop(i, true);  // as "Go on without" does
                 continue;
             }
-            waits.emplace_back(b.session.peer_side(i), ms);
-            BattleWait::Person p = waited_person(b, b.session.peer_side(i), ms);
+            const int side = b.session.peer_side(i), pilot = b.session.peer_pilot(i);
+            waits.push_back({side, ms, pilot});
+            BattleWait::Person p = waited_person(b, side, ms, pilot);
             p.peer = i;
             w.people.push_back(std::move(p));
             longest = std::max(longest, ms);
@@ -1854,7 +1870,9 @@ void watch_waits(Battle &b, int now) {
     else {
         if (auto waits = b.session.take_waits()) {
             // Not this person: lines the host sent while this window did not answer arrive late.
-            std::erase_if(*waits, [&](const auto &w) { return w.first == b.start.side; });
+            std::erase_if(*waits, [&](const auto &w) {
+                return w.side == b.start.side && w.pilot == b.start.pilot;
+            });
             b.host_waits = std::move(*waits);
             b.waits_at = t;
         }
@@ -1862,8 +1880,8 @@ void watch_waits(Battle &b, int now) {
         const bool told = b.waits_at != Battle::Time{} && t - b.waits_at < std::chrono::seconds(2) && !b.host_waits.empty();
         if (stalled && told) {
             int longest = 0;
-            for (const auto &[side, ms] : b.host_waits) {
-                w.people.push_back(waited_person(b, side, ms));
+            for (const auto &[side, ms, pilot] : b.host_waits) {
+                w.people.push_back(waited_person(b, side, ms, pilot));
                 longest = std::max(longest, ms);
             }
             if (b.session.started()) w.drop_in_ms = drop_after_ms - longest;
@@ -1890,7 +1908,13 @@ void watch_waits(Battle &b, int now) {
     }
     const bool first = !BattleWait::shown();
     BattleWait::show(w, ru);
-    if (first) note_buttons();
+    if (first) {
+        if (b.trace.is_open()) {
+            for (const auto &person : w.people)
+                note(b, std::format("waiting for {} on side {}", utils::from_wstring(person.name), person.side));
+        }
+        note_buttons();
+    }
 }
 
 // The battle is over for its people: one side is left, or no side a person plays is.
@@ -2436,16 +2460,13 @@ std::optional<Start> parse_start(std::string_view line) {
 
 namespace {
 
-// Coming back failed: why, then the startup menu (the game starts again there).
+// Coming back failed: report why and return to the startup menu.
 void back_failed(const wchar_t *russian_text, const wchar_t *english, const std::string &log) {
+    if (FLAG(g_Flags, GFLAG_APPCLOSE)) return;
     lgr.error("Net: cannot come back to the battle: {}")(Lobby::brief(log));
     forget_rejoin_ticket();
-    const bool ru = system_russian();
-    MessageBoxW(nullptr, ru ? russian_text : english,
-                ru ? L"Возвращение в бой" : L"Back to the battle",
-                MB_OK | MB_ICONWARNING);
-    g_restart_arguments.clear();
-    restart_to_menu();
+    StartupMenu::set_reconnect_error(GameLanguage::russian() ? russian_text : english);
+    after_local_battle(false);
 }
 
 // A person who lost the connection comes back: the host gives the battle's start again (the same map, seed,
@@ -2512,6 +2533,7 @@ std::optional<Start> connect_back(const Options &options, const StandaloneSettin
             return std::nullopt;
         }
     }
+    save_ticket(options, *start);
     g_links.push_back(std::move(link));
     lgr.warning("Net: coming back to the battle as side {}")(start->side);
     return start;
@@ -2532,6 +2554,7 @@ std::optional<Start> connect_host_back(const Options &options, const StandaloneS
     start->rules = *rules;
     const std::wstring name = !options.lobby_name.empty() ? options.lobby_name : PlayerName::load();
     for (const auto &[side, address] : ticket->addresses) {
+        if (FLAG(g_Flags, GFLAG_APPCLOSE)) return std::nullopt;
         if (side == ticket->side) continue;
         auto link = NetLink::connect(address, ticket->port + side, NetLink::eos::is(address) ? 20000 : 1500);
         if (!link) continue;
@@ -2567,7 +2590,7 @@ std::optional<Start> connect_host_back(const Options &options, const StandaloneS
     }
     lgr.warning("Net: the host waits on {}:{} for the people holding the battle")(ticket->listen, ticket->port);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(90);
-    while (std::chrono::steady_clock::now() < until) {
+    while (std::chrono::steady_clock::now() < until && !FLAG(g_Flags, GFLAG_APPCLOSE)) {
         auto link = listener->accept(1000);
         std::string line;
         if (!link || !link->wait_line(line, 5000) || !line.starts_with("takeover ")) continue;
@@ -2751,6 +2774,7 @@ std::optional<Start> connect(const Options &options, const StandaloneSettings::V
         return std::nullopt;
     }
     start->rules = *rules;
+    save_ticket(options, *start);
     g_links.push_back(std::move(link));
     return start;
 }
@@ -2799,6 +2823,7 @@ Start lobby_start(const Lobby::State &state, const std::vector<int> &sides, cons
 }
 
 void prepare(Options options, Start start, std::vector<std::unique_ptr<NetLink::Connection>> links) {
+    if (options.role == Role::Client) save_ticket(options, start);
     g_links = std::move(links);
     g_prepared = Prepared{std::move(options), std::move(start)};
 }
@@ -2906,25 +2931,12 @@ void cancel_return() {
 
 const std::wstring &restart_arguments() { return g_restart_arguments; }
 
-bool restart_to_menu() {
-    const auto executable = Startup::ExecutablePath();
-    std::wstring command = L"\"" + executable.native() + L"\"" + g_restart_arguments;
-    const std::wstring directory = executable.parent_path().native();
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, directory.c_str(),
-                        &startup, &process)) {
-        lgr.error("Net: cannot start the game again at its menu (Windows error {})")(GetLastError());
-        return false;
-    }
-    // (it may come to the front: this process is in front now, the next one is not yet)
-    AllowSetForegroundWindow(process.dwProcessId);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    lgr.notice(g_restart_arguments.empty() ? "Net: the battle is over; the game starts again at its menu"
-                                           : "Net: the battle is over; the game goes back to its lobby");
-    return true;
+void reset_session() {
+    g_links.clear();
+    g_prepared.reset();
+    g_back.reset();
+    g_test_pointer = false;
+    cancel_return();
 }
 
 int run(const Options &given, const Start &start) {

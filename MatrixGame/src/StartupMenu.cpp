@@ -4,6 +4,7 @@
 #include "UiTheme.hpp"
 #include "LobbyModel.hpp"
 #include "LobbyWindow.hpp"
+#include "ModInfoWindow.hpp"
 #include "SettingsWindow.hpp"
 #include "SettingsModel.hpp"
 #include "MatrixMap.hpp"
@@ -20,12 +21,14 @@
 #include "PlayerName.hpp"
 
 #include <stupid_logger.hpp>
+#include <utility>
 
 namespace StartupMenu {
 namespace {
 bool skip = false;
 bool resources_ready = true;
 NetBattle::Options network;  // --lobby-* and the --net-* test options
+std::wstring reconnect_error;
 
 void release_resources() {
     resources_ready = false;
@@ -97,6 +100,13 @@ class Form final : public CForm {
             menu = CMatrixHint::Build(markup, static_cast<CBlockPar *>(nullptr));
         }
         menu->Show((g_ScreenX - menu->m_Width) / 2, (g_ScreenY - menu->m_Height) / 2);
+        if (!reconnect_error.empty()) {
+            ModInfo::Info notice;
+            notice.name = text(L"Back to the battle", L"Возвращение в бой");
+            notice.problem = std::exchange(reconnect_error, {});
+            ModInfoWindow::show(notice, GameLanguage::current(), 1);
+        }
+        if (showing_reconnect_error()) ModInfoWindow::raise();
     }
     void select(int next) {
         if (item == next) return;
@@ -134,6 +144,7 @@ class Form final : public CForm {
         }
     }
     bool windows_active() const { return LobbyWindow::active() || SettingsWindow::startup_active(); }
+    bool showing_reconnect_error() const { return !windows_active() && ModInfoWindow::open(); }
     int item_at(int x, int y) const {
         x -= menu->m_PosX;
         y -= menu->m_PosY;
@@ -204,11 +215,15 @@ public:
         SetCursor(LoadCursor(nullptr, IDC_ARROW));
         if (!resources_ready || g_D3DD->TestCooperativeLevel() != D3D_OK) return;
         SettingsWindow::startup_mouse_move(x, y);
-        if (!menu || windows_active()) return;
+        if (!menu || windows_active() || showing_reconnect_error()) return;
         if (const int at = item_at(x, y); at >= 0) select(at);
     }
     void MouseKey(ButtonStatus status, int key, int x, int y) override {
         if (!resources_ready || g_D3DD->TestCooperativeLevel() != D3D_OK) return;
+        if (showing_reconnect_error()) {
+            if (status == B_DOWN && key == VK_LBUTTON) ModInfoWindow::click(x, y);
+            return;
+        }
         if (SettingsWindow::startup_active()) {
             if (status == B_DOWN && key == VK_LBUTTON) SettingsWindow::startup_mouse_down(x, y);
             if (status == B_WHEEL) SettingsWindow::startup_mouse_wheel(key);
@@ -229,6 +244,10 @@ public:
         if (!resources_ready || g_D3DD->TestCooperativeLevel() != D3D_OK) return;
         if (down) Input::onKeyDown(key); else Input::onKeyUp(key);
         const bool accepted = actions.accept(key, down);
+        if (showing_reconnect_error()) {
+            if (accepted) ModInfoWindow::key(key);
+            return;
+        }
         if (SettingsWindow::startup_keyboard(key, down) || LobbyWindow::keyboard(key, down) || !accepted)
             return;
         const int first = first_item(), count = shown_items();
@@ -253,6 +272,7 @@ public:
 void set_direct_start(bool enabled) { skip = enabled; }
 bool direct_start() { return skip; }
 void set_network(const NetBattle::Options &options) { network = options; }
+void set_reconnect_error(std::wstring text) { reconnect_error = std::move(text); }
 
 bool run(StandaloneSettings::Values &values) {
     ASSERT(g_MatrixMap == nullptr);

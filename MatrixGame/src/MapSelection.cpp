@@ -34,6 +34,7 @@ bool is_demo(const std::wstring &path) {
 }
 
 std::wstring startup_map(StandaloneSettings::Values &values) {
+    remembered_started = false;
     if (values.map.empty()) return {};
     if (MapCatalog::readable(values.map)) {
         remembered_started = true;

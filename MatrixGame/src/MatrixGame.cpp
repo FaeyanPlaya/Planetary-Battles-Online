@@ -45,6 +45,7 @@
 #include "ResourceFiles.hpp"
 #include "SimLab.hpp"
 #include "NetBattle.hpp"
+#include "NetLink.hpp"
 #include "GameData.hpp"
 #include "BattleHistory.hpp"
 #include "BattleStats.hpp"
@@ -73,8 +74,6 @@
 logger_type lgr{LogFolder::file(L"test.log")};
 ////////////////////////////////////////////////////////////////////////////////
 
-// A window of the game as it appears (the lobby, the battle): in front and active, not behind what another program
-// opened meanwhile (the process before this one let it: NetBattle::restart_to_menu).
 static void to_front(HWND window) {
     SetForegroundWindow(window);
     BringWindowToTop(window);
@@ -91,10 +90,40 @@ static bool standalone_russian() {
     return GameLanguage::russian();
 }
 
-int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
-{
-    lgr.info("===== Started as EXE =====");
+namespace {
+void show_loading() {
+    const bool russian = GameLanguage::russian();
+    if (!BattleLoading::show(g_Wnd, russian))
+        lgr.warning("Cannot paint the loading screen; continuing battle initialization");
+    // Present through the game device when available. The window paint handler covers
+    // the interval between devices and any repaint while initialization is in progress.
+    if (!g_D3DD) return;
+    try {
+        auto &font = Text::GetFont(g_D3DD, L"Font.Heavy14");
+        if (FAILED(g_D3DD->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff14232c, 1.0f, 0)) ||
+            FAILED(g_D3DD->BeginScene())) return;
+        RECT area{0, 0, g_ScreenX, g_ScreenY};
+        if (font) font->DrawTextW(nullptr, BattleLoading::label(russian), -1, &area,
+                                  DT_CENTER | DT_VCENTER | DT_SINGLELINE, 0xffe1f2f5);
+        if (SUCCEEDED(g_D3DD->EndScene())) g_D3DD->Present(nullptr, nullptr, nullptr, nullptr);
+    }
+    catch (...) {
+        lgr.warning("Cannot present the loading screen");
+    }
+}
 
+bool close_requested() {
+    // Run between forms so a queued close belongs to the application, not the next battle.
+    MSG message{};
+    for (int i = 0; i < 64 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
+        if (message.message == WM_QUIT) SETFLAG(g_Flags, GFLAG_APPCLOSE);
+        else DispatchMessageW(&message);
+    }
+    return FLAG(g_Flags, GFLAG_APPCLOSE);
+}
+
+int run_session(HINSTANCE hInstance, const wchar_t *command_line)
+{
     int exit_code = 1;
     CFormMatrixGame *formgame = nullptr;
     bool initialization_started = false;
@@ -103,7 +132,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
     std::string diagnostic;
     try {
         int numarg = 0;
-        std::unique_ptr<LPWSTR, decltype(&LocalFree)> args(CommandLineToArgvW(GetCommandLineW(), &numarg), &LocalFree);
+        std::unique_ptr<LPWSTR, decltype(&LocalFree)> args(CommandLineToArgvW(command_line, &numarg), &LocalFree);
         if (!args || numarg < 1) {
             throw std::runtime_error(std::format("CommandLineToArgvW failed (Win32 error={})", GetLastError()));
         }
@@ -126,7 +155,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
         if (launch.selected && arguments.size() == 2) BattleLoading::connect(launch.event);
         StartupMenu::set_direct_start(launch.selected);
         if (net.role == NetBattle::Role::None || net.lobby) StartupMenu::set_network(net);
-        if (net.role != NetBattle::Role::None) Display::set_exclusive_allowed(false);
+        Display::set_exclusive_allowed(net.role == NetBattle::Role::None);
         const wchar *map = !arguments.empty() && !launch.selected ? arguments[0].data() : nullptr;
         const bool calc_vis = map != nullptr;
         const auto lab = net.role == NetBattle::Role::None ? SimLab::load() : SimLab::Options{};
@@ -166,8 +195,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
         // The host chooses the map, seed and rules of a shared battle; the others receive them.
         std::optional<NetBattle::Start> shared;
         if (net.role != NetBattle::Role::None && !net.lobby) {
+            const NetLink::WaitPump pump(g_Wnd ? +[] { return !close_requested(); } : nullptr);
             shared = NetBattle::connect(net, StandaloneSettings::load().values);
-            if (!shared) return exit_code;
+            if (close_requested()) return 0;
+            if (!shared) return NetBattle::return_to_menu() ? 0 : exit_code;
             BattleRules::prescribe(shared->rules);
             map = shared->map.c_str();
             g_PlayerSide = shared->side;
@@ -187,16 +218,20 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
         if (g_MatrixMap) {
             battle_initialized = true;
             MapSelection::finish_map_load();
+        }
 
+        if (battle_initialized && !close_requested()) {
             formgame = HNew(NULL) CFormMatrixGame();
             FormChange(formgame);
             if (BattleLoading::has_parent()) {
                 const auto &display = StandaloneSettings::current().display;
                 Display::request(display.mode, display.fullscreen);
             }
-            ShowWindow(g_Wnd, SW_SHOWNORMAL);
-            UpdateWindow(g_Wnd);
-            to_front(g_Wnd);
+            if (!IsWindowVisible(g_Wnd)) {
+                ShowWindow(g_Wnd, SW_SHOWNORMAL);
+                UpdateWindow(g_Wnd);
+                to_front(g_Wnd);
+            }
 
             timer_active = timeBeginPeriod(1) == TIMERR_NOERROR;
 
@@ -206,7 +241,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
             }
             else if (NetBattle::local_battle())
             {
-                // Alone against the AI: the game's own loop. The window closed: the game does not start again.
+                // Alone against the AI: the game's own loop.
                 L3GRun();
                 if (FLAG(g_Flags, GFLAG_APPCLOSE)) NetBattle::cancel_return();
                 else if (!NetBattle::return_to_menu()) NetBattle::after_local_battle(false);
@@ -275,6 +310,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
         diagnostic += "\n\nThe map chosen in the map selector could not be started and was forgotten. "
                       "The next start uses the configured map.";
     }
+    if (diagnostic.empty() && NetBattle::return_to_menu() && !FLAG(g_Flags, GFLAG_APPCLOSE)) show_loading();
     if (initialization_started && !Session::cleanup_standalone(formgame, timer_active)) {
         lgr.fatal("Standalone session cleanup failed");
         exit_code = 1;
@@ -282,14 +318,44 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
     ClipCursor(nullptr);
     if (!diagnostic.empty()) {
         BattleLoading::failed();
-        MessageBox(NULL, diagnostic.c_str(), "Exception:", MB_OK);
-    }
-    else if (exit_code == 0 && NetBattle::return_to_menu()) {
-        NetBattle::restart_to_menu();
+        MessageBox(g_Wnd, diagnostic.c_str(), "Exception:", MB_OK);
+        exit_code = 1;
     }
 
-    BattleLoading::failed();
     return exit_code;
+}
+}  // namespace
+
+int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
+{
+    lgr.info("===== Started as EXE =====");
+    struct WindowLifetime {
+        WindowLifetime() {
+            L3GKeepStandaloneWindow(true);
+            L3GSetWindowPaint(BattleLoading::paint);
+        }
+        ~WindowLifetime() {
+            BattleLoading::failed();
+            L3GSetWindowPaint(nullptr);
+            L3GKeepStandaloneWindow(false);
+            L3GDestroyStandaloneWindow();
+        }
+    } window;
+
+    std::wstring command_line = GetCommandLineW();
+    for (;;) {
+        const int result = run_session(hInstance, command_line.c_str());
+        if (result != 0 || close_requested() || !NetBattle::return_to_menu()) return result;
+
+        command_line = L"MatrixGame.exe" + NetBattle::restart_arguments();
+        NetBattle::reset_session();
+        BattleRules::prescribe(std::nullopt);
+        g_PlayerSide = 1;
+        g_InitialHumanSides = 0;
+        g_ExitState = 0;
+        g_ScriptedInput = false;
+        show_loading();
+    }
 }
 
 bool Session::cleanup_standalone(CFormMatrixGame *&form, bool &timer_active) noexcept {
@@ -547,9 +613,10 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
 
     g_Render = HNew(g_MatrixHeap) CRenderPipeline;  // prepare pipelines
 
-    // The previous process owns the loading screen during a map-switch handoff.
-    // Reveal this window only once battlefield initialization has finished.
-    if (!BattleLoading::has_parent()) {
+    if (IsWindowVisible(g_Wnd)) {
+        INITFLAG(g_Flags, GFLAG_APPACTIVE, GetActiveWindow() == g_Wnd);
+    }
+    else if (!BattleLoading::has_parent()) {
         ShowWindow(g_Wnd, SW_SHOWNORMAL);
         UpdateWindow(g_Wnd);
         to_front(g_Wnd);
@@ -601,6 +668,7 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
                 MapPacks::log_missing();
                 return;
             }
+            BattleLoading::hide();
             if (!StartupMenu::run(standalone.values)) return;
         }
         if (const auto &lobby = NetBattle::prepared()) {
@@ -615,9 +683,8 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
         else {
             remembered_map = MapSelection::startup_map(standalone.values);
         }
-        if (!BattleLoading::show(g_Wnd, GameLanguage::russian()))
-            lgr.warning("Cannot create the loading screen; continuing battle initialization");
     }
+    show_loading();
     StandaloneSettings::initialize_runtime(standalone.values);
 #endif
 

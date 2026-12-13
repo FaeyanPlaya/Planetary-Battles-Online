@@ -107,6 +107,7 @@ public:
     int pilot() const { return m_Pilot; }
     void set_pilot(int pilot) { m_Pilot = pilot; }
     int peer_pilot(int peer) const { return m_Peers[peer].pilot; }
+    bool peer_ready(int peer) const { return m_Peers[peer].ready; }
     bool alone() const;  // every other peer has gone
     bool peer_live(int peer) const;
     int peer_side(int peer) const;
@@ -157,9 +158,15 @@ public:
     // whose next turn is not in yet. Client: the host when this client cannot step.
     std::vector<int> waiting_for(int now) const;
     // Host: tells the clients whom it waits for, (side, milliseconds) each; an empty list: no longer.
-    void announce_waits(const std::vector<std::pair<int, int>> &waits);
+    struct Wait {
+        int side;
+        int ms;
+        int pilot = 0;
+        bool operator==(const Wait &) const = default;
+    };
+    void announce_waits(const std::vector<Wait> &waits);
     // Client: the host's latest W line, once (nullopt: none since the last call).
-    std::optional<std::vector<std::pair<int, int>>> take_waits();
+    std::optional<std::vector<Wait>> take_waits();
     // Client: the host has removed this person from the battle: 1 for not answering, 2 by its choice, 3 kicked out
     // for good; 0 not.
     int dropped() const { return m_Dropped; }
@@ -179,6 +186,7 @@ public:
     int returning_peer() const { return m_ReturnPeer; }
     int return_boundary() const { return m_ReturnTime; }
     int returning_side() const { return m_Host || m_Peers[0].live ? m_ReturnSide : 0; }
+    int returning_pilot() const { return m_ReturnPilot; }
     bool return_hash_due(int now) const;
     void return_hashed(int now, std::uint64_t hash);
     bool waiting_for_return_verdict() const { return !m_Host && m_ReturnTime >= 0 && m_CaughtSent; }
@@ -262,7 +270,7 @@ private:
     std::map<int, std::vector<Commands::Command>> m_Pending;  // own commands by turn, until known
     std::vector<Peer> m_Peers;
     std::vector<Commands::Command> m_Incoming;  // client: commands of the host turn being received
-    std::optional<std::vector<std::pair<int, int>>> m_Waits;  // client: the host's latest W line
+    std::optional<std::vector<Wait>> m_Waits;  // client: the host's latest W line
     int m_Dropped = 0;
     std::optional<std::pair<int, int>> m_PersonalDeparture;  // simulation time, surrender reason
     std::vector<std::string> m_History;  // every whole turn so far (C and A lines; a client's as the host sent them)
@@ -279,6 +287,7 @@ private:
     bool m_ReturnRejected = false;    // this local simulation failed the checkpoint
     int m_ReturnPeer = -1;  // host: peer for whom this pause was reserved (including loading)
     int m_ReturnSide = 0;   // players: side whose return holds the battle
+    int m_ReturnPilot = 0;
     int m_ReturnTime = -1;  // host and returning peer: last step before the first unpublished turn
     std::optional<std::uint64_t> m_ReturnHash;
     std::optional<std::uint64_t> m_ReturnReadyHash;

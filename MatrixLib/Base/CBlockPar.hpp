@@ -7,6 +7,7 @@
 
 #include <vector>
 #include <list>
+#include <source_location>
 
 #include "CMain.hpp"
 #include "CHeap.hpp"
@@ -46,16 +47,18 @@ public:
 
 private:
     int GetSmePar(int np, const wchar *ogsim) const;
-    int GetLenPar(int smepar, const wchar *ogsim) const;
+    int GetLenPar(int smepar, const wchar *ogsim, std::source_location caller) const;
 
 public:
     int GetCountPar(const wchar *ogsim) const;
-    ParamParser GetStrPar(int np, const wchar *ogsim) const {
+    ParamParser GetStrPar(int np, const wchar *ogsim,
+                          std::source_location caller = std::source_location::current()) const {
         int sme = GetSmePar(np, ogsim);
-        return std::wstring(c_str() + sme, GetLenPar(sme, ogsim));
+        return std::wstring(c_str() + sme, GetLenPar(sme, ogsim, caller));
     }
 
-    ParamParser GetStrPar(int nps, int npe, const wchar *ogsim) const;
+    ParamParser GetStrPar(int nps, int npe, const wchar *ogsim,
+                          std::source_location caller = std::source_location::current()) const;
 };
 
 class BASE_API CBlockParUnit : public CMain {

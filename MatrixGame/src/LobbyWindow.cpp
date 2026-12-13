@@ -16,7 +16,6 @@
 #include "PlayerName.hpp"
 #include "GameData.hpp"
 #include "CBuf.hpp"
-#include "BattleLoading.hpp"
 #include "MenuKeyLatch.hpp"
 #include "StringConstants.hpp"
 #include "MatrixGame.h"
@@ -734,8 +733,6 @@ void save_address(const std::wstring &text) {
 // Ends the startup menu; the game loads the prepared battle.
 void finish() {
     battle_started = true;
-    if (!BattleLoading::show(g_Wnd, state->language == Language::Russian))
-        lgr.warning("Cannot create the loading screen; continuing battle initialization");
     ModInfoWindow::close();
     release_hint();
     MapPreview::release();
@@ -1110,7 +1107,6 @@ void poll_network(State &s) {
 
 void open(Mode mode, const StandaloneSettings::Values &values, const NetBattle::Options &options, bool local = false) {
     shutdown();
-    battle_started = false;
     state.emplace();
     State &s = *state;
     s.mode = mode;
@@ -1599,6 +1595,16 @@ void shutdown() {
         }
         state.reset();
     }
+    battle_started = false;
+    for (std::size_t i = 0; i < lines.size(); ++i)
+        CMatrixHint::SetRuntimeBitmap(LobbyModel::line_bitmap(int(i)), nullptr);
+    lines.clear();
+    for (int on = 0; on < 2; ++on) {
+        CMatrixHint::SetRuntimeBitmap(LobbyModel::toggle_bitmap(on != 0), nullptr);
+        toggles[on].reset();
+    }
+    CMatrixHint::SetRuntimeBitmap(LobbyModel::info_bitmap(), nullptr);
+    info_button.reset();
 }
 
 bool started() { return battle_started; }

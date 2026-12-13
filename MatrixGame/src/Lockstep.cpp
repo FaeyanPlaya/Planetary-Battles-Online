@@ -117,7 +117,7 @@ void Session::rejoin(int peer, int known) {
     p.open.clear();
     p.turns.clear();
     if (peer == m_ReturnPeer) {
-        send(peer, std::format("return-pause {}", p.side));
+        send(peer, std::format("return-pause {} {}", p.side, p.pilot));
         send(peer, std::format("return-check {}", m_ReturnTime));
     }
     send_history(peer, known);
@@ -133,8 +133,9 @@ bool Session::pause_for_return(int peer) {
         !can_rejoin(peer) || peer_live(peer)) return false;
     m_ReturnPeer = peer;
     m_ReturnSide = peer_side(peer);
+    m_ReturnPilot = peer_pilot(peer);
     m_ReturnTime = (m_Known + 1) * m_Config.turn_ms - m_Config.step_ms;
-    send(-1, std::format("return-pause {}", m_ReturnSide));
+    send(-1, std::format("return-pause {} {}", m_ReturnSide, m_ReturnPilot));
     m_Events.push_back(std::format("return pause: side {}, boundary t={}", m_ReturnSide, m_ReturnTime));
     return true;
 }
@@ -143,6 +144,7 @@ void Session::release_return_pause() {
     if (m_ReturnPeer < 0) return;
     m_ReturnPeer = -1;
     m_ReturnSide = 0;
+    m_ReturnPilot = 0;
     m_ReturnTime = -1;
     m_ReturnHash.reset();
     m_ReturnReadyHash.reset();
@@ -314,6 +316,7 @@ void Session::reset_host_link(int side) {
     m_CaughtSent = false;
     m_HistoryTurn = -1;
     m_ReturnSide = 0;
+    m_ReturnPilot = 0;
     m_ReturnTime = -1;
     m_Incoming.clear();
     m_IncomingLines.clear();
@@ -416,15 +419,15 @@ std::vector<int> Session::waiting_for(int now) const {
     return peers;
 }
 
-void Session::announce_waits(const std::vector<std::pair<int, int>> &waits) {
+void Session::announce_waits(const std::vector<Wait> &waits) {
     if (!m_Host) return;
     std::string line = "W";
     for (std::size_t i = 0; i < waits.size(); ++i)
-        line += std::format("{}{}:{}", i == 0 ? " " : ",", waits[i].first, waits[i].second);
+        line += std::format("{}{}:{}:{}", i == 0 ? " " : ",", waits[i].side, waits[i].ms, waits[i].pilot);
     send(-1, std::move(line));
 }
 
-std::optional<std::vector<std::pair<int, int>>> Session::take_waits() { return std::exchange(m_Waits, std::nullopt); }
+std::optional<std::vector<Session::Wait>> Session::take_waits() { return std::exchange(m_Waits, std::nullopt); }
 
 std::optional<int> Session::take_personal_departure(int now) {
     if (!m_PersonalDeparture || now < m_PersonalDeparture->first) return std::nullopt;
@@ -833,6 +836,8 @@ void Session::receive(int peer, const std::string &line) {
         int side = 0;
         if (in >> side) {
             m_ReturnSide = side;
+            m_ReturnPilot = 0;
+            if (side > 0) in >> m_ReturnPilot;
             if (side == 0 && m_ReturnTime >= 0) {
                 if (m_Catching) m_CaughtSent = false;  // the timed-out checkpoint is replaced by a live catch-up
                 m_ReturnTime = -1;
@@ -879,15 +884,18 @@ void Session::receive(int peer, const std::string &line) {
         m_Started = true;
     }
     else if (tag == "W" && !m_Host) {
-        std::vector<std::pair<int, int>> waits;
+        std::vector<Wait> waits;
         std::string list;
         in >> list;
         std::istringstream items(list);
         std::string item;
         while (std::getline(items, item, ',')) {
-            const auto colon = item.find(':');
-            if (colon == std::string::npos) continue;
-            waits.emplace_back(std::atoi(item.substr(0, colon).c_str()), std::atoi(item.substr(colon + 1).c_str()));
+            std::ranges::replace(item, ':', ' ');
+            std::istringstream fields(item);
+            Wait wait{};
+            if (!(fields >> wait.side >> wait.ms) || wait.side <= 0 || wait.ms < 0) continue;
+            fields >> wait.pilot;
+            waits.push_back(wait);
         }
         m_Waits = std::move(waits);
     }

@@ -15,9 +15,13 @@
 #include <ctime>
 #include <filesystem>
 #include <thread>
+#include <utility>
 
 namespace NetLink {
 namespace {
+thread_local WaitPump::Callback wait_pump = nullptr;
+
+bool waiting() { return !wait_pump || wait_pump(); }
 
 SOCKET sock(std::uintptr_t s) { return static_cast<SOCKET>(s); }
 
@@ -85,6 +89,9 @@ bool bridge_answer(Connection &link, std::string &line) {
 }
 
 }  // namespace
+
+WaitPump::WaitPump(Callback callback) : previous(std::exchange(wait_pump, callback)) {}
+WaitPump::~WaitPump() { wait_pump = previous; }
 
 bool eos::is(const std::string &address) {
     if (!address.starts_with(prefix) || address.size() != prefix.size() + 32) return false;
@@ -362,7 +369,7 @@ bool Connection::next_line(std::string &line) {
 
 bool Connection::wait_line(std::string &line, int timeout_ms) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (true) {
+    while (waiting()) {
         if (next_line(line)) return true;
         if (!pump()) return next_line(line);
         if (next_line(line)) return true;
@@ -370,11 +377,12 @@ bool Connection::wait_line(std::string &line, int timeout_ms) {
         if (left.count() <= 0) return false;
         wait_socket(sock(m_Socket), false, int(std::min<long long>(left.count(), 100)));
     }
+    return false;
 }
 
 void Connection::flush(int timeout_ms) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (m_Open && !m_Out.empty() && std::chrono::steady_clock::now() < until) {
+    while (m_Open && !m_Out.empty() && std::chrono::steady_clock::now() < until && waiting()) {
         pump();
         if (!m_Out.empty()) wait_socket(sock(m_Socket), true, 10);
     }
@@ -404,18 +412,20 @@ bool Listener::listening() const { return sock(m_Socket) != INVALID_SOCKET; }
 std::unique_ptr<Connection> Listener::accept(int timeout_ms) {
     if (!listening()) return nullptr;
     const long long until = now_ms() + timeout_ms;
-    while (true) {
+    while (waiting()) {
         if (auto link = accept_eos()) return link;
         const long long left = until - now_ms();
         // While EOS is on, the bridge's lines are looked at every 20 ms.
         const bool eos = m_Eos || m_EosConnecting || m_EosRetry;
-        if (wait_socket(sock(m_Socket), false, int(std::max(0LL, eos ? std::min(left, 20LL) : left)))) {
+        const auto slice = eos ? std::min(left, 20LL) : wait_pump ? std::min(left, 100LL) : left;
+        if (wait_socket(sock(m_Socket), false, int(std::max(0LL, slice)))) {
             SOCKET s = ::accept(sock(m_Socket), nullptr, nullptr);
             if (s == INVALID_SOCKET) return nullptr;
             return std::make_unique<Connection>(static_cast<std::uintptr_t>(s));
         }
         if (now_ms() >= until) return accept_eos();
     }
+    return nullptr;
 }
 
 std::unique_ptr<Connection> Listener::accept_eos() {
@@ -457,30 +467,23 @@ std::unique_ptr<Connection> Listener::accept_eos() {
 }
 
 std::unique_ptr<Connection> connect(const std::string &address, int port, int timeout_ms) {
-    if (eos::is(address)) {
-        const long long until = now_ms() + timeout_ms;
-        do {
-            Connector connector(address, port);
-            while (!connector.failed()) {
-                if (auto link = connector.poll()) return link;
-                if (now_ms() >= until) return nullptr;
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        } while (now_ms() < until);
-        return nullptr;
-    }
     sockaddr_in addr;
-    if (!startup() || !address_of(address, port, addr)) return nullptr;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    if (!eos::is(address) && (!startup() || !address_of(address, port, addr))) return nullptr;
+    const long long until = now_ms() + timeout_ms;
     do {
-        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET) return nullptr;
-        if (::connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
-            return std::make_unique<Connection>(static_cast<std::uintptr_t>(s));
-        closesocket(s);
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    } while (std::chrono::steady_clock::now() < until);
+        if (!waiting()) return nullptr;
+        Connector connector(address, port);
+        while (!connector.failed()) {
+            if (auto link = connector.poll()) return link;
+            if (connector.failed()) break;
+            const auto left = until - now_ms();
+            if (left <= 0 || !waiting()) return nullptr;
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(left, 20LL)));
+        }
+        const auto left = until - now_ms();
+        if (left <= 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(left, 250LL)));
+    } while (now_ms() < until);
     return nullptr;
 }
 

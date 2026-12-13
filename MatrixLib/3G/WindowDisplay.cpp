@@ -133,9 +133,13 @@ void apply_window(Mode target) {
         have_windowed_rectangle = true;
     }
     const auto info = monitor();
+    const LONG_PTR previous_style = GetWindowLongPtr(g_Wnd, GWL_STYLE);
+    if (target == Mode::Windowed && !have_windowed_rectangle && (previous_style & WS_VISIBLE) &&
+        !(previous_style & WS_POPUP))
+        have_windowed_rectangle = GetWindowRect(g_Wnd, &windowed_rectangle) != FALSE;
     const LONG style = target == Mode::Windowed ? WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX : WS_POPUP;
     SetLastError(0);
-    if (!SetWindowLongPtr(g_Wnd, GWL_STYLE, style | (GetWindowLongPtr(g_Wnd, GWL_STYLE) & WS_VISIBLE)) && GetLastError())
+    if (!SetWindowLongPtr(g_Wnd, GWL_STYLE, style | (previous_style & WS_VISIBLE)) && GetLastError())
         ERROR_S(L"Cannot change the game window style");
     RECT rectangle = info.rcMonitor;
     if (target == Mode::Windowed) {

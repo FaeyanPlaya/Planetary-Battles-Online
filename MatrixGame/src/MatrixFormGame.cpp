@@ -380,7 +380,7 @@ void CFormMatrixGame::Draw(void) {
     const HRESULT presented = g_D3DD->Present(NULL, NULL, NULL, NULL);
     Rendering::CheckPresentResult(presented);
 #ifdef BUILD_EXE
-    BattleLoading::presented(presented);
+    if (BattleLoading::presented(presented)) lgr.notice("Battle loading: first frame presented");
 #endif
 
 #ifdef _DEBUG

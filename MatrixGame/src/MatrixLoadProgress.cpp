@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixLoadProgress.hpp"
+#include "BattleLoading.hpp"
 #include "MatrixGameDll.hpp"
 #include "Math3D.hpp"
 
@@ -46,6 +47,10 @@ void CLoadProgress::SetCurLPPos(int i) {
     if (ac > m_lastacc) {
         if (g_RangersInterface)
             g_RangersInterface->m_ProgressBar(float(ac) / LPACCURACY);
+#ifdef BUILD_EXE
+        else
+            BattleLoading::refresh();
+#endif
 
 #ifdef _DEBUG
         OutputDebugStringW(utils::format(L"\n%d", ac).c_str());

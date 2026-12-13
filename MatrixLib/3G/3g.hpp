@@ -296,6 +296,9 @@ void L3GInitAsEXE(HINSTANCE hinst, CBlockPar& bpcfg, const wchar* sysname, const
 void L3GInitAsDLL(HINSTANCE hinst, CBlockPar& bpcfg, const wchar* sysname, const wchar* captionname, HWND hwnd, uintptr_t FDirect3D,
                   uintptr_t FD3DDevice);
 void L3GDeinit(void);
+void L3GKeepStandaloneWindow(bool keep);
+void L3GDestroyStandaloneWindow();
+void L3GSetWindowPaint(bool (*paint)(HWND));
 
 /**
  *  @brief Runs the main game loop.

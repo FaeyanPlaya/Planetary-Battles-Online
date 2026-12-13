@@ -13,6 +13,7 @@ bool direct_start();
 // The command line's --lobby-* options: the menu opens that lobby at once, and the lobby's battles take
 // the --net-* test options.
 void set_network(const NetBattle::Options &options);
+void set_reconnect_error(std::wstring text);
 
 // Runs on the existing device, before any battlefield or battle interface is constructed.
 // Returns false for Exit/window close. Start updates values after successful validation and saving;

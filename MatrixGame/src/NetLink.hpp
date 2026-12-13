@@ -15,6 +15,19 @@ namespace NetLink {
 
 bool startup();  // WSAStartup; false when Winsock is unavailable
 
+// While a visible standalone screen waits, dispatch its messages and allow Close to end the wait.
+class WaitPump {
+public:
+    using Callback = bool (*)();
+    explicit WaitPump(Callback callback);
+    ~WaitPump();
+    WaitPump(const WaitPump &) = delete;
+    WaitPump &operator=(const WaitPump &) = delete;
+
+private:
+    Callback previous;
+};
+
 // The longest line a connection takes (a map file's line is 64 KiB); one that sends more without a line end is closed.
 inline constexpr std::size_t max_line = 1u << 20;
 

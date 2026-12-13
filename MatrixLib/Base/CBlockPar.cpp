@@ -187,12 +187,14 @@ int ParamParser::GetSmePar(int np, const wchar *ogsim) const {
     return smepar;
 }
 
-int ParamParser::GetLenPar(int smepar, const wchar *ogsim) const {
+int ParamParser::GetLenPar(int smepar, const wchar *ogsim, std::source_location caller) const {
     int i;
     int tlen = length();
     int lenogsim = std::wcslen(ogsim);
     if (tlen < 1 || lenogsim < 1 || smepar > tlen)
-        ERROR_E;
+        throw CExceptionStr(caller.file_name(), caller.line(),
+                            tlen < 1 ? L"Cannot extract a field from an empty parameter."
+                                     : L"Cannot extract a field with an invalid separator or offset.");
 
     const wchar *tstr = c_str();
 
@@ -207,10 +209,10 @@ int ParamParser::GetLenPar(int smepar, const wchar *ogsim) const {
     return i - smepar;
 }
 
-ParamParser ParamParser::GetStrPar(int nps, int npe, const wchar *ogsim) const {
+ParamParser ParamParser::GetStrPar(int nps, int npe, const wchar *ogsim, std::source_location caller) const {
     int sme1 = GetSmePar(nps, ogsim);
     int sme2 = GetSmePar(npe, ogsim);
-    sme2 += GetLenPar(sme2, ogsim);
+    sme2 += GetLenPar(sme2, ogsim, caller);
     return std::wstring(c_str() + sme1, sme2 - sme1);
 }
 

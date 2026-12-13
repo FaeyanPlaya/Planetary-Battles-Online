@@ -46,6 +46,8 @@ Graphics::Reference<IDirect3DDevice9> owned_device;
 // Keep the original exception until the owning game loop can rethrow it.
 std::exception_ptr callback_failure;
 bool callback_failed = false;
+bool keep_standalone_window = false;
+bool (*window_paint)(HWND) = nullptr;
 
 void rethrow_callback_failure() {
     if (auto failure = std::exchange(callback_failure, {}))
@@ -145,8 +147,6 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
     L3GDeinit();
 
     g_HInst = hinst;
-    g_Wnd = NULL;
-    g_WndExtern = false;
 
     auto selection = Display::load();
     if (!selection.valid) lgr.error("Invalid display settings in CFG/standalone.txt; using 1280x720 Exclusive");
@@ -169,30 +169,28 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
     g_ScreenX = selection.settings.width;
     g_ScreenY = selection.settings.height;
 
-    g_WndClassName = sysname;
-    g_WndClassName += L"_wc";
-    std::string classname{utils::from_wstring(g_WndClassName)};
+    if (!g_Wnd) {
+        g_WndClassName = sysname;
+        g_WndClassName += L"_wc";
+        const auto classname = utils::from_wstring(g_WndClassName);
 
-    WNDCLASSEX wcex;
-    wcex.cbSize = sizeof(WNDCLASSEX);
-    wcex.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-    wcex.lpfnWndProc = (WNDPROC)L3G_WndProc;
-    wcex.cbClsExtra = 0;
-    wcex.cbWndExtra = 0;
-    wcex.hInstance = g_HInst;
-    wcex.hIcon = NULL;
-    wcex.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wcex.hbrBackground = 0;  //(HBRUSH)(COLOR_WINDOW+1);
-    wcex.lpszMenuName = NULL;
-    wcex.lpszClassName = classname.c_str();
-    wcex.hIconSm = NULL;
-    if (!(g_WndA = RegisterClassEx(&wcex)))
-        ERROR_E;
+        WNDCLASSEX wcex{};
+        wcex.cbSize = sizeof(wcex);
+        wcex.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        wcex.lpfnWndProc = L3G_WndProc;
+        wcex.hInstance = g_HInst;
+        wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wcex.lpszClassName = classname.c_str();
+        if (!(g_WndA = RegisterClassEx(&wcex))) ERROR_E;
 
-    g_Wnd = CreateWindow(classname.c_str(), utils::from_wstring(captionname).c_str(),
-                         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                         0, 0, 640, 480, NULL, NULL, g_HInst, NULL);
-    if (!g_Wnd) ERROR_S(L"Cannot create the game window");
+        g_Wnd = CreateWindow(classname.c_str(), utils::from_wstring(captionname).c_str(),
+                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                             0, 0, 640, 480, nullptr, nullptr, g_HInst, nullptr);
+        if (!g_Wnd) ERROR_S(L"Cannot create the game window");
+    }
+    else {
+        SetWindowTextW(g_Wnd, captionname);
+    }
 
     g_D3D = Direct3DCreate9(D3D_SDK_VERSION);
     owned_direct3d.adopt(g_D3D);
@@ -353,6 +351,17 @@ void L3GInitAsDLL(
 #endif
 }
 
+void L3GKeepStandaloneWindow(bool keep) { keep_standalone_window = keep; }
+void L3GSetWindowPaint(bool (*paint)(HWND)) { window_paint = paint; }
+
+void L3GDestroyStandaloneWindow() {
+    if (!g_WndA) return;
+    if (g_Wnd) DestroyWindow(g_Wnd);
+    g_Wnd = nullptr;
+    UnregisterClass(utils::from_wstring(g_WndClassName).c_str(), g_HInst);
+    g_WndA = 0;
+}
+
 void L3GDeinit() {
     if (g_D3DD && FLAG(g_Flags, GFLAG_GAMMA)) {
         g_D3DD->SetGammaRamp(0, D3DSGR_NO_CALIBRATION, &g_StoreRamp0);
@@ -368,20 +377,11 @@ void L3GDeinit() {
     RESETFLAG(g_Flags, GFLAG_GAMMA);
     ZeroMemory(&g_D3DDCaps, sizeof(D3DCAPS9));
 
-    if (g_WndA)
-    {
-        if (g_Wnd)
-        {
-            DestroyWindow(g_Wnd);
-            g_Wnd = 0;
-        }
-        UnregisterClass(utils::from_wstring(g_WndClassName).c_str(), g_HInst);
-        g_WndA = 0;
-    }
+    if (!keep_standalone_window) L3GDestroyStandaloneWindow();
     if (g_WndExtern) {
         SetWindowLong(g_Wnd, GWL_WNDPROC, g_WndOldProg);
     }
-    g_Wnd = nullptr;
+    if (!g_WndA) g_Wnd = nullptr;
     g_WndOldProg = 0;
     g_WndExtern = false;
     Display::shutdown();
@@ -616,6 +616,7 @@ static LRESULT window_message(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPa
     switch (message)
     {
         case WM_PAINT:
+            if (window_paint && window_paint(hWnd)) return 0;
             break;
         // case WM_ACTIVATE:
         case WM_ACTIVATEAPP:

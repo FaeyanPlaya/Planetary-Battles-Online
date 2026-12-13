@@ -7,19 +7,20 @@
 
 namespace BattleLoading {
 
-// Independent of the renderer, game heap and map lifetime. A worker owns the
-// loading window so it continues painting while the main thread loads or exits.
+// Paint the existing game window while no game form is presenting frames.
 // False means the cosmetic screen could not be created; loading may continue.
+const wchar_t *label(bool russian) noexcept;
 bool show(HWND game_window, bool russian) noexcept;
+bool paint(HWND game_window) noexcept;
+void refresh() noexcept;
 void hide() noexcept;
 
-// Private relaunch handshake. The old process keeps its loading screen until
-// the new process presents a battle frame, reports a failure, or terminates.
+// Compatibility with the private --start-selected-battle launch arguments.
 std::wstring event_name();
 bool valid_event_name(std::wstring_view name);
 void connect(std::wstring_view name);
 bool has_parent();
-void presented(HRESULT result);
+bool presented(HRESULT result);
 void failed() noexcept;
 enum class WaitResult { Ready, ChildExited, Dismissed, TimedOut, Failed };
 inline constexpr DWORD handoff_timeout_ms = 120000;
