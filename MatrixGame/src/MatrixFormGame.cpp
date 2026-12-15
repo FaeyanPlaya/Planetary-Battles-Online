@@ -13,6 +13,7 @@
 #include "BattleHistory.hpp"
 #include "BattleStats.hpp"
 #include "SettingsWindow.hpp"
+#include "KeyBindings.hpp"
 #include "NewBattle.hpp"
 #include "NetBattle.hpp"
 #include "Mods.hpp"
@@ -357,6 +358,9 @@ void CFormMatrixGame::Draw(void) {
                                     D3DCOLOR_XRGB(255, 0, 255), 0.0f, 0));
     }
 
+    // The panel renders its text into a texture, which requires its own Direct3D scene.
+    if (!InterfaceHide::hidden())
+        g_MatrixMap->m_Console.UpdateFormationTemplates();
     ASSERT_DX(g_D3DD->BeginScene());
 #ifdef _DEBUG
     if (!FLAG(g_Flags, GFLAG_EXTRAFREERES)) {
@@ -368,6 +372,7 @@ void CFormMatrixGame::Draw(void) {
     ShaderRender::finish_scene();  // (Draw has done it, after the 3D; a frame never ends on the pack's texture)
     ShaderRender::finish_interface();  // (as that: Draw has done it before the cursor)
 
+    if (m_Placing && !InterfaceHide::hidden()) DrawPlacement();
     ASSERT_DX(g_D3DD->EndScene());
     ShaderRender::timing_frame_end();
     if (m_ScreenshotPending) {
@@ -546,6 +551,7 @@ void selcallback(CMatrixMapStatic *ms, uintptr_t param) {
 
 void CFormMatrixGame::MouseMove(int x, int y) {
     DTRACE();
+    if (m_Placing) Dragged(x, y);
 
     CMatrixSideUnit *p_side = g_MatrixMap->GetPlayerSide();
 
@@ -624,9 +630,96 @@ void CFormMatrixGame::MouseMove(int x, int y) {
 #endif
 }
 
+bool CFormMatrixGame::Dragged(int x, int y) {
+    if (CPoint(x, y).Dist2(CPoint(m_StartX, m_StartY)) >= 64) m_Dragged = true;
+    return m_Dragged;
+}
+
+void CFormMatrixGame::UpdateFront() {
+    if (m_FacingLocked && (m_FrontX || m_FrontY)) return;
+    const auto end = g_MatrixMap->m_TraceStopPos;
+    const float dx = end.x - m_GroundX, dy = end.y - m_GroundY;
+    const float length = std::hypot(dx, dy);
+    if (length > .001f) {
+        m_FrontX = dx / length;
+        m_FrontY = dy / length;
+    }
+}
+
+Commands::Command CFormMatrixGame::PlacementOrder() {
+    UpdateFront();
+    auto end = g_MatrixMap->m_TraceStopPos;
+    if (m_FacingLocked) {
+        // Keep the first corner fixed. Cursor distance still controls the number of files.
+        const float length = std::max(1.f, std::hypot(end.x - m_GroundX, end.y - m_GroundY));
+        end.x = m_GroundX + m_FrontX * length;
+        end.y = m_GroundY + m_FrontY * length;
+    }
+    return Formations::Drag(*g_MatrixMap->GetPlayerSide(), m_GroundX, m_GroundY, end.x, end.y, m_Append);
+}
+
+void CFormMatrixGame::DrawPlacement() {
+    const auto mouse = g_MatrixMap->m_Cursor.GetPos();
+    if (!Dragged(mouse.x, mouse.y) || g_IFaceList->m_InFocus != UNKNOWN ||
+        g_MatrixMap->m_TraceStopObj == TRACE_STOP_NONE) return;
+    auto &side = *g_MatrixMap->GetPlayerSide();
+    const auto order = PlacementOrder();
+    auto robots = Formations::Selection(side);
+    if (robots.size() < 2) return;
+    const auto places = side.FormationState().Preview(side, robots, order);
+    struct Vertex { float x, y, z, rhw; DWORD colour; };
+    std::vector<Vertex> lines;
+    auto point = [&](float x, float y, DWORD colour) {
+        const D3DXVECTOR3 pos(x, y, g_MatrixMap->GetZ(x, y) + 3);
+        const auto p = g_MatrixMap->m_Camera.Project(pos, g_MatrixMap->GetIdentityMatrix());
+        lines.push_back({p.x, p.y, 0, 1, colour});
+    };
+    const DWORD colour = places.empty() ? 0xffff4949 : 0xff92ff75;
+    const float dx = m_FrontX, dy = m_FrontY;
+    const auto mark = [&](float across, float forward) {
+        point(order.x + dx * across + dy * forward, order.y + dy * across - dx * forward, colour);
+    };
+    constexpr float pitch = GLOBAL_SCALE_MOVE * (ROBOT_MOVECELLS_PER_SIZE + 1);
+    const float half = pitch * order.params[2] * .5f;
+    const float depth = pitch * .5f * std::ceil(float(robots.size()) / order.params[2]);
+    for (int sign : {-1, 1}) {
+        mark(-half, sign * depth); mark(half, sign * depth);
+        mark(sign * half, -depth); mark(sign * half, depth);
+        mark(sign * 14.f, depth + 10); mark(0, depth + 32);
+    }
+    const auto repairs = std::ranges::count_if(robots, [](auto *r) { return r->HaveRepair(); });
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        const float x = (places[i].x + ROBOT_MOVECELLS_PER_SIZE / 2) * GLOBAL_SCALE_MOVE;
+        const float y = (places[i].y + ROBOT_MOVECELLS_PER_SIZE / 2) * GLOBAL_SCALE_MOVE;
+        for (int segment = 0; segment < 24; ++segment)
+            for (int j : {segment, segment + 1}) {
+                const float angle = j * 6.2831853f / 24;
+                point(x + 19 * std::cos(angle), y + 19 * std::sin(angle),
+                      i + repairs >= places.size() ? 0xff45deff : colour);
+            }
+    }
+    IDirect3DStateBlock9 *state = nullptr;
+    if (FAILED(g_D3DD->CreateStateBlock(D3DSBT_ALL, &state))) return;
+    g_D3DD->SetVertexShader(nullptr);
+    g_D3DD->SetPixelShader(nullptr);
+    g_D3DD->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    g_D3DD->SetRenderState(D3DRS_ZENABLE, FALSE);
+    g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    g_D3DD->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    g_D3DD->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    g_D3DD->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    g_D3DD->DrawPrimitiveUP(D3DPT_LINELIST, UINT(lines.size() / 2), lines.data(), sizeof(Vertex));
+    state->Apply();
+    state->Release();
+}
+
 void CFormMatrixGame::MouseKey(ButtonStatus status, int key, int x, int y) {
     DTRACE();
 
+    // Win32 sends a double-click instead of the second down for two quick waypoints.
+    if (status == B_DOUBLE && key == VK_RBUTTON && Mods::switches().order_queue && Input::isShiftPressed())
+        status = B_DOWN;
     if (status == B_DOWN)
     {
         BattleHistory::key(uint8_t(key), true);  // Ctrl+click is not right Ctrl alone
@@ -637,6 +730,25 @@ void CFormMatrixGame::MouseKey(ButtonStatus status, int key, int x, int y) {
         Input::onKeyUp(key);
     }
 
+    if (status == B_DOWN && key == VK_LBUTTON && g_MatrixMap->m_Console.FormationClick(x, y)) {
+        m_Placing = false;
+        return;
+    }
+    if (m_Placing && status == B_UP && key == VK_RBUTTON) {
+        m_Placing = false;
+        auto *side = g_MatrixMap->GetPlayerSide();
+        if (g_IFaceList->m_InFocus != UNKNOWN || g_MatrixMap->IsSpectating() || side->IsArcadeMode() ||
+            FLAG(g_MatrixMap->m_Flags, MMFLAG_DIALOG_MODE) || IS_PREORDERING ||
+            g_MatrixMap->m_TraceStopObj == TRACE_STOP_NONE || Formations::Selection(*side).empty()) return;
+        if (!Dragged(x, y)) CommitGroundClick();
+        else {
+            auto order = PlacementOrder();
+            if (!side->FormationState().Preview(*side, Formations::Selection(*side), order).empty())
+                Commands::issue(std::move(order));
+        }
+        return;
+    }
+    if (status == B_DOWN) m_Placing = false;
     // The interface hidden: over a window the clicks go nowhere; the wheel and its button (turning) to the camera.
     if (InterfaceHide::hidden() && FLAG(g_MatrixMap->m_Flags, MMFLAG_DIALOG_MODE) && status != B_WHEEL &&
         key != VK_MBUTTON)
@@ -826,9 +938,26 @@ void CFormMatrixGame::MouseKey(ButtonStatus status, int key, int x, int y) {
     }
     else if (g_IFaceList->m_InFocus == UNKNOWN) {  // or something else
         DCP();
-        if (status == B_DOWN && key == VK_RBUTTON) {
+        if ((status == B_DOWN || (status == B_DOUBLE && Mods::switches().formations)) && key == VK_RBUTTON) {
             DCP();
-            g_MatrixMap->GetPlayerSide()->OnRButtonDown(CPoint(x, y));
+            auto *side = g_MatrixMap->GetPlayerSide();
+            if (Mods::switches().formations && !IS_PREORDERING && !side->IsArcadeMode() &&
+                side->m_CurrSel == GROUP_SELECTED && CanPlaceOnGround() &&
+                side->GetCurGroup() && !side->GetCurGroup()->GetFlyersCnt() && Formations::Selection(*side).size() >= 2) {
+                if (status == B_DOUBLE) Input::onKeyDown(key);
+                m_FacingLocked = m_Dragged = false;
+                m_FrontX = m_FrontY = 0;
+                m_Landscape = g_MatrixMap->m_TraceStopObj == TRACE_STOP_LANDSCAPE;
+                m_StartX = x;
+                m_StartY = y;
+                m_GroundX = g_MatrixMap->m_TraceStopPos.x;
+                m_GroundY = g_MatrixMap->m_TraceStopPos.y;
+                m_Append = Mods::switches().order_queue && Input::isShiftPressed();
+                m_Placing = true;
+                return;
+            }
+            if (status == B_DOUBLE) side->OnRButtonDouble(CPoint(x, y));
+            else side->OnRButtonDown(CPoint(x, y));
         }
         else if (status == B_DOWN && key == VK_LBUTTON) {
             DCP();
@@ -884,8 +1013,17 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
 {
     DTRACE();
 
+    if (down && m_Placing && vk == VK_ESCAPE) {
+        m_Placing = false;
+        return;
+    }
     // The battle's history: right Ctrl alone opens and closes it; while open it takes its scroll keys and Esc.
-    if (BattleHistory::key(vk, down)) return;
+    if (m_Placing && (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)) {
+        if (down && !m_FacingLocked && !m_FrontX && !m_FrontY && g_MatrixMap->m_TraceStopObj != TRACE_STOP_NONE)
+            UpdateFront();
+        m_FacingLocked = down;
+    }
+    else if (BattleHistory::key(vk, down)) return;
 
     if (down)
     {
@@ -1045,6 +1183,16 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
         if (g_MatrixMap->IsSpectating())
             return;  // watching without control: no unit or building keys
 
+        if (Mods::switches().formations && vk == KeyBindings::mod_key("formations.Templates") &&
+            !ps->IsArcadeMode() && !FLAG(g_MatrixMap->m_Flags, MMFLAG_DIALOG_MODE)) {
+            g_IFaceList->ResetOrderingMode();
+            m_Placing = false;
+            g_MatrixMap->m_Console.OpenFormationTemplates();
+            if (SimLab::active())
+                SimLab::note("formation templates opened");
+            return;
+        }
+
         if (ps->IsRobotMode()) {
             CMatrixRobotAI *robot = ps->GetArcadedObject()->AsRobot();
 
@@ -1079,6 +1227,17 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
                 //Если мы не в режиме приказа
 
                 if (ps->GetCurGroup() && (ps->m_CurrSel == ROBOT_SELECTED || ps->m_CurrSel == GROUP_SELECTED)) {
+                    const bool append = Mods::switches().order_queue && Input::isShiftPressed();
+                    const auto prepare = [&](DWORD order, bool queueable = true) {
+                        RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_APPEND);
+                        SETFLAG(g_IFaceList->m_IfListFlags, order | ORDERING_MODE);
+                        if (append && queueable)
+                            SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_APPEND);
+                    };
+                    if (Mods::switches().formations && vk == KeyBindings::mod_key("formations.Reset")) {
+                        Formations::Issue(*ps, Formations::Action::Reset);
+                        return;
+                    }
                     //Стратегический режим - выбрана группа
                     if (isKeyPressed(KA_UNIT_ENTER) || isKeyPressed(KA_UNIT_ENTER_ALT))
                     {
@@ -1127,44 +1286,38 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
                     else if (isKeyPressed(KA_ORDER_MOVE))
                     {
                         //"M"ove - Двигаться
-                        SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_MOVE);
-                        SETFLAG(g_IFaceList->m_IfListFlags, ORDERING_MODE);
+                        prepare(PREORDER_MOVE);
                     }
                     else if (isKeyPressed(KA_ORDER_STOP))
                     {
                         //"S"top - Стоять
                         // Stop and drop the current orders of the selection.
-                        ps->IssueGroupOrder(Commands::Type::Stop, D3DXVECTOR3(0, 0, 0), NULL, 1);
+                        ps->IssueGroupOrder(Commands::Type::Stop, D3DXVECTOR3(0, 0, 0), NULL, 1, append);
                     }
                     else if (isKeyPressed(KA_ORDER_CAPTURE))
                     {
                         // Ta"K"e - Захватить
-                        SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_CAPTURE);
-                        SETFLAG(g_IFaceList->m_IfListFlags, ORDERING_MODE);
+                        prepare(PREORDER_CAPTURE);
                     }
                     else if (isKeyPressed(KA_ORDER_PATROL))
                     {
                         //"P"atrol - Патрулировать
-                        SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_PATROL);
-                        SETFLAG(g_IFaceList->m_IfListFlags, ORDERING_MODE);
+                        prepare(PREORDER_PATROL, false);
                     }
                     else if (ps->GetCurGroup()->GetBombersCnt() && isKeyPressed(KA_ORDER_EXPLODE))
                     {
                         //"E"xplode - Взорвать
-                        SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_BOMB);
-                        SETFLAG(g_IFaceList->m_IfListFlags, ORDERING_MODE);
+                        prepare(PREORDER_BOMB);
                     }
                     else if (ps->GetCurGroup()->GetRepairsCnt() && isKeyPressed(KA_ORDER_REPAIR))
                     {
                         //"R"epair - Чинить
-                        SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_REPAIR);
-                        SETFLAG(g_IFaceList->m_IfListFlags, ORDERING_MODE);
+                        prepare(PREORDER_REPAIR);
                     }
                     else if (isKeyPressed(KA_ORDER_ATTACK))
                     {
                         //"A"ttack
-                        SETFLAG(g_IFaceList->m_IfListFlags, PREORDER_FIRE);
-                        SETFLAG(g_IFaceList->m_IfListFlags, ORDERING_MODE);
+                        prepare(PREORDER_FIRE);
                     }
                 }
                 else if (ps->m_CurrSel == TURRET_SELECTED && ps->m_ActiveObject && ps->m_ActiveObject->IsCannon()) {
@@ -1931,6 +2084,7 @@ void CFormMatrixGame::SystemEvent(ESysEvent se) {
         if (CMultiSelection::m_GameSelection) CMultiSelection::m_GameSelection->End(false);
     }
     if (se == SYSEV_DEACTIVATING || se == SYSEV_INPUT_RESET) {
+        m_Placing = false;
         Input::onFocusLost();
         g_MatrixMap->m_VKeyDown = 0;
         g_MatrixMap->MouseCam(false);

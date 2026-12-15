@@ -94,16 +94,17 @@ std::optional<BattleChoice::Bonus> battle_bonus(const std::wstring &value) {
 }
 
 // Default, None or mod ids separated by commas.
-std::optional<std::optional<std::vector<std::string>>> mod_list(const std::wstring &value) {
+std::optional<std::optional<std::vector<std::string>>> mod_list(const std::wstring &value, bool battle) {
     if (value == L"default") return std::optional<std::vector<std::string>>{};
     if (value == L"none") return std::optional<std::vector<std::string>>{std::vector<std::string>{}};
     std::vector<std::string> ids;
     std::wstring_view list = value;
     while (!list.empty()) {
         const auto comma = list.find(L',');
-        const std::string id = Mods::id_of(utils::trim(std::wstring(list.substr(0, comma))));
+        std::string id = Mods::id_of(utils::trim(std::wstring(list.substr(0, comma))));
         list = comma == std::wstring_view::npos ? std::wstring_view{} : list.substr(comma + 1);
         if (id.empty()) return std::nullopt;
+        if (battle && id == "fixes") id = "pbo";
         if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
     }
     if (ids.empty()) return std::nullopt;
@@ -365,8 +366,8 @@ Selection resolve(const Base::CBlockPar &options) {
     read(options, L"ZeroXTrace", values.zero_x_trace, zero_x_trace, selection);
     read(options, L"MusicVolume", values.music_volume,
          [](const std::wstring &value) { return percent(value, 0, 100); }, selection);
-    read(options, L"Mods", values.mods, mod_list, selection);
-    read(options, L"PersonalMods", values.personal_mods, mod_list, selection);
+    read(options, L"Mods", values.mods, [](const auto &value) { return mod_list(value, true); }, selection);
+    read(options, L"PersonalMods", values.personal_mods, [](const auto &value) { return mod_list(value, false); }, selection);
     read(options, L"FarViewScale", values.far_view_scale,
          [](const std::wstring &value) { return percent(value, 150, 300); }, selection);
     read(options, L"SavedDesigns", values.saved_designs,

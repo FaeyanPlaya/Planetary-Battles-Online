@@ -174,6 +174,10 @@ void undo() {
     }
 }
 
+void discard() {
+    g_changes.clear();
+}
+
 bool apply(CBlockPar &data, const std::vector<std::filesystem::path> &files) {
     undo();
     bool all = true;

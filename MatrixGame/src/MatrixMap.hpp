@@ -254,6 +254,10 @@ struct SGroupVisibility {
 #define MMFLAG_TERRON_ONMAP SETBIT(27)
 
 #define MMFLAG_SPECIAL_BROKEN SETBIT(28)
+// Finishing side during the delayed Terron explosion and snapshot transfer.
+inline constexpr int terronoid_side = 4;  // Green
+inline constexpr int terron_uncredited = 7;
+inline constexpr DWORD terron_side_mask = 7u << 29;
 
 struct SSkyTex {
     CTextureManaged *tex;
@@ -372,8 +376,10 @@ public:
     bool IsHumanSide(int id) const;
     // A people's side that is not under automatic mode: its orders come from commands.
     bool IsHumanControlled(int id) const;
-    // Side credited with campaign goals (special objects, the Terron boss): the people's
-    // side with the lowest id, the same on every peer. In single play it is the player.
+    bool SharedTerronDestroyed() const {
+        return (m_Flags & terron_side_mask) && (m_Flags & MMFLAG_TERRON_DEAD);
+    }
+    // Campaign goals default to the first human.
     CMatrixSideUnit *GetCampaignSide(void);
     // Turns the listed sides into human sides after the map is loaded.
     void SetHumanSides(DWORD sides);

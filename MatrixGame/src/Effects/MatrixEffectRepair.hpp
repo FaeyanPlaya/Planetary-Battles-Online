@@ -30,6 +30,7 @@ class CMatrixEffectRepair : public CMatrixEffect {
 
     CMatrixEffectRepair(const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir, float seekradius, CMatrixMapStatic *skip);
     virtual ~CMatrixEffectRepair();
+    void AssignPatient(CMatrixMapStatic *patient);
 
     SObjectCore *m_Target;
     CMatrixMapStatic *m_Skip;

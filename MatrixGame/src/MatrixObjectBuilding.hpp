@@ -32,6 +32,7 @@ namespace BattleSnapshot { struct BuildingState; }
 
 #define CAPTURE_RADIUS            50
 #define CAPTURE_SEEK_ROBOT_PERIOD 500
+inline constexpr float capture_center_tolerance = 2.0f;
 
 #define DISTANCE_CAPTURE_ME 300
 

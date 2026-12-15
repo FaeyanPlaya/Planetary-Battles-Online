@@ -4097,12 +4097,17 @@ void CMatrixMap::SurrenderSide(int side, int how, bool shared) {
             return;
         m_AbsentSides &= ~bit;  // kicked out (4): the AI plays the side from now on, though it stood without orders
     }
+    const bool permanent = how == 0 || how == 1 || how == 4;
+    if (permanent)
+        GetSideById(side)->ChangeQueuedOrderControl(false, true);
     if ((shared || how == 2 || how == 3 || how == 5) && !BattleRules::dropped_ai()) {
         // Away with no orders: the driven robot stops being driven, the rest finish what they were told.
         m_AbsentSides |= bit;
         GetSideById(side)->ReleasePilots();
         return;
     }
+    if (!permanent)
+        GetSideById(side)->ChangeQueuedOrderControl(false, false);
     SetHumanSides(m_HumanSides & ~bit);
     GetSideById(side)->ReleasePilots();  // the AI plays its robots from above
     if (side != PLAYER_SIDE || m_CatchingUp || shared)
@@ -4129,6 +4134,7 @@ void CMatrixMap::RejoinSide(int side) {
     if (m_HumanSides & bit)
         return;
     SetHumanSides(m_HumanSides | bit);
+    GetSideById(side)->ChangeQueuedOrderControl(true, false);
 }
 
 void CMatrixMap::ShowSurrenderResult(void) {

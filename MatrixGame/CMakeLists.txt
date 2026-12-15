@@ -216,7 +216,7 @@ if (NOT MATRIXGAME_BUILD_DLL)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mods)
     # Our mods (mods/<id>: mod.txt, <id>.cpp for a mod with code: its DLL; data.txt for its data: ModData).
     # tools/make-build.ps1 ships them.
-    set(MATRIXGAME_MODS autoboom ballistics farview firstperson fixes homing interface manual newsky pbo rally repair zoomfar
+    set(MATRIXGAME_MODS autoboom ballistics farview firstperson formations homing interface manual newsky orderqueue pbo rally repair zoomfar
                         shooter sky sr2 turrets)
     set(MATRIXGAME_MOD_FOLDERS)
     set(MATRIXGAME_MOD_FILES)

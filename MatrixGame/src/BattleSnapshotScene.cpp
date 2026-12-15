@@ -14,6 +14,7 @@
 #include "MatrixObject.hpp"
 #include "MatrixObjectBuilding.hpp"
 #include "MatrixObjectCannon.hpp"
+#include "Mods.hpp"
 
 #include <algorithm>
 #include <array>
@@ -440,7 +441,7 @@ std::optional<BattleSnapshot::Snapshot> CMatrixMap::CaptureBattleSnapshot(const 
     if (!effect_section || !spawn_section) return unavailable(!effect_section ? "projectiles" : "effect spawners");
     if (!object_section || !roster_record || !group_section || !spatial_section || !tactics_section)
         return unavailable("world section encoding");
-    return Snapshot{identity, boundary, *rng, roster->last_sim_id,
+    Snapshot snapshot{identity, boundary, *rng, roster->last_sim_id,
                     {{SectionKind::map, std::move(*map_record)}, {SectionKind::sides, std::move(*side_records)},
                      {SectionKind::objects, std::move(*object_section)}, {SectionKind::effects, std::move(*effect_section)},
                      {SectionKind::object_roster, std::move(*roster_record)},
@@ -448,14 +449,36 @@ std::optional<BattleSnapshot::Snapshot> CMatrixMap::CaptureBattleSnapshot(const 
                      {SectionKind::effect_spawners, std::move(*spawn_section)},
                      {SectionKind::spatial_groups, std::move(*spatial_section)},
                      {SectionKind::side_tactics, std::move(*tactics_section)}}};
+    if (Mods::switches().order_queue) {
+        std::vector<std::string> queues;
+        for (const auto &side : std::span(m_Side, m_SideCnt))
+            queues.push_back(side.QueuedOrders().Save());
+        auto section = encode_scene_records(queues);
+        if (!section)
+            return unavailable("order queues");
+        snapshot.sections.push_back({SectionKind::order_queues, std::move(*section)});
+    }
+    if (Mods::switches().formations) {
+        std::vector<std::string> formations;
+        for (const auto &side : std::span(m_Side, m_SideCnt))
+            formations.push_back(side.FormationState().Save());
+        auto section = encode_scene_records(formations);
+        if (!section)
+            return unavailable("formations");
+        snapshot.sections.push_back({SectionKind::formations, std::move(*section)});
+    }
+    return snapshot;
 }
 
 bool CMatrixMap::RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot) {
     constexpr std::array kinds{SectionKind::map, SectionKind::sides, SectionKind::objects, SectionKind::effects,
                                SectionKind::object_roster, SectionKind::player_groups, SectionKind::effect_spawners,
                                SectionKind::spatial_groups, SectionKind::side_tactics};
+    const bool queued_orders = Mods::switches().order_queue;
+    const bool formations_enabled = Mods::switches().formations;
     if (this != g_MatrixMap || m_NextLogicObject || m_EffectsInTakt ||
-        snapshot.sections.size() != kinds.size()) return false;
+        snapshot.sections.size() != kinds.size() + std::size_t(queued_orders) + std::size_t(formations_enabled))
+        return false;
     for (std::size_t i = 0; i < kinds.size(); ++i)
         if (snapshot.sections[i].kind != kinds[i]) return false;
     for (auto *effect = m_EffectsFirst; effect; effect = effect->m_Next)
@@ -474,6 +497,30 @@ bool CMatrixMap::RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot)
                                         roster->map_object_count);
     auto tactics_records = decode_scene_records(snapshot.sections[8].bytes, m_SideCnt);
     if (!records || !spatial || !spawners || !tactics_records) return false;
+    std::vector<OrderQueue> queues;
+    if (queued_orders) {
+        const auto &section = snapshot.sections[kinds.size()];
+        if (section.kind != SectionKind::order_queues) return false;
+        const auto encoded = decode_scene_records(section.bytes, m_SideCnt);
+        if (!encoded) return false;
+        for (int i = 0; i < m_SideCnt; ++i) {
+            auto queue = OrderQueue::Load((*encoded)[i], m_Side[i].m_Id, roster->last_sim_id);
+            if (!queue) return false;
+            queues.push_back(std::move(*queue));
+        }
+    }
+    std::vector<Formations> formations;
+    if (formations_enabled) {
+        const auto &section = snapshot.sections.back();
+        if (section.kind != SectionKind::formations) return false;
+        const auto encoded = decode_scene_records(section.bytes, m_SideCnt);
+        if (!encoded) return false;
+        for (const auto bytes : *encoded) {
+            auto state = Formations::Load(bytes, roster->last_sim_id);
+            if (!state) return false;
+            formations.push_back(std::move(*state));
+        }
+    }
     std::vector<SideTactics> tactics;
     for (const auto bytes : *tactics_records) {
         auto side = decode_side_tactics(bytes, m_RN.m_RegionCnt);
@@ -722,6 +769,10 @@ bool CMatrixMap::RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot)
     for (std::size_t i = 0; i < groups.size(); ++i)
         if (!restore_player_groups(m_Side[i], groups[i]) || !g_MatrixMap->RestoreSideTactics(m_Side[i], tactics[i]))
             return false;
+    for (std::size_t i = 0; i < queues.size(); ++i)
+        m_Side[i].RestoreQueuedOrders(std::move(queues[i]));
+    for (std::size_t i = 0; i < formations.size(); ++i)
+        m_Side[i].RestoreFormations(std::move(formations[i]));
     // Keep the host's query order and cached height limits after object geometry is restored.
     for (std::size_t i = 0; i < roster->map_object_count; ++i) {
         bindings[i]->m_InCnt = 0;

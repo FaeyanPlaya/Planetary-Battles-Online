@@ -72,7 +72,9 @@ void show(const std::wstring &text, std::uint32_t colour) {
 
 void show_own(const std::wstring &text, std::uint32_t colour) {
     lgr.notice("Notice: {}")(utils::from_wstring(text));
-    display(text, colour);
+    // Commands can be accepted during simulation or replay. Build UI textures on the next UI frame.
+    if (waiting.size() >= most) waiting.erase(waiting.begin());
+    waiting.emplace_back(text, colour);
 }
 
 void update() {

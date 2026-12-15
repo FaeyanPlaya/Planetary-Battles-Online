@@ -37,6 +37,17 @@ constexpr SwitchName battle_switches[] = {
     {"capturestay", &Switches::capture_stay},
     {"capturenotimeout", &Switches::capture_no_timeout},
     {"stopinplace", &Switches::stop_in_place},
+    {"objectiveattack", &Switches::objective_attack},
+    {"factoryring", &Switches::factory_ring},
+    {"pointblanksight", &Switches::point_blank_sight},
+    {"indirectmortar", &Switches::indirect_mortar},
+    {"parallelrepair", &Switches::parallel_repair},
+    {"smartroutes", &Switches::smart_routes},
+    {"grouppositions", &Switches::group_positions},
+    {"pathrecovery", &Switches::path_recovery},
+    {"friendlyyield", &Switches::friendly_yield},
+    {"orderqueue", &Switches::order_queue},
+    {"formations", &Switches::formations},
     {"repairplant", &Switches::repair_plant},
     {"turretcontrol", &Switches::turret_control},
     {"autoboom", &Switches::auto_boom},
@@ -266,6 +277,8 @@ std::vector<Mod> scan(const std::filesystem::path &folder) {
          !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
         if (!it->is_directory(error)) continue;
         const std::string id = id_of(it->path().filename().wstring());
+        // An installation updated in place can still contain the original Battle fixes folder.
+        if (id == "fixes") continue;
         const auto bytes = file_bytes(it->path() / L"mod.txt");
         if (id.empty() || !bytes || find(mods, id)) continue;
         Mod mod = parse(decode(*bytes));

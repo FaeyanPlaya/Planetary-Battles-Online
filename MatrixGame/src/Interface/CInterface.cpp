@@ -4270,30 +4270,20 @@ void __stdcall CIFaceList::PlayerAction(void *object) {
         ps->IssueGroupOrder(Commands::Type::AutoCapture, D3DXVECTOR3(0, 0, 0), NULL);
     }
 
-    if (element->m_strName == IF_ORDER_FIRE) {
-        SETFLAG(m_IfListFlags, PREORDER_FIRE);
-        SETFLAG(m_IfListFlags, ORDERING_MODE);
-    }
-    else if (element->m_strName == IF_ORDER_CAPTURE) {
-        SETFLAG(m_IfListFlags, PREORDER_CAPTURE);
-        SETFLAG(m_IfListFlags, ORDERING_MODE);
-    }
-    else if (element->m_strName == IF_ORDER_PATROL) {
-        SETFLAG(m_IfListFlags, PREORDER_PATROL);
-        SETFLAG(m_IfListFlags, ORDERING_MODE);
-    }
-    else if (element->m_strName == IF_ORDER_MOVE) {
-        SETFLAG(m_IfListFlags, PREORDER_MOVE);
-        SETFLAG(m_IfListFlags, ORDERING_MODE);
-    }
-    else if (element->m_strName == IF_ORDER_REPAIR) {
-        SETFLAG(m_IfListFlags, PREORDER_REPAIR);
-        SETFLAG(m_IfListFlags, ORDERING_MODE);
-    }
-    else if (element->m_strName == IF_ORDER_BOMB) {
-        SETFLAG(m_IfListFlags, PREORDER_BOMB);
-        SETFLAG(m_IfListFlags, ORDERING_MODE);
-    }
+    const bool append = Mods::switches().order_queue && Input::isShiftPressed();
+    const auto prepare = [&](DWORD order) {
+        RESETFLAG(m_IfListFlags, PREORDER_FIRE | PREORDER_CAPTURE | PREORDER_PATROL | PREORDER_MOVE |
+                                  PREORDER_REPAIR | PREORDER_BOMB | PREORDER_APPEND);
+        SETFLAG(m_IfListFlags, order | ORDERING_MODE);
+        if (append && order != PREORDER_PATROL)
+            SETFLAG(m_IfListFlags, PREORDER_APPEND);
+    };
+    if (element->m_strName == IF_ORDER_FIRE) prepare(PREORDER_FIRE);
+    else if (element->m_strName == IF_ORDER_CAPTURE) prepare(PREORDER_CAPTURE);
+    else if (element->m_strName == IF_ORDER_PATROL) prepare(PREORDER_PATROL);
+    else if (element->m_strName == IF_ORDER_MOVE) prepare(PREORDER_MOVE);
+    else if (element->m_strName == IF_ORDER_REPAIR) prepare(PREORDER_REPAIR);
+    else if (element->m_strName == IF_ORDER_BOMB) prepare(PREORDER_BOMB);
     else if (element->m_strName == IF_ORDER_CANCEL && ps->m_CurrSel == TURRET_SELECTED && !ps->IsArcadeMode() &&
              !FLAG(m_IfListFlags, ORDERING_MODE)) {
         // The cross of a selected turret dismantles it (TurretControl); not the second click of a double click
@@ -4313,7 +4303,7 @@ void __stdcall CIFaceList::PlayerAction(void *object) {
         ps->IssueTurretOrder(Commands::Type::TurretAttack, NULL);  // the turret chooses its targets again
     }
     else if (element->m_strName == IF_ORDER_STOP) {
-        ps->IssueGroupOrder(Commands::Type::Stop, D3DXVECTOR3(0, 0, 0), NULL);
+        ps->IssueGroupOrder(Commands::Type::Stop, D3DXVECTOR3(0, 0, 0), NULL, Mods::switches().order_queue ? 1 : 0, append);
         // if(ps->m_CurGroup->m_Tactics){
         //    ps->m_CurGroup->DeInstallTactics();
         //}else{

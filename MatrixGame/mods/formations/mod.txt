@@ -1,0 +1,12 @@
+Name=Построения
+NameEn=Formations
+Description=Отряд сам ставит подрывников и огнемётчиков вперёд, а ремонтников в тыл. Протяните ПКМ по земле, чтобы задать ширину и направление. Отряд запомнит строй. Shift добавит его в очередь. F12 возвращает строй по умолчанию.
+Description=F10 открывает выбор строя и режима движения. Выберите двух или более роботов. Строй применяется при движении и запоминается автоматически.
+DescriptionEn=Squads place bomb and flame robots at the front and repair robots at the rear. Right-drag on terrain to set and remember the front. Hold Shift to queue it. F12 restores the default layout.
+DescriptionEn=F10 opens formations and movement modes. Select at least two robots. The squad uses the formation on the march and remembers it automatically.
+Author=Planetary Battles Online
+Kind=battle
+Default=on
+Switches=Formations
+Key.Reset=KEY_F12|Строй по умолчанию|Default formation|Orders
+Key.Templates=KEY_F10|Построения|Formations|Orders

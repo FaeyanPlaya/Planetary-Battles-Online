@@ -35,6 +35,9 @@ class CMatrixEffectSelection;
 #define COLLIDE_SPHERE_R (GLOBAL_SCALE_MOVE / 2.1f)
 // 5.2f
 #define BASE_DIST              70
+
+inline constexpr int ROBOT_FIRE_MORTAR_ONLY = 3;
+inline constexpr int ROBOT_FIRE_GROUND = 4;
 #define MAX_HULL_ANGLE         GRAD2RAD(360)
 #define BARREL_TO_SHOT_ANGLE   GRAD2RAD(15)
 #define HULL_TO_ENEMY_ANGLE    GRAD2RAD(45)
@@ -107,8 +110,11 @@ public:
             m_Unit->u1.s1.m_WeaponRepairData->Update(m_Unit);
     }
 
-    void Takt(float t) {
-        m_Weapon->Takt(t);
+    void Takt(float t, CMatrixMapStatic *repair_target = nullptr) {
+        if (repair_target)
+            m_Weapon->TaktRepair(t, repair_target);
+        else
+            m_Weapon->Takt(t);
         if (m_Unit->u1.s1.m_WeaponRepairData)
             m_Unit->u1.s1.m_WeaponRepairData->Update(m_Unit);
     }
@@ -273,6 +279,7 @@ namespace BattleSnapshot { struct RobotAssembly; struct RobotCombat; struct Robo
 
 class CMatrixRobotAI : public CMatrixRobot
 {
+    friend class Formations;
     CTextureManaged *m_BigTexture;
     CTextureManaged *m_MedTexture;
 #ifdef USE_SMALL_TEXTURE_IN_ROBOT_ICON
@@ -442,6 +449,9 @@ public:
     float GetMaxFireDist() { return m_MaxFireDist; }
     float GetMinFireDist() { return m_MinFireDist; }
     float GetRepairDist() { return m_RepairDist; }
+    bool UsesParallelRepair() const;
+    std::uint64_t OffensiveFireCount() const;
+    bool YieldToRobot(const CMatrixRobotAI &requester, const D3DXVECTOR2 &direction, bool retreat);
     /**
      * @brief Get index of group logic this robot is in
      *
@@ -451,7 +461,7 @@ public:
      *
      * @return index of the group logic this robot is in.
      */
-    int GetGroupLogic() { return m_GroupLogic; }
+    int GetGroupLogic() const { return m_GroupLogic; }
     void SetGroupLogic(int gl) { m_GroupLogic = gl; }
     int GetRegion(void) { return g_MatrixMap->GetRegion(m_MapX, m_MapY); }
     int GetCtrlGroup() { return m_CtrlGroup; }
@@ -595,7 +605,7 @@ public:
     bool GetMoveToCoords(CPoint &pos);
     bool GetReturnCoords(CPoint &pos);
 
-    void LowLevelStopFire(void);
+    void LowLevelStopFire(bool keep_repair = false);
     void LowLevelStop();
     bool FindWeapon(EWeapon type);
 

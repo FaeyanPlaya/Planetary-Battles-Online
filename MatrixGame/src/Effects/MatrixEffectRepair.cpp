@@ -7,6 +7,7 @@
 
 #include "MatrixEffect.hpp"
 #include "../MatrixMap.hpp"
+#include "../MatrixRobot.hpp"
 #include "../ShaderLights.hpp"
 #include "../BattleSnapshotProjectiles.hpp"
 #include <math.h>
@@ -175,6 +176,17 @@ static bool FindPatient(const D3DXVECTOR3 &fpos, CMatrixMapStatic *ms, uintptr_t
     return true;
 }
 
+void CMatrixEffectRepair::AssignPatient(CMatrixMapStatic *patient) {
+    if (m_Target && m_Target->m_Object == patient)
+        return;
+    if (m_Target)
+        m_Target->Release();
+    m_Target = patient->GetCore(DEBUG_CALL_INFO);
+    RESETFLAG(m_Flags, ERF_OFF_TARGET | ERF_WITH_TARGET | ERF_LOST_TARGET);
+    SETFLAG(m_Flags, ERF_FOUND_TARGET);
+    m_ChangeTime = 0;
+}
+
 void CMatrixEffectRepair::Takt(float t) {
     DTRACE();
 
@@ -212,7 +224,8 @@ void CMatrixEffectRepair::Takt(float t) {
 
     // seek target
 
-    if (m_Time > m_NextSeekTime) {
+    if (m_Time > m_NextSeekTime &&
+        (!m_Skip || !m_Skip->IsLiveRobot() || !m_Skip->AsRobot()->UsesParallelRepair())) {
         m_NextSeekTime = m_Time + REPAIR_SEEK_TARGET_PERIOD;
 
         SFindPatientData data;

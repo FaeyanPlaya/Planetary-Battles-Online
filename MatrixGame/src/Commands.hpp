@@ -48,6 +48,7 @@ enum class Type : int {
     // original did (params: 0) (RallyPoint switch).
     Rally,
     ReleasePilot,  // host-generated; optional departure reason when the side keeps playing
+    Formation,     // selected robot IDs, a layout action and, when loaded from a template, one slot per ID
 };
 
 enum class DriveAction : int { Input = 0, Enter = 1, Leave = 2, Explode = 3 };

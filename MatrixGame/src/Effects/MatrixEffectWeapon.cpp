@@ -216,8 +216,14 @@ void CMatrixEffectWeapon::Release(void) {
 }
 
 void CMatrixEffectWeapon::Takt(float step) {
+    Tick(step, nullptr);
+}
+
+void CMatrixEffectWeapon::Tick(float step, CMatrixMapStatic *repair_target) {
     DTRACE();
 
+    if (repair_target && m_Repair)
+        m_Repair->AssignPatient(repair_target);
     if (m_Time < 0)
         m_Time += step;
     if (m_Time > 0 && !IsFire())
@@ -229,7 +235,7 @@ void CMatrixEffectWeapon::Takt(float step) {
 
     if (IsFire()) {
         while (m_Time >= 0) {
-            Fire();
+            Fire(repair_target);
             SETFLAG(m_Flags, WEAPFLAGS_FIREWAS);
             m_Time -= m_CoolDown;
         }
@@ -272,7 +278,7 @@ void CMatrixEffectWeapon::Modify(const D3DXVECTOR3 &pos, const D3DXVECTOR3 &dir,
     }
 }
 
-void CMatrixEffectWeapon::Fire(void) {
+void CMatrixEffectWeapon::Fire(CMatrixMapStatic *repair_target) {
     DTRACE();
 
     ++m_FireCount;
@@ -649,6 +655,8 @@ void CMatrixEffectWeapon::Fire(void) {
             }
 
             if (m_Repair) {
+                if (repair_target)
+                    m_Repair->AssignPatient(repair_target);
                 CMatrixMapStatic *ms = m_Repair->GetTarget();
                 if (ms) {
                     if (m_Handler)

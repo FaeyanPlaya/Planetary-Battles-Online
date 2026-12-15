@@ -11,6 +11,8 @@
 #include "MatrixConfig.hpp"
 #include "MatrixFlyer.hpp"
 #include "Commands.hpp"
+#include "Formations.hpp"
+#include "OrderQueue.hpp"
 
 #include <array>
 #include <vector>
@@ -378,6 +380,7 @@ struct SMatrixLogicRegion {
  */
 class CMatrixSideUnit : public CMain {
     friend class CMatrixMapLogic;
+    friend class OrderQueue;
 
 public:
     // In map options
@@ -390,6 +393,9 @@ public:
 
 private:
     int m_TimeLastBomb;
+    OrderQueue m_OrderQueue;
+    Formations m_Formations;
+    void ExecuteImmediateCommand(const Commands::Command &command);
 
     ESideStatus m_SideStatus;
     int m_RobotsCnt;
@@ -723,7 +729,8 @@ public:
     // The side this client shows and controls; order sounds and marks are only for it.
     bool IsLocalSide(void) const;
     // Interface: an order for the current selection, as a command.
-    void IssueGroupOrder(Commands::Type type, const D3DXVECTOR3 &pos, CMatrixMapStatic *target, int param = 0);
+    void IssueGroupOrder(Commands::Type type, const D3DXVECTOR3 &pos, CMatrixMapStatic *target, int param = 0,
+                         bool append = false);
     // Interface: a turret-attack (target or null) or turret-dismantle command for the selected turrets.
     void IssueTurretOrder(Commands::Type type, CMatrixMapStatic *target);
     // Interface: the selected turrets fire at this point of the ground (a turret-attack command at it).
@@ -749,8 +756,13 @@ public:
     bool SelectedAutoBoom(void);
     // Runs a command of this side (orders, construction, reinforcements).
     void ExecuteCommand(const Commands::Command &command);
+    const OrderQueue &QueuedOrders() const { return m_OrderQueue; }
+    void RestoreQueuedOrders(OrderQueue orders) { m_OrderQueue = std::move(orders); }
+    void ChangeQueuedOrderControl(bool human, bool permanent);
+    const Formations &FormationState() const { return m_Formations; }
+    void RestoreFormations(Formations formations) { m_Formations = std::move(formations); }
     void PGOrderStop(int no);
-    void PGOrderMoveTo(int no, const CPoint &tp);
+    void PGOrderMoveTo(int no, const CPoint &tp, const Commands::Command *order = nullptr);
     void PGOrderCapture(int no, CMatrixBuilding *building);
     void PGOrderAttack(int no, const CPoint &tp, CMatrixMapStatic *terget_obj);
     void PGOrderPatrol(int no, const CPoint &tp);

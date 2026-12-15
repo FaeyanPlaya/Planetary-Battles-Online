@@ -30,6 +30,11 @@ bool isVKeyPressed(uint8_t vk)
     return down_keys.test(vk);
 }
 
+bool isShiftPressed()
+{
+    return isVKeyPressed(VK_SHIFT) || isVKeyPressed(VK_LSHIFT) || isVKeyPressed(VK_RSHIFT);
+}
+
 bool isKeyPressed(EKeyAction ka)
 {
     return isVKeyPressed(g_Config.m_KeyActions[ka]);

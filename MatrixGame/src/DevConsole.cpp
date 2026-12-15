@@ -5,12 +5,18 @@
 
 #include "MatrixMap.hpp"
 #include "DevConsole.hpp"
+#include "GameLanguage.hpp"
+#include "Interface/MatrixHint.hpp"
+#include "MatrixSide.hpp"
 #include "MatrixSoundManager.hpp"
+#include "SettingsModel.hpp"
+#include "UiTheme.hpp"
 
 #include "CFile.hpp"
 
 #include <utils.hpp>
 #include <input.hpp>
+#include <algorithm>
 
 static void hHelp(
     [[maybe_unused]] const std::wstring& cmd,
@@ -174,7 +180,7 @@ CDevConsole::CDevConsole(void) : m_Flags(0), m_Text{}, m_CurPos(0) {
     m_NextTime = 0;
 }
 
-CDevConsole::~CDevConsole() {}
+CDevConsole::~CDevConsole() { SetActive(false); }
 
 void CDevConsole::ShowHelp(void) {
     int i = 0;
@@ -195,10 +201,78 @@ void CDevConsole::ShowHelp(void) {
 }
 
 void CDevConsole::SetActive(bool active) {
+    if (m_FormationHint) {
+        m_FormationHint->Release();
+        m_FormationHint = nullptr;
+    }
+    m_FormationMarkup.clear();
+    RESETFLAG(m_Flags, DCON_FORMATION_TEMPLATES);
     INITFLAG(m_Flags, DCON_ACTIVE, active);
     if (active) {
         m_NextTime = g_MatrixMap->GetTime();
     }
+}
+
+void CDevConsole::OpenFormationTemplates() {
+    SetActive(true);
+    SETFLAG(m_Flags, DCON_FORMATION_TEMPLATES);
+    m_Text.clear();
+    m_CurPos = 0;
+}
+
+namespace {
+constexpr Formations::Action choices[] = {Formations::Action::Line, Formations::Action::Column,
+    Formations::Action::Wedge, Formations::Action::Free, Formations::Action::Hold, Formations::Action::Reset};
+constexpr uint8_t choice_keys[] = {VK_F1, VK_F2, VK_F3, VK_F6, VK_F7, VK_F12};
+constexpr int choice_width = 148, choice_height = 30;
+}
+
+bool CDevConsole::FormationClick(int x, int y) {
+    if (!FLAG(m_Flags, DCON_FORMATION_TEMPLATES) || !m_FormationHint) return false;
+    x -= m_FormationHint->m_PosX;
+    y -= m_FormationHint->m_PosY;
+    if (x < 0 || y < 0 || x >= m_FormationHint->m_Width || y >= m_FormationHint->m_Height) return false;
+    x -= 12;
+    y -= 24;
+    if (x >= 0 && x < 3 * choice_width && y >= 0 && y < 2 * choice_height)
+        Keyboard(choice_keys[3 * (y / choice_height) + x / choice_width], true);
+    return true;
+}
+
+void CDevConsole::UpdateFormationTemplates() {
+    if (!FLAG(m_Flags, DCON_FORMATION_TEMPLATES))
+        return;
+
+    const bool ru = GameLanguage::russian();
+    auto *side = g_MatrixMap->GetPlayerSide();
+    const bool has_squad = side && (side->m_CurrSel == GROUP_SELECTED || side->m_CurrSel == ROBOT_SELECTED) &&
+                           Formations::Selection(*side).size() >= 2;
+    const auto *help = has_squad
+        ? (ru ? L"Строй запоминается автоматически. Esc — закрыть" : L"Formation remembered automatically. Esc to close")
+        : (ru ? L"Выберите хотя бы двух роботов. Esc — закрыть" : L"Select at least two robots. Esc to close");
+    constexpr int width = 446;
+    constexpr auto font = L"Font.Heavy13";
+    const auto colour = UiTheme::pick(0xff000000, UiTheme::Dark::text);
+    auto markup = std::to_wstring(UiTheme::border()) +
+                  L"|_BORDER:12:8:12:10|_FONT:Font.Heavy13|_WIDTH:446|_HEIGHT:146|_TEXTP:L|_TEXT: |_TEXTP:B";
+    const wchar_t *labels[] = {ru ? L"F1   Линия" : L"F1   Line", ru ? L"F2   Колонна" : L"F2   Column",
+        ru ? L"F3   Клин" : L"F3   Wedge", ru ? L"F6   Свободный марш" : L"F6   Free march",
+        ru ? L"F7   Держать строй" : L"F7   Hold formation", ru ? L"F12   Сбросить" : L"F12   Reset"};
+    for (int i = 0; i < 6; ++i)
+        markup += SettingsModel::text_element(labels[i], font, colour, (i % 3) * choice_width,
+                                              21 + (i / 3) * choice_height, choice_width, 1);
+    markup += SettingsModel::text_element(ru ? L"Тяните ПКМ. Удерживайте Ctrl, чтобы закрепить угол"
+                                             : L"Drag RMB to form ranks. Hold Ctrl to lock facing",
+                                          font, colour, 0, 81, width, 1);
+    markup += SettingsModel::text_element(help, font, colour, 0, 104, width, 1);
+    if (markup != m_FormationMarkup) {
+        CMatrixHint *hint = CMatrixHint::Build(markup, static_cast<CBlockPar *>(nullptr));
+        if (m_FormationHint)
+            m_FormationHint->Release();
+        m_FormationHint = hint;
+        m_FormationMarkup = std::move(markup);
+    }
+    m_FormationHint->Show((g_ScreenX - m_FormationHint->m_Width) / 2, 54);
 }
 
 void CDevConsole::Takt(int ms) {
@@ -207,6 +281,9 @@ void CDevConsole::Takt(int ms) {
         m_NextTime += DEV_CONSOLE_CURSOR_FLASH_PERIOD;
         INVERTFLAG(m_Flags, DCON_CURSOR);
     }
+
+    if (FLAG(m_Flags, DCON_FORMATION_TEMPLATES))
+        return;
 
     std::wstring out{m_Text.c_str(), static_cast<size_t>(m_CurPos)};
 
@@ -229,6 +306,15 @@ void CDevConsole::Keyboard(uint8_t vk, bool down)
     if (down)
     {
         SETFLAG(m_Flags, DCON_CURSOR);
+        if (FLAG(m_Flags, DCON_FORMATION_TEMPLATES)) {
+            for (std::size_t i = 0; i < std::size(choices); ++i) {
+                if (vk != choice_keys[i]) continue;
+                if (Formations::Issue(*g_MatrixMap->GetPlayerSide(), choices[i])) SetActive(false);
+                return;
+            }
+            if (vk == VK_ESCAPE) SetActive(false);
+            return;
+        }
         if (vk == VK_BACK)
         {
             if (m_CurPos > 0)
@@ -303,7 +389,7 @@ void CDevConsole::Keyboard(uint8_t vk, bool down)
         }
         else if (vk == VK_ESCAPE)
         {
-            if (m_Text.length() == 0)
+            if (m_Text.empty())
             {
                 SetActive(false);
             }

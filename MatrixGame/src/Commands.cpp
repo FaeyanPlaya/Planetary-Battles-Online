@@ -37,7 +37,7 @@ constexpr const char *g_names[] = {"",           "stop",         "move",        
                                    "patrol",     "bomb",         "repair",       "auto-attack", "auto-capture",
                                    "auto-defence", "build-robot", "build-turret", "cancel-build", "maintenance",
                                    "surrender",  "drive",        "rejoin",       "turret-attack", "turret-dismantle",
-                                   "auto-boom",  "rally", "release-pilot"};
+                                   "auto-boom",  "rally", "release-pilot", "formation"};
 
 }  // namespace
 

@@ -1,0 +1,8 @@
+Name=Очередь приказов
+NameEn=Order Queue
+Description=Shift+ПКМ добавляет контекстный приказ. Для приказа с целью нажмите Shift и клавишу или кнопку приказа, затем укажите цель обычным ЛКМ. Обычный приказ заменяет очередь. Авторежимы и патруль начинаются сразу.
+DescriptionEn=Shift+right click appends a context order. For an order hotkey, hold Shift when pressing the hotkey or clicking the order button, then choose its target with a normal left click. A normal order replaces the queue. Automatic modes and patrol start immediately.
+Author=Planetary Battles Online
+Kind=battle
+Default=on
+Switches=OrderQueue

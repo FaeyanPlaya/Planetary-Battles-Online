@@ -85,6 +85,93 @@ inline bool CanChangePlace(CMatrixRobotAI *robot) {
 inline bool PLIsToPlace(CMatrixRobotAI *robot);
 inline CPoint PLPlacePos(CMatrixRobotAI *robot);
 
+static bool IsAttackObjective(const CMatrixMapStatic *obj) {
+    return Mods::switches().objective_attack && obj && obj->GetObjectType() == OBJECT_TYPE_MAPOBJECT &&
+           static_cast<const CMatrixMapObject *>(obj)->IsAttackObjective();
+}
+
+static bool IsMapObjectCover(CMatrixMapStatic *hit, CMatrixMapStatic *target) {
+    return IS_TRACE_STOP_OBJECT(hit) && hit->GetObjectType() == OBJECT_TYPE_MAPOBJECT &&
+           !(hit == target && IsAttackObjective(target));
+}
+
+static bool MortarInRange(const CMatrixRobotAI &robot, const D3DXVECTOR3 &aim) {
+    const auto delta = aim - robot.GetGeoCenter();
+    const float distance = D3DXVec3LengthSq(&delta);
+    for (int i = 0; i < robot.GetWeaponsCnt(); ++i) {
+        const auto &weapon = robot.GetWeapon(i);
+        if (weapon.IsEffectPresent() && weapon.m_On && weapon.GetWeaponType() == WEAPON_BOMB &&
+            distance <= POW2(weapon.GetWeaponDist()))
+            return true;
+    }
+    return false;
+}
+
+static bool HasRobotFireLine(CMatrixRobotAI &robot, CMatrixMapStatic *target) {
+    if (!target || (!IsLiveUnit(target) && !target->IsLiveBuilding() && !IsAttackObjective(target)) ||
+        robot.GetMaxFireDist() <= 0)
+        return false;
+    const auto from = robot.GetGeoCenter();
+    const auto aim = PointOfAim(target);
+    const auto delta = aim - from;
+    if (D3DXVec3LengthSq(&delta) > POW2(robot.GetMaxFireDist()))
+        return false;
+    if (g_MatrixMap->HasPointBlankSight(&robot, target))
+        return true;
+    auto *cover = g_MatrixMap->Trace(nullptr, from, aim, TRACE_BUILDING | TRACE_OBJECT | TRACE_NONOBJECT, &robot);
+    if (cover != TRACE_STOP_NONE && cover != target)
+        return false;
+    auto *unit = g_MatrixMap->Trace(nullptr, from, aim,
+                                   TRACE_ROBOT | TRACE_CANNON | TRACE_FLYER | TRACE_OBJECTSPHERE, &robot);
+    return unit == TRACE_STOP_NONE || unit == target;
+}
+
+static void PreferReachableEnemy(CMatrixRobotAI &robot) {
+    auto &env = *robot.GetEnv();
+    if (HasRobotFireLine(robot, env.m_TargetAttack))
+        return;
+    CMatrixMapStatic *best = nullptr;
+    float best_distance = POW2(robot.GetMaxFireDist());
+    for (auto *enemy = env.m_FirstEnemy; enemy; enemy = enemy->m_NextEnemy) {
+        auto *candidate = enemy->m_Enemy;
+        if (!IsLiveUnit(candidate) || candidate->GetSide() == robot.GetSide())
+            continue;
+        const auto delta = PointOfAim(candidate) - robot.GetGeoCenter();
+        const float distance = D3DXVec3LengthSq(&delta);
+        if (distance > best_distance ||
+            (distance == best_distance && best && best->GetSimId() < candidate->GetSimId()) ||
+            !HasRobotFireLine(robot, candidate))
+            continue;
+        best = candidate;
+        best_distance = distance;
+    }
+    if (best) {
+        env.m_TargetAttack = best;
+        env.m_Place = -1;
+    }
+}
+
+static CMatrixBuilding *FactoryInCaptureRing(CMatrixMapStatic *hit, const D3DXVECTOR3 &point, int side) {
+    if (IS_TRACE_STOP_OBJECT(hit) && hit->IsLiveBuilding())
+        return hit->GetSide() == side ? nullptr : hit->AsBuilding();
+    if (!Mods::switches().factory_ring || hit != TRACE_STOP_LANDSCAPE)
+        return nullptr;
+
+    CMatrixBuilding *closest = nullptr;
+    float best = POW2(float(CAPTURE_RADIUS));
+    for (auto *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic()) {
+        if (!obj->IsLiveBuilding() || obj->AsBuilding()->IsBase())
+            continue;
+        auto *factory = obj->AsBuilding();
+        const float distance = Dist2(D3DXVECTOR2(point.x, point.y), factory->m_Pos);
+        if (distance <= best && (!closest || distance < best || factory->GetSimId() < closest->GetSimId())) {
+            closest = factory;
+            best = distance;
+        }
+    }
+    return closest && closest->GetSide() != side ? closest : nullptr;
+}
+
 D3DXVECTOR3 CMatrixSideUnit::CorrectArcadedRobotArmorP(D3DXVECTOR3 &p, CMatrixRobot *r) {
     SObjectCore *core = r->GetCore(DEBUG_CALL_INFO);
     // D3DXVECTOR3 p1(r->m_PosX, r->m_PosY, core->m_Matrix._43);
@@ -527,12 +614,19 @@ void CMatrixSideUnit::LogicTakt(int ms) {
         }
         DCP();
         //        dword t1=timeGetTime();
+        if (Mods::switches().formations && !m_Formations.Empty() &&
+            (m_LastTaktHL == 0 || g_MatrixMap->GetTime() - m_LastTaktHL >= 100))
+            m_Formations.Update(*this);
         TaktPL();
+        if (Mods::switches().order_queue && !m_OrderQueue.Empty() && m_LastTaktHL == g_MatrixMap->GetTime())
+            m_OrderQueue.Advance(*this);
         //        dword t2=timeGetTime();
         //        DM(L"TaktPL",std::wstring().Format(L"<i>",t2-t1).Get());
     }
     DCP();
     CalcMaxSpeed();
+    if (Mods::switches().formations && g_MatrixMap->IsHumanControlled(m_Id))
+        m_Formations.AdjustPace(*this);
     DCP();
 
     CMatrixMapStatic *object = CMatrixMapStatic::GetFirstLogic();
@@ -696,16 +790,17 @@ void CMatrixSideUnit::OnLButtonDown(const CPoint &) {
     }
 
     if (IS_PREORDERING) {
+        const bool append = FLAG(g_IFaceList->m_IfListFlags, PREORDER_APPEND);
         if (FLAG(g_IFaceList->m_IfListFlags, PREORDER_MOVE)) {
             // Move
-            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_MOVE | ORDERING_MODE);
+            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_MOVE | ORDERING_MODE | PREORDER_APPEND);
 
-            IssueGroupOrder(Commands::Type::Move, tpos, NULL);
+            IssueGroupOrder(Commands::Type::Move, tpos, NULL, 0, append);
         }
         else if (FLAG(g_IFaceList->m_IfListFlags, PREORDER_FIRE)) {
             // A turret fires, as robots do, at any live object or the ground point clicked (in its reach).
             if (m_CurrSel == TURRET_SELECTED) {
-                RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_FIRE | ORDERING_MODE);
+                RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_FIRE | ORDERING_MODE | PREORDER_APPEND);
                 if (CMatrixCannon::OrderableTarget(pObject))
                     IssueTurretOrder(Commands::Type::TurretAttack, pObject);
                 else if (pObject == TRACE_STOP_LANDSCAPE || pObject == TRACE_STOP_WATER)
@@ -713,35 +808,35 @@ void CMatrixSideUnit::OnLButtonDown(const CPoint &) {
                 return;
             }
             // Fire: at a live object, otherwise at the ground point
-            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_FIRE | ORDERING_MODE);
+            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_FIRE | ORDERING_MODE | PREORDER_APPEND);
             const bool at_object = IS_TRACE_STOP_OBJECT(pObject) && (pObject->IsLive() || pObject->IsSpecial());
-            IssueGroupOrder(Commands::Type::Attack, tpos, at_object ? pObject : NULL);
+            IssueGroupOrder(Commands::Type::Attack, tpos, at_object ? pObject : NULL, 0, append);
         }
         else if (FLAG(g_IFaceList->m_IfListFlags, PREORDER_CAPTURE)) {
             // Capture
-            if (IS_TRACE_STOP_OBJECT(pObject) && pObject->IsLiveBuilding() && pObject->GetSide() != m_Id) {
-                RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_CAPTURE | ORDERING_MODE);
+            if (auto *factory = FactoryInCaptureRing(pObject, tpos, m_Id)) {
+                RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_CAPTURE | ORDERING_MODE | PREORDER_APPEND);
 
-                IssueGroupOrder(Commands::Type::Capture, tpos, pObject);
+                IssueGroupOrder(Commands::Type::Capture, tpos, factory, 0, append);
             }
         }
         else if (FLAG(g_IFaceList->m_IfListFlags, PREORDER_PATROL)) {
             // Patrol
-            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_PATROL | ORDERING_MODE);
+            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_PATROL | ORDERING_MODE | PREORDER_APPEND);
             IssueGroupOrder(Commands::Type::Patrol, tpos, NULL);
         }
         else if (FLAG(g_IFaceList->m_IfListFlags, PREORDER_BOMB)) {
             // Nuclear BOMB!!! spasaisya kto mozhet!!! dab shas rvanet bombu!!!!
-            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_BOMB | ORDERING_MODE);
+            RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_BOMB | ORDERING_MODE | PREORDER_APPEND);
             const bool at_object = IS_TRACE_STOP_OBJECT(pObject) && (pObject->IsLive() || pObject->IsSpecial());
-            IssueGroupOrder(Commands::Type::Bomb, tpos, at_object ? pObject : NULL);
+            IssueGroupOrder(Commands::Type::Bomb, tpos, at_object ? pObject : NULL, 0, append);
         }
         else if (FLAG(g_IFaceList->m_IfListFlags, PREORDER_REPAIR)) {
             // Repair our robots please
             if (IS_TRACE_STOP_OBJECT(pObject) && pObject->IsLive() && pObject->GetSide() == m_Id) {
-                RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_REPAIR | ORDERING_MODE);
+                RESETFLAG(g_IFaceList->m_IfListFlags, PREORDER_REPAIR | ORDERING_MODE | PREORDER_APPEND);
 
-                IssueGroupOrder(Commands::Type::Repair, tpos, pObject);
+                IssueGroupOrder(Commands::Type::Repair, tpos, pObject, 0, append);
             }
         }
     }
@@ -794,6 +889,25 @@ void CMatrixSideUnit::OnLButtonUp(const CPoint &) {
     if (IS_TRACE_STOP_OBJECT(pObject)) {}
 }
 
+static bool IsContextAttack(CMatrixMapStatic *hit, int side) {
+    return IS_TRACE_STOP_OBJECT(hit) && ((IsLiveUnit(hit) && hit->GetSide() != side) || hit->IsSpecial());
+}
+
+bool CFormMatrixGame::CanPlaceOnGround() const {
+    auto *hit = g_MatrixMap->m_TraceStopObj;
+    if (hit == TRACE_STOP_LANDSCAPE || hit == TRACE_STOP_WATER) return true;
+    const int side = g_MatrixMap->GetPlayerSide()->m_Id;
+    return IS_TRACE_STOP_OBJECT(hit) && !IsContextAttack(hit, side) &&
+           !FactoryInCaptureRing(hit, g_MatrixMap->m_TraceStopPos, side);
+}
+
+void CFormMatrixGame::CommitGroundClick() {
+    auto *side = g_MatrixMap->GetPlayerSide();
+    D3DXVECTOR3 at(m_GroundX, m_GroundY, g_MatrixMap->GetZ(m_GroundX, m_GroundY));
+    auto *factory = m_Landscape ? FactoryInCaptureRing(TRACE_STOP_LANDSCAPE, at, side->m_Id) : nullptr;
+    side->IssueGroupOrder(factory ? Commands::Type::Capture : Commands::Type::Move, at, factory, 0, m_Append);
+}
+
 void CMatrixSideUnit::OnRButtonDown(const CPoint &) {
     DTRACE();
     if (IsArcadeMode())
@@ -840,18 +954,18 @@ void CMatrixSideUnit::OnRButtonDown(const CPoint &) {
 
     if (!IS_PREORDERING &&
         (m_CurrSel == GROUP_SELECTED || m_CurrSel == ROBOT_SELECTED || m_CurrSel == FLYER_SELECTED)) {
-        if (IS_TRACE_STOP_OBJECT(pObject) && pObject->IsLiveBuilding() && pObject->GetSide() != m_Id) {
+        const bool append = Mods::switches().order_queue && Input::isShiftPressed();
+        if (auto *factory = FactoryInCaptureRing(pObject, tpos, m_Id)) {
             // Capture
-            IssueGroupOrder(Commands::Type::Capture, tpos, pObject);
+            IssueGroupOrder(Commands::Type::Capture, tpos, factory, 0, append);
         }
-        else if (IS_TRACE_STOP_OBJECT(pObject) &&
-                 ((IsLiveUnit(pObject) && pObject->GetSide() != m_Id) || pObject->IsSpecial())) {
+        else if (IsContextAttack(pObject, m_Id)) {
             // Attack
-            IssueGroupOrder(Commands::Type::Attack, tpos, pObject);
+            IssueGroupOrder(Commands::Type::Attack, tpos, pObject, 0, append);
         }
         else if (pObject == TRACE_STOP_LANDSCAPE || pObject == TRACE_STOP_WATER || (IS_TRACE_STOP_OBJECT(pObject))) {
             // MoveTo
-            IssueGroupOrder(Commands::Type::Move, tpos, NULL);
+            IssueGroupOrder(Commands::Type::Move, tpos, NULL, 0, append);
         }
     }
 }
@@ -5576,6 +5690,9 @@ void CMatrixSideUnit::WarTL(int group) {
         if (rl[i]->GetEnv()->m_TargetAttack == rl[i])
             rl[i]->GetEnv()->m_TargetAttack = NULL;
 
+        if (Mods::switches().point_blank_sight)
+            PreferReachableEnemy(*rl[i]);
+
         if (!rl[i]->GetEnv()->m_TargetAttack) {
             // Находим ближайшего незакрытого врага
             float mindist = 1e10f;
@@ -6043,7 +6160,7 @@ void CMatrixSideUnit::WarTL(int group) {
 
             bool fireline = rl[i]->HaveRepair() != 2;
 
-            if (fireline && dist > 0.0f) {
+            if (!Mods::switches().point_blank_sight && fireline && dist > 0.0f) {
                 t = 1.0f / dist;
                 dir.x = (des.x - from.x) * t;
                 dir.y = (des.y - from.y) * t;
@@ -6078,7 +6195,10 @@ void CMatrixSideUnit::WarTL(int group) {
                 env->m_TargetChange = curTime;
             }
 
-            if (fireline) {
+            if (Mods::switches().point_blank_sight) {
+                fireline = HasRobotFireLine(*rl[i], env->m_TargetAttack);
+            }
+            else if (fireline) {
                 D3DXVECTOR3 v1 = rl[i]->GetGeoCenter();
                 D3DXVECTOR3 v2 = PointOfAim(rl[i]->GetEnv()->m_TargetAttack);
 
@@ -7195,6 +7315,178 @@ void CMatrixSideUnit::BuildCannon(void) {
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
 // Look inside MatrixSide.h file for documentation
+namespace {
+enum class Approach { Attack, Capture, Repair };
+
+bool BlocksLane(const CPoint &origin, const CPoint &target, const CPoint &cell) {
+    const int dx = target.x - origin.x, dy = target.y - origin.y;
+    const int x = cell.x - origin.x, y = cell.y - origin.y;
+    const int dot = dx * x + dy * y, length = dx * dx + dy * dy;
+    const long long cross = dx * y - dy * x;
+    return dot > 0 && dot < length && cross * cross < 9LL * length;
+}
+
+// Cells refer to the top left of a robot footprint throughout this search.
+class GroupApproach {
+    CMatrixMapStatic *target;
+    Approach mode;
+    CPoint goal;
+    std::vector<CPoint> occupied, shooters;
+    std::vector<int> route;
+    CPoint entry{-1, -1};
+
+public:
+    GroupApproach(CMatrixMapStatic *object, Approach action, int side, int group,
+                  CMatrixRobotAI *capturer = nullptr)
+        : target(object), mode(action), route(g_MatrixMap->m_RN.m_ZoneCnt) {
+        const auto p = GetWorldPos(target);
+        goal = CPoint(Float2Int(p.x / GLOBAL_SCALE_MOVE) - 2, Float2Int(p.y / GLOBAL_SCALE_MOVE) - 2);
+        if (capturer) entry = GetMapPos(capturer);
+        for (auto *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic()) {
+            if (obj == target || obj == capturer) continue;
+            if (obj->IsLiveRobot()) {
+                auto *r = obj->AsRobot();
+                if (r->GetSide() == side && r->GetGroupLogic() == group && !r->IsDisableManual()) continue;
+                CPoint cell;
+                occupied.push_back(r->GetMoveToCoords(cell) ? cell : GetMapPos(r));
+            }
+            else if (obj->IsLiveCannon()) {
+                const auto cell = GetMapPos(obj);
+                occupied.emplace_back(cell.x - 2, cell.y - 2);
+            }
+        }
+    }
+
+    void Reserve(CPoint cell, bool fires) {
+        occupied.push_back(cell);
+        if (fires) shooters.push_back(cell);
+    }
+
+    bool Assign(CMatrixRobotAI *robot) {
+        const int chassis = robot->m_Unit[0].u1.s1.m_Kind - 1;
+        const auto start = GetMapPos(robot);
+        const bool fire = mode == Approach::Attack && robot->GetMaxFireDist() > 0;
+        const float reach = (mode == Approach::Repair ? robot->GetRepairDist() :
+                             fire ? robot->GetMaxFireDist() : 0) / GLOBAL_SCALE_MOVE;
+        const int limit = reach > 0 ? std::max(1, int(reach - (fire ? 2 : 0))) : 32;
+        const int ideal = fire ? std::max(1, limit - 1) : mode == Approach::Repair ? limit * 3 / 4 :
+                          robot->HaveRepair() ? 12 : 6;
+        auto &roads = g_MatrixMap->m_RN;
+        std::vector<std::pair<int, int>> candidates;
+        if (!roads.m_PLList && mode != Approach::Capture) return false;
+        const auto bounds = roads.CorrectRectPL(CRect(goal.x - limit, goal.y - limit,
+                                                      goal.x + limit + 1, goal.y + limit + 1));
+        for (int y = bounds.top; roads.m_PLList && y < bounds.bottom; ++y) {
+            for (int x = bounds.left; x < bounds.right; ++x) {
+                const auto &list = roads.m_PLList[x + y * roads.m_PLSizeX];
+                for (int k = 0; k < list.m_Cnt; ++k) {
+                    const int index = list.m_Sme + k;
+                    const auto &place = roads.m_Place[index];
+                    const CPoint cell = place.m_Pos;
+                    const int d2 = cell.Dist2(goal);
+                    if (d2 > limit * limit || (place.m_Move & (1 << chassis)) ||
+                        (mode == Approach::Capture && (d2 < 25 || (entry.x >= 0 && BlocksLane(entry, goal, cell)))) ||
+                        (fire && robot->GetEnv()->IsBadPlace(index)) ||
+                        !g_MatrixMap->IsAbsenceWall(chassis, 4, cell.x, cell.y)) continue;
+                    const int radial = int(std::sqrt(float(d2))) - ideal;
+                    // Travel cost favors the near arc. Inner positions remain available in tight spaces.
+                    const int travel = int(std::sqrt(float(start.Dist2(cell))));
+                    candidates.emplace_back(radial * radial * 3 + travel * 2, index);
+                }
+            }
+        }
+        std::sort(candidates.begin(), candidates.end());
+        if (!g_MatrixMap->MoveGetTest(start.x, start.y)) return false;
+        const int from = g_MatrixMap->ZoneFindNear(chassis, start.x, start.y);
+        std::vector<int> disconnected;
+        const auto reachable = [&](int zone) {
+            if (zone < 0 || from < 0 || std::ranges::find(disconnected, zone) != disconnected.end())
+                return false;
+            if (zone == from || g_MatrixMap->FindPathInZone(chassis, from, zone, nullptr, 0, route.data(), false))
+                return true;
+            disconnected.push_back(zone);
+            return false;
+        };
+        for (const auto &[score, index] : candidates) {
+            const CPoint cell = roads.m_Place[index].m_Pos;
+            if (std::ranges::any_of(occupied, [&](CPoint p) {
+                    return (std::abs(p.x - cell.x) < 4 && std::abs(p.y - cell.y) < 4) ||
+                           (fire && BlocksLane(cell, goal, p));
+                }) || std::ranges::any_of(shooters, [&](CPoint p) { return BlocksLane(p, goal, cell); }))
+                continue;
+            if (fire) {
+                const float x = (cell.x + 2) * GLOBAL_SCALE_MOVE, y = (cell.y + 2) * GLOBAL_SCALE_MOVE;
+                const D3DXVECTOR3 pos(x, y, g_MatrixMap->GetZ(x, y) + 20);
+                const auto aim = PointOfAim(target);
+                const auto delta = aim - pos;
+                if (D3DXVec3LengthSq(&delta) > POW2(robot->GetMaxFireDist())) continue;
+                auto *hit = g_MatrixMap->Trace(nullptr, pos, aim, TRACE_BUILDING | TRACE_OBJECT | TRACE_NONOBJECT, robot);
+                if (hit != TRACE_STOP_NONE && hit != target) continue;
+            }
+            const int to = g_MatrixMap->ZoneFindNear(chassis, cell.x, cell.y);
+            if (!reachable(to)) continue;
+            robot->GetEnv()->m_Place = index;
+            robot->GetEnv()->m_PlaceAdd = CPoint(-1, -1);
+            Reserve(cell, fire);
+            return true;
+        }
+        if (mode == Approach::Capture) {
+            // Some maps have few indexed parking places around a factory. Fill the gaps
+            // on the movement grid before falling back to the original distant parking.
+            for (int radius = 5; radius <= 24; ++radius) {
+                for (int offset = -radius; offset <= radius; ++offset) {
+                    for (const auto delta : {CPoint(offset, -radius), CPoint(offset, radius),
+                                             CPoint(-radius, offset), CPoint(radius, offset)}) {
+                        const CPoint cell(goal.x + delta.x, goal.y + delta.y);
+                        if (!g_MatrixMap->IsAbsenceWall(chassis, 4, cell.x, cell.y) ||
+                            (entry.x >= 0 && BlocksLane(entry, goal, cell)) ||
+                            std::ranges::any_of(occupied, [&](CPoint p) {
+                                return std::abs(p.x - cell.x) < 4 && std::abs(p.y - cell.y) < 4;
+                            })) continue;
+                        const int zone = g_MatrixMap->MoveGet(cell.x, cell.y)->m_Zone;
+                        if (!reachable(zone)) continue;
+                        robot->GetEnv()->m_Place = -1;
+                        robot->GetEnv()->m_PlaceAdd = cell;
+                        Reserve(cell, false);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+};
+} // namespace
+
+static void AssignApproach(int side, int group, CMatrixMapStatic *target, Approach mode,
+                           CMatrixRobotAI *capturer = nullptr) {
+    if (!Mods::switches().group_positions || !target) return;
+    GroupApproach approach(target, mode, side, group, capturer);
+    std::vector<CMatrixRobotAI *> robots;
+    for (auto *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic()) {
+        if (obj == capturer || obj == target || !obj->IsLiveRobot() || obj->GetSide() != side ||
+            obj->AsRobot()->GetGroupLogic() != group || obj->AsRobot()->IsDisableManual()) continue;
+        auto *robot = obj->AsRobot();
+        if (mode == Approach::Attack && HasRobotFireLine(*robot, target)) {
+            const auto cell = GetMapPos(robot);
+            robot->GetEnv()->m_Place = -1;
+            robot->GetEnv()->m_PlaceAdd = cell;
+            approach.Reserve(cell, true);
+        }
+        else robots.push_back(robot);
+    }
+    std::stable_sort(robots.begin(), robots.end(), [](auto *a, auto *b) {
+        if (!!a->HaveRepair() != !!b->HaveRepair()) return !a->HaveRepair();
+        return a->GetMaxFireDist() < b->GetMaxFireDist();
+    });
+    for (auto *robot : robots) {
+        if (!approach.Assign(robot)) {
+            const auto fallback = PLPlacePos(robot);
+            if (fallback.x >= 0) approach.Reserve(fallback, false);
+        }
+    }
+}
+
 void CMatrixSideUnit::TaktPL(int onlygroup) {
     DTRACE();
 
@@ -7283,6 +7575,18 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
     obj = CMatrixMapStatic::GetFirstLogic();
     while (obj) {
         if (obj->IsLiveRobot() && obj->GetSide() == m_Id) {
+            if (Mods::switches().objective_attack) {
+                const int group = obj->AsRobot()->GetGroupLogic();
+                auto *env = GetEnv(obj);
+                auto forget_old_objective = [&](CMatrixMapStatic *&target) {
+                    if (target && target->GetObjectType() == OBJECT_TYPE_MAPOBJECT &&
+                        (!IsAttackObjective(target) || group < 0 || group >= MAX_LOGIC_GROUP ||
+                         m_PlayerGroup[group].m_Obj != target || m_PlayerGroup[group].Order() != mpo_Attack))
+                        target = nullptr;
+                };
+                forget_old_objective(env->m_TargetAttack);
+                forget_old_objective(env->m_Target);
+            }
             if (GetEnv(obj)->m_OrderNoBreak && obj->AsRobot()->CanBreakOrder()) {
                 GetEnv(obj)->m_OrderNoBreak = false;
                 if (obj->AsRobot()->GetGroupLogic() < 0 ||
@@ -7311,13 +7615,27 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                 break;
             obj = obj->GetNextLogic();
         }
+        if (m_PlayerGroup[i].Order() == mpo_Attack && IsAttackObjective(obj))
+            continue;
+        const bool finished_objective = Mods::switches().objective_attack && obj &&
+                                        obj->GetObjectType() == OBJECT_TYPE_MAPOBJECT &&
+                                        m_PlayerGroup[i].Order() == mpo_Attack;
         if (!obj || !obj->IsLive())
             m_PlayerGroup[i].m_Obj = NULL;
+        if (finished_objective) {
+            m_PlayerGroup[i].Order(mpo_Stop);
+            m_PlayerGroup[i].SetWar(false);
+            if (const auto stop = ModHooks::hooks().stop_in_place)
+                stop(*this, i);
+            continue;
+        }
 
         // Если цель атаки близко, то заносим во врагов
         if ((m_PlayerGroup[i].Order() == mpo_Attack || m_PlayerGroup[i].Order() == mpo_AutoAttack ||
              m_PlayerGroup[i].Order() == mpo_AutoDefence) &&
-            m_PlayerGroup[i].m_Obj && m_PlayerGroup[i].m_Obj->IsLive()) {
+            m_PlayerGroup[i].m_Obj && m_PlayerGroup[i].m_Obj->IsLive() &&
+            (!Mods::switches().point_blank_sight || m_PlayerGroup[i].Order() == mpo_Attack ||
+             m_PlayerGroup[i].m_Obj->GetSide() != m_Id)) {
             tp = GetMapPos(m_PlayerGroup[i].m_Obj);
 
             obj = CMatrixMapStatic::GetFirstLogic();
@@ -7325,7 +7643,12 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                 if (obj->IsLiveRobot() && obj->GetSide() == m_Id && obj->AsRobot()->GetGroupLogic() == i) {
                     robot = (CMatrixRobotAI *)obj;
 
-                    if (tp.Dist2(GetMapPos(robot)) < POW2(30)) {
+                    if ((!Mods::switches().point_blank_sight || robot != m_PlayerGroup[i].m_Obj) &&
+                        (tp.Dist2(GetMapPos(robot)) < POW2(30) ||
+                        (Mods::switches().group_positions && m_PlayerGroup[i].Order() == mpo_Attack &&
+                         HasRobotFireLine(*robot, m_PlayerGroup[i].m_Obj)) ||
+                        (Mods::switches().indirect_mortar && m_PlayerGroup[i].Order() == mpo_Attack &&
+                         MortarInRange(*robot, PointOfAim(m_PlayerGroup[i].m_Obj))))) {
                         if (!robot->GetEnv()->SearchEnemy(m_PlayerGroup[i].m_Obj)) {
                             robot->GetEnv()->AddToList(m_PlayerGroup[i].m_Obj);
                         }
@@ -7339,11 +7662,14 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
     for (i = 0; i < MAX_LOGIC_GROUP; i++) {
         if (m_PlayerGroup[i].m_RobotCnt <= 0)
             continue;
-        if (m_PlayerGroup[i].Order() == mpo_Repair)
+        if (m_PlayerGroup[i].Order() == mpo_Repair) {
             RepairPL(i);
+            if (Mods::switches().parallel_repair)
+                FirePL(i);
+        }
         else if (m_PlayerGroup[i].IsWar())
             WarPL(i);
-        else if (!FirePL(i))
+        else if (!FirePL(i) && !Mods::switches().parallel_repair)
             RepairPL(i);
     }
 
@@ -7425,17 +7751,21 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
         else if (m_PlayerGroup[i].Order() == mpo_Capture) {
             u = 0;
             t = 0;
+            const bool retain_capture = Mods::switches().factory_ring || Mods::switches().order_queue;
             obj = CMatrixMapStatic::GetFirstLogic();
             while (obj) {
                 if (obj->IsLiveRobot() && obj->GetSide() == m_Id) {
                     building = obj->AsRobot()->GetCaptureFactory();
                     if (building && building == m_PlayerGroup[i].m_Obj) {
                         u++;
-                        break;
+                        if (!retain_capture || t)
+                            break;
                     }
                 }
                 if (m_PlayerGroup[i].m_Obj == obj && obj->IsLiveBuilding() && obj->GetSide() != m_Id)
                     t = 1;
+                if (retain_capture && t && u)
+                    break;
                 obj = obj->GetNextLogic();
             }
             if (!t) {  // Нечего захватывать
@@ -7507,6 +7837,12 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
             }
         }
         else if (m_PlayerGroup[i].Order() == mpo_Attack) {
+            if (IsAttackObjective(m_PlayerGroup[i].m_Obj)) {
+                m_PlayerGroup[i].SetWar(true);
+                if (!prevwar)
+                    PGPlaceClear(i);
+                continue;
+            }
             obj = CMatrixMapStatic::GetFirstLogic();
             while (obj) {
                 if (obj->IsLiveRobot() && obj->GetSide() == m_Id && obj->AsRobot()->GetGroupLogic() == i) {
@@ -7820,7 +8156,7 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                     robot = (CMatrixRobotAI *)obj;
 
                     tp = PLPlacePos(robot);
-                    if (tp.x >= 0 && PrepareBreakOrder(robot))
+                    if (tp.x >= 0 && (!Mods::switches().formations || !PLIsToPlace(robot)) && PrepareBreakOrder(robot))
                         robot->MoveToHigh(tp.x, tp.y);
                 }
                 obj = obj->GetNextLogic();
@@ -7829,10 +8165,9 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                 PGShowPlace(i);
         }
         else if (m_PlayerGroup[i].Order() == mpo_Patrol) {
-            if (!m_PlayerGroup[i].IsPatrolReturn())
-                PGAssignPlace(i, m_PlayerGroup[i].m_From);
-            else
-                PGAssignPlace(i, m_PlayerGroup[i].m_To);
+            const auto leg = m_PlayerGroup[i].IsPatrolReturn() ? m_PlayerGroup[i].m_To : m_PlayerGroup[i].m_From;
+            if (!Mods::switches().formations || !m_Formations.BeginMove(*this, i, leg, nullptr))
+                PGAssignPlace(i, leg);
 
             obj = CMatrixMapStatic::GetFirstLogic();
             while (obj) {
@@ -7892,6 +8227,7 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                 }
             }
             PGAssignPlace(i, GetMapPos(m_PlayerGroup[i].m_Obj));
+            AssignApproach(m_Id, i, m_PlayerGroup[i].m_Obj, Approach::Capture, robot2);
             obj = CMatrixMapStatic::GetFirstLogic();
             while (obj) {
                 // if(obj->IsLiveRobot() && obj->GetSide()==m_Id && obj->AsRobot()->GetGroupLogic()==i && obj!=robot2) {
@@ -7913,6 +8249,7 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                 PGAssignPlacePlayer(i, GetMapPos(m_PlayerGroup[i].m_Obj));
             else
                 PGAssignPlacePlayer(i, m_PlayerGroup[i].m_To);
+            AssignApproach(m_Id, i, m_PlayerGroup[i].m_Obj, Approach::Attack);
 
             obj = CMatrixMapStatic::GetFirstLogic();
             while (obj) {
@@ -8003,6 +8340,7 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                 }
             }
             PGAssignPlace(i, GetMapPos(m_PlayerGroup[i].m_Obj));
+            AssignApproach(m_Id, i, m_PlayerGroup[i].m_Obj, Approach::Capture, robot2);
             obj = CMatrixMapStatic::GetFirstLogic();
             while (obj) {
                 // if(obj->IsLiveRobot() && obj->GetSide()==m_Id && obj->AsRobot()->GetGroupLogic()==i && obj!=robot2) {
@@ -8134,11 +8472,13 @@ void CMatrixSideUnit::RepairPL(int group) {
 
     if (m_PlayerGroup[group].Order() == mpo_Repair && m_PlayerGroup[group].m_Obj &&
         m_PlayerGroup[group].m_Obj->IsLive()) {
-        for (i = 0; i < rlcnt; i++) {
-            if (m_PlayerGroup[group].m_Obj == rl[i])
-                rl[i]->GetEnv()->m_Target = NULL;
-            else
-                rl[i]->GetEnv()->m_Target = m_PlayerGroup[group].m_Obj;
+        if (!Mods::switches().parallel_repair) {
+            for (i = 0; i < rlcnt; i++) {
+                if (m_PlayerGroup[group].m_Obj == rl[i])
+                    rl[i]->GetEnv()->m_Target = NULL;
+                else
+                    rl[i]->GetEnv()->m_Target = m_PlayerGroup[group].m_Obj;
+            }
         }
 
         // Проверяем достает ли ченилка
@@ -8162,6 +8502,23 @@ void CMatrixSideUnit::RepairPL(int group) {
         }
 
         // Назначаем новые места, если кто-нибудь не достает
+        if (!ok && Mods::switches().group_positions) {
+            GroupApproach approach(m_PlayerGroup[group].m_Obj, Approach::Repair, m_Id, group);
+            for (i = 0; i < rlcnt; ++i) {
+                if (rlok[i] && PLPlacePos(rl[i]).x >= 0) approach.Reserve(PLPlacePos(rl[i]), false);
+            }
+            ok = true;
+            for (i = 0; i < rlcnt; ++i) {
+                if (rlok[i] || rl[i] == m_PlayerGroup[group].m_Obj) continue;
+                if (!approach.Assign(rl[i])) {
+                    ok = false;
+                    continue;
+                }
+                rlok[i] = true;
+                tp = PLPlacePos(rl[i]);
+                if (PrepareBreakOrder(rl[i])) rl[i]->MoveToHigh(tp.x, tp.y);
+            }
+        }
         if (!ok) {
             if (g_MatrixMap->PlaceList(mm, GetMapPos(rl[0]), GetMapPos(m_PlayerGroup[group].m_Obj),
                                        Float2Int(rl[0]->GetRepairDist() * INVERT(GLOBAL_SCALE_MOVE)), false,
@@ -8256,7 +8613,7 @@ void CMatrixSideUnit::RepairPL(int group) {
             }
         }
     }
-    else {
+    else if (!Mods::switches().parallel_repair) {
         // Если нет цели для починки, то ищем ее
         for (i = 0; i < rlcnt; i++) {
             if (rl[i]->GetRepairDist() <= 0)
@@ -8285,6 +8642,9 @@ void CMatrixSideUnit::RepairPL(int group) {
             }
         }
     }
+
+    if (Mods::switches().parallel_repair)
+        return;
 
     // Корректируем точку выстрела
     for (i = 0; i < rlcnt; i++) {
@@ -8322,6 +8682,8 @@ bool CMatrixSideUnit::FirePL(int group) {
             if (cd > POW2(rl[i]->GetMaxFireDist()))
                 rl[i]->GetEnv()->m_TargetAttack = NULL;
         }
+        if (Mods::switches().point_blank_sight)
+            PreferReachableEnemy(*rl[i]);
         if (!(rl[i]->GetEnv()->m_TargetAttack && rl[i]->GetEnv()->SearchEnemy(rl[i]->GetEnv()->m_TargetAttack))) {
             float mindist = 1e10f;
             CEnemy *enemyfind = NULL;
@@ -8406,7 +8768,7 @@ bool CMatrixSideUnit::FirePL(int group) {
 
             bool fireline = rl[i]->HaveRepair() != 2;
 
-            if (fireline && dist > 0.0f) {
+            if (!Mods::switches().point_blank_sight && fireline && dist > 0.0f) {
                 t = 1.0f / dist;
                 dir.x = (des.x - from.x) * t;
                 dir.y = (des.y - from.y) * t;
@@ -8440,7 +8802,10 @@ bool CMatrixSideUnit::FirePL(int group) {
             CInfo *env = GetEnv(rl[i]);
             env->UpdatePreviousAttackTarget();
 
-            if (fireline) {
+            if (Mods::switches().point_blank_sight) {
+                fireline = HasRobotFireLine(*rl[i], env->m_TargetAttack);
+            }
+            else if (fireline) {
                 D3DXVECTOR3 v1 = rl[i]->GetGeoCenter();
                 D3DXVECTOR3 v2 = PointOfAim(rl[i]->GetEnv()->m_TargetAttack);
 
@@ -8503,7 +8868,8 @@ bool CMatrixSideUnit::FirePL(int group) {
                 rl[i]->Fire(des);
             }
             else {
-                if (rl[i]->HaveRepair() && (g_MatrixMap->GetTime() - rl[i]->GetEnv()->m_TargetChangeRepair) >
+                if (!Mods::switches().parallel_repair && rl[i]->HaveRepair() &&
+                    (g_MatrixMap->GetTime() - rl[i]->GetEnv()->m_TargetChangeRepair) >
                                                    1000) {  // Ищем робота для починки
                     D3DXVECTOR2 v, v2;
 
@@ -8534,7 +8900,7 @@ bool CMatrixSideUnit::FirePL(int group) {
                     }
                 }
 
-                if (rl[i]->GetEnv()->TargetType() == 2)
+                if (!Mods::switches().parallel_repair && rl[i]->GetEnv()->TargetType() == 2)
                     rl[i]->Fire(PointOfAim(rl[i]->GetEnv()->m_Target), 2);
                 else
                     rl[i]->StopFire();
@@ -8543,11 +8909,18 @@ bool CMatrixSideUnit::FirePL(int group) {
                 //                rl[i]->StopFire();
             }
         }
+        else if (Mods::switches().parallel_repair) {
+            rl[i]->StopFire();
+        }
     }
     return rv;
 }
 
 void CMatrixSideUnit::WarPL(int group) {
+    const bool positions = Mods::switches().group_positions;
+    auto *ordered = positions && (m_PlayerGroup[group].Order() == mpo_Attack ||
+                                 m_PlayerGroup[group].Order() == mpo_AutoAttack)
+                      ? m_PlayerGroup[group].m_Obj : nullptr;
     int i, u;  //,x,y;
     byte mm = 0;
     CMatrixMapStatic *obj;
@@ -8571,6 +8944,13 @@ void CMatrixSideUnit::WarPL(int group) {
 
     // Находим врага для всей группы
     for (i = 0; i < rlcnt; i++) {
+        if (m_PlayerGroup[group].Order() == mpo_Attack && IsAttackObjective(m_PlayerGroup[group].m_Obj)) {
+            if (rl[i]->GetEnv()->m_TargetAttack != m_PlayerGroup[group].m_Obj) {
+                rl[i]->GetEnv()->m_TargetAttack = m_PlayerGroup[group].m_Obj;
+                rl[i]->GetEnv()->m_Place = -1;
+            }
+            continue;
+        }
         if (m_PlayerGroup[group].Order() == mpo_Attack && m_PlayerGroup[group].m_Obj &&
             m_PlayerGroup[group].m_Obj != rl[i] && m_PlayerGroup[group].m_Obj->IsLive() &&
             m_PlayerGroup[group].m_Obj != rl[i]->GetEnv()->m_TargetAttack) {
@@ -8608,6 +8988,14 @@ void CMatrixSideUnit::WarPL(int group) {
                 rl[i]->GetEnv()->m_Place = -1;
             }
         }
+
+        const bool designated_mortar = Mods::switches().indirect_mortar &&
+                m_PlayerGroup[group].Order() == mpo_Attack && m_PlayerGroup[group].m_Obj &&
+                rl[i]->GetEnv()->m_TargetAttack == m_PlayerGroup[group].m_Obj &&
+                rl[i]->GetEnv()->m_TargetAttack->IsLive() &&
+                MortarInRange(*rl[i], PointOfAim(rl[i]->GetEnv()->m_TargetAttack));
+        if (Mods::switches().point_blank_sight && !designated_mortar)
+            PreferReachableEnemy(*rl[i]);
 
         if (!rl[i]->GetEnv()->m_TargetAttack) {
             float mindist = 1e10f;
@@ -8707,6 +9095,20 @@ void CMatrixSideUnit::WarPL(int group) {
                         }*/
             continue;
         }
+        if (ordered && rl[i]->GetEnv()->m_TargetAttack == ordered && rl[i]->HaveRepair() &&
+            rl[i]->GetMaxFireDist() <= 0 && PLPlacePos(rl[i]).x >= 0 && PLIsToPlace(rl[i]))
+            continue;
+        if (ordered && rl[i]->GetEnv()->m_TargetAttack == ordered &&
+            (HasRobotFireLine(*rl[i], ordered) ||
+             (Mods::switches().indirect_mortar && MortarInRange(*rl[i], PointOfAim(ordered))))) {
+            if (rl[i]->FindOrderLikeThat(ROT_MOVE_TO)) {
+                rl[i]->StopMoving();
+                // If the target moves away, do not retain the abandoned destination.
+                rl[i]->GetEnv()->m_Place = -1;
+                rl[i]->GetEnv()->m_PlaceAdd = GetMapPos(rl[i]);
+            }
+            continue;
+        }
         if (rl[i]->GetEnv()->m_Place < 0) {
             if (CanChangePlace(rl[i])) {
                 rlokmove[i] = false;
@@ -8747,6 +9149,26 @@ void CMatrixSideUnit::WarPL(int group) {
     }
 
     // Назначаем движение
+    if (!moveok && ordered) {
+        GroupApproach approach(ordered, Approach::Attack, m_Id, group);
+        for (i = 0; i < rlcnt; ++i) {
+            if (!rlokmove[i] || rl[i] == ordered) continue;
+            CPoint cell;
+            approach.Reserve(rl[i]->GetMoveToCoords(cell) ? cell : GetMapPos(rl[i]),
+                             rl[i]->GetEnv()->m_TargetAttack == ordered);
+        }
+        moveok = true;
+        for (i = 0; i < rlcnt; ++i) {
+            if (rlokmove[i]) continue;
+            if (rl[i]->GetEnv()->m_TargetAttack != ordered || !approach.Assign(rl[i])) {
+                moveok = false;
+                continue;
+            }
+            rlokmove[i] = true;
+            const auto cell = PLPlacePos(rl[i]);
+            if (PrepareBreakOrder(rl[i])) rl[i]->MoveToHigh(cell.x, cell.y);
+        }
+    }
     if (!moveok) {
         // Находим место
         // Находим центр и радиус
@@ -8884,6 +9306,12 @@ void CMatrixSideUnit::WarPL(int group) {
                     tvy = ((CMatrixBuilding *)(rl[i]->GetEnv()->m_TargetAttack))->m_Pos.y - rl[i]->m_PosY;
                     enemy_fire_dist = 150;  // int(GLOBAL_SCALE_MOVE*12.0f);
                 }
+                else if (IsAttackObjective(rl[i]->GetEnv()->m_TargetAttack)) {
+                    const auto delta = GetWorldPos(rl[i]->GetEnv()->m_TargetAttack) - GetWorldPos(rl[i]);
+                    tvx = delta.x;
+                    tvy = delta.y;
+                    enemy_fire_dist = 0;
+                }
                 else
                     continue;
                 float tsize2 = tvx * tvx + tvy * tvy;
@@ -8927,7 +9355,8 @@ void CMatrixSideUnit::WarPL(int group) {
                     float m = (-pvx * tvy + pvy * tvx) * tsize2o;
                     float distfrom2 = POW2(-m * tvy) + POW2(m * tvx);  // Дистанция отклонения
                     float distplace2 =
-                            POW2(tvx - pcx /*pvx*/) + POW2(tvy - pcx /*pvy*/);  // Дистанция от места до врага
+                            positions ? POW2(tvx - pvx) + POW2(tvy - pvy) :
+                                        POW2(tvx - pcx) + POW2(tvy - pcx);  // Дистанция от места до врага
                     if ((placebest < 0) || (rl[i]->GetEnv()->m_TargetAttack->GetObjectType() == OBJECT_TYPE_CANNON &&
                                             (rl[i]->GetMaxFireDist() - GLOBAL_SCALE_MOVE) > enemy_fire_dist)) {
                         if (distplace2 >
@@ -8962,7 +9391,7 @@ void CMatrixSideUnit::WarPL(int group) {
                             PointOfAim(rl[i]->GetEnv()->m_TargetAttack),
                             TRACE_OBJECT | TRACE_NONOBJECT | TRACE_OBJECTSPHERE | TRACE_SKIP_INVISIBLE, rl[i]);
                     bool close =
-                            (IS_TRACE_STOP_OBJECT(trace_res) && trace_res->GetObjectType() == OBJECT_TYPE_MAPOBJECT) ||
+                            IsMapObjectCover(trace_res, rl[i]->GetEnv()->m_TargetAttack) ||
                             (trace_res == TRACE_STOP_WATER) || (trace_res == TRACE_STOP_LANDSCAPE);
 
                     if (placebest >= 0) {  // Если уже найдено место то выбираем наилучшее
@@ -9077,7 +9506,7 @@ void CMatrixSideUnit::WarPL(int group) {
 
     for (i = 0; i < rlcnt; i++) {
         if (rl[i]->GetEnv()->m_TargetAttack) {
-            if (!rl[i]->GetEnv()->m_TargetAttack->IsLive()) {
+            if (!rl[i]->GetEnv()->m_TargetAttack->IsLive() && !IsAttackObjective(rl[i]->GetEnv()->m_TargetAttack)) {
                 rl[i]->StopFire();
                 continue;
             }
@@ -9090,7 +9519,7 @@ void CMatrixSideUnit::WarPL(int group) {
 
             bool fireline = rl[i]->HaveRepair() != 2;
 
-            if (fireline && dist > 0.0f) {
+            if (!Mods::switches().point_blank_sight && fireline && dist > 0.0f) {
                 t = 1.0f / dist;
                 dir.x = (des.x - from.x) * t;
                 dir.y = (des.y - from.y) * t;
@@ -9126,7 +9555,10 @@ void CMatrixSideUnit::WarPL(int group) {
                 env->m_TargetChange = curTime;
             }
 
-            if (fireline) {
+            if (Mods::switches().point_blank_sight) {
+                fireline = HasRobotFireLine(*rl[i], env->m_TargetAttack);
+            }
+            else if (fireline) {
                 D3DXVECTOR3 v1 = rl[i]->GetGeoCenter();
                 D3DXVECTOR3 v2 = PointOfAim(rl[i]->GetEnv()->m_TargetAttack);
 
@@ -9137,12 +9569,15 @@ void CMatrixSideUnit::WarPL(int group) {
                     CMatrixMapStatic *trace_res =
                             g_MatrixMap->Trace(NULL, v1, v2, TRACE_OBJECT | TRACE_NONOBJECT, rl[i]);
                     fireline = !(
-                            (IS_TRACE_STOP_OBJECT(trace_res) && trace_res->GetObjectType() == OBJECT_TYPE_MAPOBJECT) ||
+                            IsMapObjectCover(trace_res, rl[i]->GetEnv()->m_TargetAttack) ||
                             (trace_res == TRACE_STOP_WATER) || (trace_res == TRACE_STOP_LANDSCAPE));
                 }
             }
 
-            if (fireline) {
+            const bool indirect = !fireline && Mods::switches().indirect_mortar &&
+                                  m_PlayerGroup[group].Order() == mpo_Attack &&
+                                  m_PlayerGroup[group].m_Obj == env->m_TargetAttack && MortarInRange(*rl[i], des);
+            if (fireline || indirect) {
                 // Если у цели голова Firewall то в нее сложнее попасть
                 /*if(env->m_TargetAttack->IsRobot() && env->m_TargetAttack->AsRobot()->m_AimProtect>0) {
                     if(env->m_Target!=env->m_TargetAttack || fabs(env->m_TargetAngle)<=1.0f*1.1f*ToRad) {
@@ -9185,7 +9620,7 @@ void CMatrixSideUnit::WarPL(int group) {
 
                 env->m_Target = env->m_TargetAttack;
                 env->m_LastFire = curTime;
-                rl[i]->Fire(des);
+                rl[i]->Fire(des, indirect ? ROBOT_FIRE_MORTAR_ONLY : 0);
 
                 // Если стоим на месте
                 if (IsInPlace(rl[i])) {
@@ -9211,7 +9646,8 @@ void CMatrixSideUnit::WarPL(int group) {
                     env->m_TargetChange = curTime;
             }
             else {
-                if (rl[i]->HaveRepair() && (g_MatrixMap->GetTime() - rl[i]->GetEnv()->m_TargetChangeRepair) >
+                if (!Mods::switches().parallel_repair && rl[i]->HaveRepair() &&
+                    (g_MatrixMap->GetTime() - rl[i]->GetEnv()->m_TargetChangeRepair) >
                                                    1000) {  // Ищем робота для починки
                     D3DXVECTOR2 v, v2;
 
@@ -9242,7 +9678,7 @@ void CMatrixSideUnit::WarPL(int group) {
                     }
                 }
 
-                if (rl[i]->GetEnv()->TargetType() == 2)
+                if (!Mods::switches().parallel_repair && rl[i]->GetEnv()->TargetType() == 2)
                     rl[i]->Fire(PointOfAim(rl[i]->GetEnv()->m_Target), 2);
                 else
                     rl[i]->StopFire();
@@ -9319,7 +9755,7 @@ bool CMatrixSideUnit::IsLocalSide(void) const {
 }
 
 void CMatrixSideUnit::IssueGroupOrder(Commands::Type type, const D3DXVECTOR3 &pos, CMatrixMapStatic *target,
-                                      int param) {
+                                      int param, bool append) {
     Commands::Command command;
     command.side = m_Id;
     command.type = type;
@@ -9333,7 +9769,9 @@ void CMatrixSideUnit::IssueGroupOrder(Commands::Type type, const D3DXVECTOR3 &po
                 command.units.push_back(o->GetSimId());
         }
     }
-    if (type == Commands::Type::Stop)
+    if (Mods::switches().order_queue && append && OrderQueue::IsManual(type))
+        command.params = {param, OrderQueue::append_param};
+    else if (type == Commands::Type::Stop)
         command.params.push_back(param);
     Commands::issue(command);
 }
@@ -9450,7 +9888,59 @@ bool CMatrixSideUnit::SelectedAutoBoom(void) {
     return !Mods::switches().auto_boom || !selected || selected(*this);
 }
 
+void CMatrixSideUnit::ChangeQueuedOrderControl(bool human, bool permanent) {
+    if (human)
+        m_OrderQueue.Resume();
+    else if (permanent)
+        m_OrderQueue.Clear();
+    else
+        m_OrderQueue.Suspend();
+}
+
 void CMatrixSideUnit::ExecuteCommand(const Commands::Command &command) {
+    if (!Mods::switches().order_queue || !g_MatrixMap->IsHumanSide(m_Id) ||
+        (!OrderQueue::IsManual(command.type) && !OrderQueue::IsAutomatic(command.type)) ||
+        !std::isfinite(command.x) || !std::isfinite(command.y) || std::abs(command.x) > 1e6f ||
+        std::abs(command.y) > 1e6f) {
+        ExecuteImmediateCommand(command);
+        return;
+    }
+
+    auto robots = command;
+    auto flyers = command;
+    robots.units.clear();
+    flyers.units.clear();
+    const auto select = [&](CMatrixMapStatic *object) {
+        if (!object || object->GetSide() != m_Id || object->Pilot() > 0)
+            return;
+        if (object->IsLiveRobot())
+            robots.units.push_back(object->GetSimId());
+        else if (object->IsFlyer())
+            flyers.units.push_back(object->GetSimId());
+    };
+    if (command.units.size() == 1 && command.units.front() == Commands::ALL_UNITS) {
+        for (auto *object = CMatrixMapStatic::GetFirstLogic(); object; object = object->GetNextLogic())
+            select(object);
+    }
+    else {
+        for (const int id : command.units)
+            select(Commands::find(id));
+    }
+    if (OrderQueue::IsAutomatic(command.type)) {
+        m_OrderQueue.ReplaceRecipients(robots.units);
+        ExecuteImmediateCommand(command);
+        return;
+    }
+    const bool append = command.params.size() > 1 && command.params[1] == OrderQueue::append_param;
+    if (!append)
+        m_OrderQueue.ReplaceRecipients(robots.units);
+    if (!flyers.units.empty())
+        ExecuteImmediateCommand(flyers);
+    if (!robots.units.empty())
+        m_OrderQueue.Submit(std::move(robots), *this);
+}
+
+void CMatrixSideUnit::ExecuteImmediateCommand(const Commands::Command &command) {
     using Commands::Type;
     // Only people command a side; once it passed to the AI (surrender, a player who left)
     // late commands from that person are void on every peer, until a person who lost the connection is back.
@@ -9474,6 +9964,10 @@ void CMatrixSideUnit::ExecuteCommand(const Commands::Command &command) {
     CMatrixMapStatic *target = Commands::find(command.target);
 
     switch (command.type) {
+        case Type::Formation:
+            if (Mods::switches().formations)
+                m_Formations.Execute(*this, command);
+            return;
         case Type::Surrender:
             g_MatrixMap->SurrenderSide(m_Id, command.params.empty() ? 0 : command.params[0],
                                        command.params.size() > 1 && command.params[1] == 1);
@@ -9629,12 +10123,19 @@ void CMatrixSideUnit::ExecuteCommand(const Commands::Command &command) {
         case Type::Stop:
             PGOrderStop(no);
             if (!command.params.empty() && command.params[0]) {
-                for (CMatrixRobotAI *robot : robots)
+                for (CMatrixRobotAI *robot : robots) {
                     robot->BreakAllOrders();
+                    if (Mods::switches().order_queue && !robot->IsDisableManual()) {
+                        robot->StopCapture();
+                        robot->StopMoving();
+                        robot->GetEnv()->m_Place = -1;
+                        robot->GetEnv()->m_PlaceAdd = CPoint(robot->GetMapPosX(), robot->GetMapPosY());
+                    }
+                }
             }
             break;
         case Type::Move:
-            PGOrderMoveTo(no, cell);
+            PGOrderMoveTo(no, cell, &command);
             break;
         case Type::Attack:
             if (live_target)
@@ -9735,7 +10236,7 @@ void CMatrixSideUnit::PGOrderStop(int no) {
     PGShowPlace(no);
 }
 
-void CMatrixSideUnit::PGOrderMoveTo(int no, const CPoint &tp) {
+void CMatrixSideUnit::PGOrderMoveTo(int no, const CPoint &tp, const Commands::Command *order) {
     if (m_PlayerGroup[no].m_RobotCnt <= 0)
         return;
 
@@ -9786,7 +10287,8 @@ void CMatrixSideUnit::PGOrderMoveTo(int no, const CPoint &tp) {
 
     PGRemoveAllPassive(no, m_PlayerGroup[no].m_Obj);
 
-    PGAssignPlacePlayer(no, tp);
+    if (!Mods::switches().formations || !m_Formations.BeginMove(*this, no, tp, order))
+        PGAssignPlacePlayer(no, tp);
 
     m_LastTaktHL = -1000;
     TaktPL();
@@ -10244,13 +10746,20 @@ void CMatrixSideUnit::PGRemoveAllPassive(int no, CMatrixMapStatic *skip) {
             CMatrixRobotAI *robot = (CMatrixRobotAI *)obj;
             CInfo *env = robot->GetEnv();
 
+            // Repair can name the same ally as the previous attack. Keep the repair
+            // target, but revoke the old permission to fire when the order changes.
+            const bool clear_friendly = Mods::switches().point_blank_sight && m_PlayerGroup[no].Order() != mpo_Attack;
+            if (Mods::switches().point_blank_sight && env->m_TargetAttack &&
+                env->m_TargetAttack->GetSide() == m_Id && (clear_friendly || env->m_TargetAttack != skip))
+                env->m_TargetAttack = nullptr;
             if (env->m_Target && env->m_Target != skip && IsPassive(env->m_Target))
                 env->m_Target = NULL;
             CEnemy *enemie = env->m_FirstEnemy;
             while (enemie) {
                 CEnemy *e2 = enemie;
                 enemie = enemie->m_NextEnemy;
-                if (e2->GetEnemy() != skip && IsPassive(e2->GetEnemy()))
+                if ((e2->GetEnemy() != skip && IsPassive(e2->GetEnemy())) ||
+                    (clear_friendly && e2->GetEnemy()->GetSide() == m_Id))
                     env->RemoveFromList(e2);
             }
         }
@@ -11273,8 +11782,8 @@ inline CPoint GetMapPos(CMatrixMapStatic *obj) {
                           int(((CMatrixBuilding *)obj)->m_Pos.y / GLOBAL_SCALE_MOVE));
     }
     if (obj->GetObjectType() == OBJECT_TYPE_MAPOBJECT && obj->IsSpecial()) {
-        return CPoint(int(((CMatrixMapObject *)obj)->GetGeoCenter().x / GLOBAL_SCALE_MOVE),
-                      int(((CMatrixBuilding *)obj)->GetGeoCenter().y / GLOBAL_SCALE_MOVE));
+        const auto center = obj->GetGeoCenter();
+        return CPoint(int(center.x / GLOBAL_SCALE_MOVE), int(center.y / GLOBAL_SCALE_MOVE));
     }
     ERROR_E;
 }
@@ -11287,6 +11796,10 @@ inline D3DXVECTOR2 GetWorldPos(CMatrixMapStatic *obj) {
             return obj->AsCannon()->m_Pos;
         case OBJECT_TYPE_BUILDING:
             return obj->AsBuilding()->m_Pos;
+    }
+    if (IsAttackObjective(obj)) {
+        const auto center = obj->GetGeoCenter();
+        return D3DXVECTOR2(center.x, center.y);
     }
     ERROR_E;
 }
@@ -11419,6 +11932,9 @@ inline D3DXVECTOR3 PointOfAim(CMatrixMapStatic *obj) {
     else if (obj->GetObjectType() == OBJECT_TYPE_BUILDING) {
         p = obj->GetGeoCenter();
         p.z = g_MatrixMap->GetZ(p.x, p.y) + 20.0f;
+    }
+    else if (IsAttackObjective(obj)) {
+        p = obj->GetGeoCenter();
     }
     else
         ASSERT(0);

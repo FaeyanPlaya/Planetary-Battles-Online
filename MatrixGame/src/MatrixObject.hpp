@@ -115,6 +115,10 @@ public:
 
     void SetupMatricesForShadowTextureCalc(void);
     void MarkSpecialShadow(void) { SETFLAG(m_ObjectState, OBJECT_STATE_SHADOW_SPECIAL); }
+    bool IsAttackObjective() const {
+        return IsSpecial() && (m_BehFlag == BEHF_BREAK || m_BehFlag == BEHF_TERRON || m_BehFlag == BEHF_ANIM) &&
+               m_BreakHitPoint > 0;
+    }
     void Init(int ids);
     std::optional<BattleSnapshot::MapPropState> CaptureSnapshotState() const;
     bool MatchesSnapshotPlacement(const BattleSnapshot::MapPropState &prop) const;

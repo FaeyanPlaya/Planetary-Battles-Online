@@ -576,12 +576,12 @@ bool processInput(UINT message, WPARAM wParam, LPARAM lParam)
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             g_FormCur->Keyboard(true, wParam);
-            propagate = true;
+            propagate = wParam != VK_F10;  // F10 can be bound in-game. There is no native menu bar to activate.
             break;
         case WM_KEYUP:
         case WM_SYSKEYUP:
             g_FormCur->Keyboard(false, wParam);
-            propagate = true;
+            propagate = wParam != VK_F10;
             break;
         default:
             propagate = true;

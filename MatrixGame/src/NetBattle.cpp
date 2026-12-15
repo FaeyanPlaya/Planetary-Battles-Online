@@ -1919,6 +1919,7 @@ void watch_waits(Battle &b, int now) {
 
 // The battle is over for its people: one side is left, or no side a person plays is.
 bool battle_decided() {
+    if (g_MatrixMap->SharedTerronDestroyed()) return g_MatrixMap->m_BeforeWinCount <= 0;
     int active = 0, people = 0;
     for (int i = 0; i < g_MatrixMap->m_SideCnt; ++i) {
         const CMatrixSideUnit &side = g_MatrixMap->m_Side[i];

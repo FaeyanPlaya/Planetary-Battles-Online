@@ -3,13 +3,15 @@
 // base's lift see the enemies in reach and are seen (LiftSight), a capturer rides the lift down when something else
 // closed it (CaptureLift), a robot its driver left loses the reach bonus too (DriveReachReset), only the selected
 // building's turret places are shown (TurretPlaces), a capturer on a base's lift does not drive off it to give way
-// (CaptureStay). The tests build this file into themselves (PBO_MOD_STATIC).
+// (CaptureStay), delayed captures do not kill the capturer (CaptureNoTimeout), and Stop halts robots in place
+// (StopInPlace). The tests build this file into themselves (PBO_MOD_STATIC).
 #include "ModApi.hpp"
 #include "ModHooks.hpp"
 
 #include "MatrixMap.hpp"
 #include "MatrixRobot.hpp"
 #include "MatrixObjectBuilding.hpp"
+#include "MatrixSide.hpp"
 
 namespace PboMod {
 namespace {
@@ -54,6 +56,27 @@ bool capture_stay(int phase) {
     return phase == ROP_CAPTURE_IN_POSITION || phase == ROP_CAPTURE_SETTING_UP || phase == ROP_CAPTURING;
 }
 
+// Suspend the lift timeout for an active capture, while keeping it for robots leaving a base.
+bool base_time_held(CMatrixRobotAI &robot) { return robot.FindOrderLikeThat(ROT_CAPTURE_FACTORY); }
+
+// Keep each robot's current cell as its destination after Stop.
+bool stop_in_place(CMatrixSideUnit &side, int group) {
+    for (CMatrixMapStatic *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic()) {
+        if (!obj->IsLiveRobot() || obj->GetSide() != side.m_Id || obj->AsRobot()->GetGroupLogic() != group ||
+            obj->AsRobot()->IsDisableManual())
+            continue;
+        CMatrixRobotAI *robot = obj->AsRobot();
+        if ((robot->GetEnv()->m_OrderNoBreak = !robot->CanBreakOrder()))
+            continue;
+        robot->StopCapture();
+        robot->RemoveOrder(ROT_MOVE_RETURN);
+        robot->StopMoving();
+        robot->GetEnv()->m_Place = -1;
+        robot->GetEnv()->m_PlaceAdd = CPoint(robot->GetMapPosX(), robot->GetMapPosY());
+    }
+    return true;
+}
+
 }  // namespace
 
 void init(ModApi::Context &) {
@@ -64,6 +87,8 @@ void init(ModApi::Context &) {
     hooks.drive_reach_reset = drive_reach_reset;
     hooks.turret_places = turret_places;
     hooks.capture_stay = capture_stay;
+    hooks.base_time_held = base_time_held;
+    hooks.stop_in_place = stop_in_place;
 }
 
 }  // namespace PboMod

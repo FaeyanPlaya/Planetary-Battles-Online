@@ -1138,6 +1138,7 @@ void CGame::Deinit(void) {
         g_MatrixMap = NULL;
     }
 
+    ModData::discard();
     if (g_MatrixData) {
         HDelete(CBlockPar, g_MatrixData, NULL);
         g_MatrixData = NULL;

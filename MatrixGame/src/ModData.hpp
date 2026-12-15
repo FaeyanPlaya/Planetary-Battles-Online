@@ -24,5 +24,7 @@ inline constexpr const wchar_t *mod_folder = L"%MOD%";
 bool apply(Base::CBlockPar &data, const std::vector<std::filesystem::path> &files);
 // Takes off what is laid.
 void undo();
+// The session is destroying the data tree. Drop the undo records while their storage is still valid.
+void discard();
 
 }  // namespace ModData

@@ -536,6 +536,16 @@ std::uint64_t world_hash(std::string *dump) {
         h.i(s.m_Id);
         h.i(s.GetStatus());
         for (int r = 0; r < MAX_RESOURCES; ++r) h.i(s.GetResourcesAmount(static_cast<ERes>(r)));
+        if (!s.QueuedOrders().Empty()) {
+            const auto orders = s.QueuedOrders().Save();
+            h.i(orders.size());
+            h.bytes(orders.data(), orders.size());
+        }
+        if (!s.FormationState().Empty()) {
+            const auto formation = s.FormationState().Save();
+            h.i(formation.size());
+            h.bytes(formation.data(), formation.size());
+        }
         if (dump)
             *dump += std::format("  side {} status={} res={},{},{},{}\n", s.m_Id, int(s.GetStatus()),
                                  s.GetResourcesAmount(ERes(0)), s.GetResourcesAmount(ERes(1)),

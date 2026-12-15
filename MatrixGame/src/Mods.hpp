@@ -41,9 +41,22 @@ struct Switches {
     bool drive_reach_reset = false;  // DriveReachReset: a robot left by its driver loses the reach bonus too
     bool turret_places = false;      // TurretPlaces: only the selected building's turret places are shown
     bool capture_stay = false;       // CaptureStay: a capturer on a base's lift does not drive off it to give way
+    bool objective_attack = false;  // ObjectiveAttack: robot groups can attack destructible mission objectives
+    bool factory_ring = false;      // FactoryRing: orders can target a hostile factory's capture circle
+    bool point_blank_sight = false;  // PointBlankSight: units can acquire enemies inside their close contact area
+    bool indirect_mortar = false;    // IndirectMortar: a designated target can be attacked over cover with mortars
+    bool parallel_repair = false;    // ParallelRepair: a robot's repair beam can work while its weapons fire
+    bool smart_routes = false;    // SmartRoutes: distance-aware navigation and local shortcuts
+    bool group_positions = false; // GroupPositions: approach arcs and compact capture escorts
+    bool path_recovery = false;      // PathRecovery: route from cells without a navigation zone
+    bool friendly_yield = false;     // FriendlyYield: friendly robots give way immediately and resume their orders
     // Battle: Исправления боя
     bool capture_no_timeout = false;  // CaptureNoTimeout: a robot capturing a base is not killed by the 10 s lift limit
     bool stop_in_place = false;       // StopInPlace: Stop halts robots where they stand
+    // Battle: Очередь приказов
+    bool order_queue = false;        // OrderQueue: orders may be appended to the recipients' current orders
+    // Battle: Построения
+    bool formations = false;         // Formations: default roles and saved robot positions when marching
     // Battle: Ремонтные заводы
     bool repair_plant = false;  // RepairPlant: a repair factory repairs its side's robots in its capture area
     // Battle: Управление турелями

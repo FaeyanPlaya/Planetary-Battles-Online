@@ -30,7 +30,7 @@ namespace {
 constexpr std::string_view magic = "PBOS";
 constexpr std::uint32_t version = 2;
 constexpr std::uint32_t max_identity_field = 128;
-constexpr auto last_section = static_cast<std::uint32_t>(SectionKind::side_tactics);
+constexpr auto last_section = static_cast<std::uint32_t>(SectionKind::formations);
 constexpr auto int_max = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
 constexpr std::size_t roster_header_bytes = 24;
 constexpr std::size_t object_identity_bytes = 16;
@@ -1151,6 +1151,8 @@ std::optional<std::vector<Projectile>> decode_projectiles(std::string_view bytes
 }
 
 bool valid_map_clock(const MapClock &c) {
+    const auto finisher = (c.flags & terron_side_mask) >> 29;
+    if (finisher && ((finisher >= CMatrixMap::SIDE_SLOTS && finisher != terron_uncredited) || !(c.flags & MMFLAG_TERRON_DEAD))) return false;
     return c.time_ms >= 0 && c.next_side_tick >= 0 &&
            c.next_side_tick - c.time_ms < LOGIC_TAKT_PERIOD &&
            c.last_gather >= 0 && c.last_gather <= c.time_ms &&

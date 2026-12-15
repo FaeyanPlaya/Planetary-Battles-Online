@@ -61,6 +61,7 @@ class CMatrixHint;
 #define PREORDER_BUILD_TURRET SETBIT(24)
 #define PREORDER_BUILD_FLYER  SETBIT(25)
 #define PREORDER_BUILD_REPAIR SETBIT(26)
+#define PREORDER_APPEND       SETBIT(27)
 
 #define DYNAMIC_TURRET             970
 #define DYNAMIC_WARNING            960  // till 964

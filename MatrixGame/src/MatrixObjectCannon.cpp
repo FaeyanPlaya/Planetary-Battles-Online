@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 #include "MatrixMap.hpp"
@@ -1029,6 +1030,8 @@ struct FTData {
     CMatrixMapStatic *skip;
 };
 
+static bool SeesTarget(CMatrixCannon *cannon, CMatrixMapStatic *target, float radius);
+
 static bool FindTarget(const D3DXVECTOR3 &center, CMatrixMapStatic *ms, uintptr_t user) {
     FTData *d = (FTData *)user;
 
@@ -1038,6 +1041,16 @@ static bool FindTarget(const D3DXVECTOR3 &center, CMatrixMapStatic *ms, uintptr_
     D3DXVECTOR3 dir(ms->GetGeoCenter() - center);
 
     float distc = D3DXVec3LengthSq(&dir);
+    if (Mods::switches().point_blank_sight) {
+        if (CMatrixCannon::OrderableTarget(ms) &&
+            (!*d->target || distc < d->dist_cur ||
+             (distc == d->dist_cur && ms->GetSimId() < (*d->target)->GetSimId())) &&
+            SeesTarget(d->skip->AsCannon(), ms, std::sqrt(d->dist_fire))) {
+            d->dist_cur = distc;
+            *d->target = ms;
+        }
+        return true;
+    }
     if (distc > d->dist_fire && d->dist_cur < d->dist_fire)
         return true;
     bool match = distc < d->dist_fire && d->dist_cur > d->dist_fire;
@@ -1076,6 +1089,16 @@ static bool SeesTarget(CMatrixCannon *cannon, CMatrixMapStatic *target, float ra
     const D3DXVECTOR3 to = target->GetGeoCenter() - center;
     if (D3DXVec3LengthSq(&to) > POW2(radius))
         return false;
+    if (Mods::switches().point_blank_sight) {
+        const auto aim = target->GetGeoCenter() - cannon->m_FireCenter;
+        const auto &props = g_Config.m_CannonsProps[cannon->m_Num - 1];
+        const float elevation = std::atan2(aim.z, std::hypot(aim.x, aim.y));
+        const float limited = std::clamp(elevation, props.max_bottom_angle, props.max_top_angle);
+        if (D3DXVec3Length(&aim) * std::abs(std::sin(elevation - limited)) > target->GetRadius())
+            return false;
+        if (g_MatrixMap->HasPointBlankSight(cannon, target))
+            return true;
+    }
     // A building or a map object: the first thing on the way is the target itself (its centre is inside it).
     if (!target->IsRobot() && !target->IsFlyer() && !target->IsCannon())
         return g_MatrixMap->Trace(NULL, center, target->GetGeoCenter(),
@@ -1317,7 +1340,8 @@ void CMatrixCannon::LogicTakt(int takt) {
         if (CMatrixMapStatic *order = OrderTarget()) {
             if (!OrderableTarget(order))
                 OrderAttack(nullptr);
-            else if (SeesTarget(this, order, props->seek_radius))
+            else if (SeesTarget(this, order,
+                                Mods::switches().point_blank_sight ? GetFireRadius() : props->seek_radius))
                 tgt = order;
         }
 

@@ -9,6 +9,7 @@
 #include "MatrixObject.hpp"
 #include "BattleSnapshotWorld.hpp"
 #include "Commands.hpp"
+#include "Mods.hpp"
 #include "MatrixObjectBuilding.hpp"
 #include "MatrixShadowManager.hpp"
 #include "ShadowStencil.hpp"
@@ -70,6 +71,11 @@ CMatrixMapObject::CMatrixMapObject() : CMatrixMapStatic() {
 
 CMatrixMapObject::~CMatrixMapObject() {
     DTRACE();
+    if (IsSpecial() && Mods::switches().objective_attack) {
+        for (auto *obj = GetFirstLogic(); obj; obj = obj->GetNextLogic())
+            if (obj->IsLiveRobot())
+                obj->AsRobot()->GetEnv()->RemoveFromList(this);
+    }
     if (m_Graph) {
         UnloadObject(m_Graph, g_MatrixHeap);
     }
@@ -169,6 +175,11 @@ bool CMatrixMapObject::Damage(
         if (m_BreakHitPoint <= 0) {
             if (FLAG(m_ObjectState, OBJECT_STATE_SPECIAL)) {
                 g_MatrixMap->SetMusicVolume(0);
+                const DWORD humans = g_MatrixMap->m_HumanSides;
+                if (humans & (humans - 1)) {
+                    const int credit = CMatrixMap::SideSlot(attacker_side) ? attacker_side : terron_uncredited;
+                    g_MatrixMap->m_Flags = (g_MatrixMap->m_Flags & ~terron_side_mask) | (DWORD(credit) << 29);
+                }
                 SETFLAG(g_MatrixMap->m_Flags, MMFLAG_TERRON_DEAD);
             }
             SETFLAG(m_ObjectState, OBJECT_STATE_TERRON_EXPL);
@@ -1281,20 +1292,29 @@ void CMatrixMapObject::PauseTakt(int)
     }
 }
 
-static bool FindOnlyPlayerRobots(const D3DXVECTOR3&, CMatrixMapStatic *ms, uintptr_t user) {
-    if (g_MatrixMap->IsHumanSide(ms->GetSide())) {
-        *(bool *)user = true;
-        return false;
-    }
-    return true;
+// Campaign spawners can belong to a human in multiplayer. Neither the sensor
+// nor the attack on leaving the hangar may treat the owner's robots as enemies.
+struct SpawnSearch {
+    int side;
+    CMatrixRobotAI *target = nullptr;
+};
+
+static int SpawnSide() {
+    auto *bots = g_MatrixData->BlockGetNE(L"RobotSpawn");
+    if (!bots || !bots->BlockCount()) return 0;
+    const int side = bots->BlockGet(0)->ParGet(L"BotSide").GetInt();
+    // With mixed templates the exact owner is only known after the random draw.
+    for (int i = 1; i < bots->BlockCount(); ++i)
+        if (bots->BlockGet(i)->ParGet(L"BotSide").GetInt() != side) return 0;
+    return side;
 }
 
-static bool FindOnlyPlayerRobotsTgt(const D3DXVECTOR3&, CMatrixMapStatic *ms, uintptr_t user) {
-    if (g_MatrixMap->IsHumanSide(ms->GetSide())) {
-        *(CMatrixRobotAI **)user = ms->AsRobot();
-        return false;
-    }
-    return true;
+static bool FindSpawnEnemy(const D3DXVECTOR3&, CMatrixMapStatic *ms, uintptr_t user) {
+    auto &search = *reinterpret_cast<SpawnSearch *>(user);
+    if (!ms->IsLiveRobot() || ms->GetSide() == search.side || !g_MatrixMap->IsHumanSide(ms->GetSide()))
+        return true;
+    search.target = ms->AsRobot();
+    return false;
 }
 
 void CMatrixMapObject::LogicTakt(int ms) {
@@ -1311,14 +1331,22 @@ void CMatrixMapObject::LogicTakt(int ms) {
                 if (FLAG(m_ObjectState, OBJECT_STATE_SPECIAL)) {
                     RESETFLAG(m_ObjectState, OBJECT_STATE_SPECIAL);
                     --g_MatrixMap->m_BeforeWinCount;
-                    g_MatrixMap->GetCampaignSide()->IncStatValue(STAT_BUILDING_KILL);
-
-                    g_MatrixMap->GetCampaignSide()->SetStatus(SS_ACTIVE);
-
-                    SETFLAG(g_MatrixMap->m_Flags, MMFLAG_WIN);
-
-                    // if (g_MatrixMap->m_BeforeWinCount <= 0)
-                    { g_MatrixMap->GetCampaignSide()->SetStatus(SS_JUST_WIN); }
+                    if (g_MatrixMap->SharedTerronDestroyed()) {
+                        const int credit = int((g_MatrixMap->m_Flags & terron_side_mask) >> 29);
+                        for (int i = 0; i < g_MatrixMap->m_SideCnt; ++i) {
+                            auto &side = g_MatrixMap->m_Side[i];
+                            if (side.m_Id == credit) side.IncStatValue(STAT_BUILDING_KILL);
+                            if (side.m_Id > 0 && side.GetStatus() == SS_ACTIVE)
+                                side.SetStatus(side.m_Id == terronoid_side ? SS_JUST_DEAD : SS_JUST_WIN);
+                        }
+                    }
+                    else {
+                        auto *winner = g_MatrixMap->GetCampaignSide();
+                        winner->IncStatValue(STAT_BUILDING_KILL);
+                        winner->SetStatus(SS_JUST_WIN);
+                        if (winner == g_MatrixMap->GetPlayerSide())
+                            SETFLAG(g_MatrixMap->m_Flags, MMFLAG_WIN);
+                    }
                 }
 
                 auto temp(g_MatrixMap->IdsGet(m_Type).GetStrPar(OTP_BEHAVIOUR, L"*"));
@@ -1414,10 +1442,10 @@ void CMatrixMapObject::LogicTakt(int ms) {
         else if (m_PrevStateRobotsInRadius == 0) {
             if (g_MatrixMap->GetTime() > GetAblazeTTL()) {
                 int addt = 107;
-                bool found = false;
+                SpawnSearch search{SpawnSide()};
                 g_MatrixMap->FindObjects(*(D3DXVECTOR3 *)&m_Core->m_Matrix._41, m_SensRadius, 1, TRACE_ROBOT, NULL,
-                                         FindOnlyPlayerRobots, (uintptr_t)&found);
-                if (found) {
+                                         FindSpawnEnemy, (uintptr_t)&search);
+                if (search.target) {
                     auto temp(g_MatrixMap->IdsGet(m_Type).GetStrPar(OTP_BEHAVIOUR, L"*"));
                     m_PrevStateRobotsInRadius = 1;
                     addt = temp.GetStrPar(1, L",").GetStrPar(1, L":").GetInt();
@@ -1493,9 +1521,10 @@ void CMatrixMapObject::LogicTakt(int ms) {
                 if (m_SpawnRobotCore->m_Object) {
                     CMatrixRobotAI *r = m_SpawnRobotCore->m_Object->AsRobot();
 
-                    CMatrixRobotAI *tgt = NULL;
+                    SpawnSearch search{r->GetSide()};
                     g_MatrixMap->FindObjects(*(D3DXVECTOR3 *)&m_Core->m_Matrix._41, m_SensRadius, 1, TRACE_ROBOT, NULL,
-                                             FindOnlyPlayerRobotsTgt, (uintptr_t)&tgt);
+                                             FindSpawnEnemy, (uintptr_t)&search);
+                    auto *tgt = search.target;
 
                     CPoint pos(Float2Int(m_Core->m_Matrix._41 * INVERT(GLOBAL_SCALE_MOVE)),
                                Float2Int(m_Core->m_Matrix._42 * INVERT(GLOBAL_SCALE_MOVE)));

@@ -487,6 +487,7 @@ void CMatrixBuilding::AnimationTakt(int cms) {
 struct SFindRobotForCaptureAny {
     CMatrixRobotAI *found;
     float dist2;
+    bool centered;
 };
 
 static bool FindCaptureMe(
@@ -507,6 +508,10 @@ static bool FindRobotForCaptureAny(const D3DXVECTOR2 &center, CMatrixMapStatic *
     DTRACE();
 
     SFindRobotForCaptureAny *data = (SFindRobotForCaptureAny *)user;
+    auto *robot = ms->AsRobot();
+    if (data->centered && (std::abs(robot->m_PosX - center.x) >= capture_center_tolerance ||
+                           std::abs(robot->m_PosY - center.y) >= capture_center_tolerance))
+        return true;
 
     auto tmp = center - *(D3DXVECTOR2 *)&ms->GetGeoCenter();
     float dist2 = D3DXVec2LengthSq(&tmp);
@@ -572,6 +577,7 @@ void CMatrixBuilding::LogicTakt(int cms) {
                 SFindRobotForCaptureAny data;
                 data.found = NULL;
                 data.dist2 = CAPTURE_RADIUS * CAPTURE_RADIUS;
+                data.centered = Mods::switches().factory_ring;
 
                 // CHelper::Create(300,0)->Line(D3DXVECTOR3(m_Pos.x, m_Pos.y, 0), D3DXVECTOR3(m_Pos.x, m_Pos.y, 1000));
 
@@ -1203,6 +1209,11 @@ void CMatrixBuilding::SetNeutral(void) {
 }
 
 ECaptureStatus CMatrixBuilding::Capture(CMatrixRobotAI *by) {
+    if (Mods::switches().factory_ring && !IsBase() &&
+        (!by || std::abs(by->m_PosX - m_Pos.x) >= capture_center_tolerance ||
+         std::abs(by->m_PosY - m_Pos.y) >= capture_center_tolerance))
+        return CAPTURE_TOOFAR;
+
     if (m_InCaptureTime <= 0) {
         m_InCaptureTime = g_Config.m_CaptureTimeErase + g_Config.m_CaptureTimePaint;
         m_InCaptureNextTimeErase = g_MatrixMap->GetTime();

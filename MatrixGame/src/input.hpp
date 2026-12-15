@@ -12,6 +12,7 @@ void onKeyUp(uint8_t vk);
 void onFocusLost();
 
 bool isVKeyPressed(uint8_t vk);
+bool isShiftPressed();
 bool isKeyPressed(EKeyAction ka);
 
 } // namespace Input

@@ -278,7 +278,8 @@ class CMatrixEffectWeapon : public CMatrixEffect {
     CMatrixEffectWeapon(const D3DXVECTOR3 &start, const D3DXVECTOR3 &dir, uintptr_t user, FIRE_END_HANDLER handler,
                         EWeapon type, int cooldown);
     virtual ~CMatrixEffectWeapon();
-    void Fire(void);
+    void Fire(CMatrixMapStatic *repair_target = nullptr);
+    void Tick(float step, CMatrixMapStatic *repair_target);
     static CMatrixEffectWeapon *ProjectileWeapon(CMatrixMapStatic &owner, int slot);
 
 public:
@@ -306,6 +307,7 @@ public:
     virtual void BeforeDraw(void){};
     virtual void Draw(void) const override{};
     virtual void Takt(float step);
+    void TaktRepair(float step, CMatrixMapStatic *target) { Tick(step, target); }
     virtual void Release(void);
 
     virtual int Priority(void) { return MAX_EFFECT_PRIORITY; };

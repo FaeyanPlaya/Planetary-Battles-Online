@@ -12,7 +12,8 @@ namespace BattleSnapshot {
 
 inline constexpr std::uint32_t map_simulation_flags =
     MMFLAG_MEGABUSTALREADY | MMFLAG_ROBOT_IN_POSITION | MMFLAG_DISABLEINSHORE_BUILD |
-    MMFLAG_AUTOMATIC_MODE | MMFLAG_FULLAUTO | MMFLAG_TERRON_DEAD | MMFLAG_TERRON_ONMAP | MMFLAG_SPECIAL_BROKEN;
+    MMFLAG_AUTOMATIC_MODE | MMFLAG_FULLAUTO | MMFLAG_TERRON_DEAD | MMFLAG_TERRON_ONMAP | MMFLAG_SPECIAL_BROKEN |
+    terron_side_mask;
 
 struct MapClock {
     int time_ms, next_side_tick, last_gather, status_check, remaining_objectives;

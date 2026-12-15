@@ -145,10 +145,10 @@ public:
                       CPoint **other_path_list,  // Список указателей на другие пути
                       int *other_path_cnt,  // Список кол-во элементов в других путях
                       CPoint *other_des,    // Список конечных точек в других путях
-                      bool test);
+                      bool test, const bool *yielding = nullptr, unsigned shared = 0);
 
     void SetZoneAccess(int *list, int cnt, bool value);
-    int FindPathInZone(int nsh, int zstart, int zend, const CMatrixRoadRoute *route, int routeno, int *path, bool test);
+    int FindPathInZone(int nsh, int zstart, int zend, const CMatrixRoadRoute *route, int routeno, int *path, bool test, unsigned shared = 0);
     bool CanMoveFromTo(int nsh, int size, int x1, int y1, int x2, int y2, CPoint *path);
     bool CanOptimize(int nsh, int size, int x1, int y1, int x2, int y2);
     int OptimizeMovePath(int nsh, int size, int cnt, CPoint *path);
@@ -200,6 +200,7 @@ public:
                                 std::span<const BattleSnapshot::SideEconomy> sides);
 
     bool IsLogicVisible(CMatrixMapStatic *ofrom, CMatrixMapStatic *oto, float second_z = 0.0f);
+    bool HasPointBlankSight(CMatrixMapStatic *from, CMatrixMapStatic *target);
 
     void DumpLogic(void);
 };

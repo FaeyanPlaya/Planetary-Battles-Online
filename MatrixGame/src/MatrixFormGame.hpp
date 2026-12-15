@@ -9,6 +9,8 @@
 
 #include <cstdint>
 
+namespace Commands { struct Command; }
+
 #define MOUSE_BORDER          4
 
 /**
@@ -19,6 +21,17 @@ private:
     float m_LastWorldX, m_LastWorldY;
     int m_Action;
     bool m_ScreenshotPending = false;
+    bool m_Placing = false, m_Append = false;
+    int m_StartX = 0, m_StartY = 0;
+    float m_GroundX = 0, m_GroundY = 0;
+    bool m_Landscape = false, m_Dragged = false, m_FacingLocked = false;
+    float m_FrontX = 0, m_FrontY = 0;
+    bool CanPlaceOnGround() const;
+    bool Dragged(int x, int y);
+    void UpdateFront();
+    Commands::Command PlacementOrder();
+    void DrawPlacement();
+    void CommitGroundClick();
 
 public:
     CFormMatrixGame(void);

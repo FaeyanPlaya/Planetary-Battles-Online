@@ -23,7 +23,7 @@ struct Boundary {
 
 enum class SectionKind : std::uint32_t {
     map = 1, sides, objects, effects, mods, object_roster, robot_assembly, player_groups, effect_spawners, spatial_groups,
-    side_tactics
+    side_tactics, order_queues, formations
 };
 
 struct Section {
