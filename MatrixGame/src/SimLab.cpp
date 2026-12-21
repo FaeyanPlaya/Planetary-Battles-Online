@@ -1,6 +1,7 @@
 #include <algorithm>
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "SimLab.hpp"
+#include "SimProfile.hpp"
 
 #include "CBlockPar.hpp"
 #include "LoopPlatform.hpp"
@@ -18,12 +19,57 @@
 
 #include <float.h>
 #include <chrono>
+#include <cstdlib>
+#include <vector>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <stupid_logger.hpp>
+
+namespace SimProfile {
+static thread_local bool enabled = false;
+static thread_local Recorder recorder;
+static thread_local std::vector<Sample> samples;
+
+Tick::Tick(int time_ms) {
+    if (!enabled) return;
+    recorder.sample = {time_ms, {}, {}};
+    recorder.current = Other;
+    active = &recorder;
+    recorder.last = Recorder::Clock::now();
+}
+
+Tick::~Tick() {
+    if (!enabled) return;
+    recorder.change(Other);
+    active = nullptr;
+    samples.push_back(recorder.sample);
+}
+
+static void finish() {
+    if (!enabled) return;
+    enabled = false;
+    // Keep timing data and disk I/O outside the deterministic trace and tick.
+    std::ofstream out("simlab-profile.csv");
+    constexpr const char *names[] = {
+        "Other", "Gather", "Objects", "Robots", "Buildings", "Cannons", "Sides", "Driven", "Movement", "Collision",
+        "Path", "Trace", "Search", "UnitAnimation", "MapAnimation", "Visible", "Spawners", "Effects", "UnitMatrices", "MapMatrices", "Local",
+        "RobotTransforms", "LocalPath", "VisibleObjects", "VisibleGroups", "PointLights", "SmokeFire", "Explosions", "Projectiles", "Flames", "Spots", "MiscEffects"
+    };
+    static_assert(std::size(names) == Count);
+    out << "start_ms";
+    for (auto name : names) out << ',' << name << "_ns," << name << "_calls";
+    out << '\n';
+    for (const auto &s : samples) {
+        out << s.time_ms;
+        for (int i = 0; i < Count; ++i) out << ',' << s.ns[i] << ',' << s.calls[i];
+        out << '\n';
+    }
+    std::vector<Sample>().swap(samples);
+}
+} // namespace SimProfile
 
 namespace SimLab {
 
@@ -177,7 +223,7 @@ void move_camera() {
     const D3DXVECTOR2 target = at ? D3DXVECTOR2(w * float((*at)[0]) / 100.0f, h * float((*at)[1]) / 100.0f)
                                   : D3DXVECTOR2(w * (0.2f + 0.3f * float(cell % 3)), h * (0.2f + 0.3f * float(cell / 3)));
     g_MatrixMap->m_Camera.SetXYStrategy(target);
-    if (at) g_MatrixMap->m_Camera.InitStrategyAngle(float((*at)[2]) * 0.017453293f);
+    if (at) g_MatrixMap->m_Camera.InitStrategyAngle((float((*at)[2]) + game_time() * .001f * g_run->options.camera_spin) * 0.017453293f);
     if (g_run->options.camera_tilt >= 0) {
         g_MatrixMap->m_Camera.SetAngleParam(float(g_run->options.camera_tilt) / 100.0f);
         if (!at) g_MatrixMap->m_Camera.InitStrategyAngle(float(cell) * 1.5707963f);
@@ -218,7 +264,10 @@ Loop::Clock::time_point lab_now(void *) {
         else if (t >= g_run->options.detail_from_ms && t <= g_run->options.detail_until_ms) {
             record(true);
         }
-        if (g_run->options.camera_cell >= 0 && g_run->camera_index == 0) {
+        if (g_run->options.camera_at && g_run->options.camera_spin) {
+            move_camera();
+        }
+        else if (g_run->options.camera_cell >= 0 && g_run->camera_index == 0) {
             g_run->camera_index = g_run->options.camera_cell;
             move_camera();  // once; the index is never 0 again
         }
@@ -306,6 +355,7 @@ Options load(const wchar_t *path) {
         utils::to_lower(value);
         o.camera = value == L"orbit" ? CameraPolicy::Orbit : CameraPolicy::Fixed;
     }
+    o.camera_spin = std::clamp(int_par(bp, L"CameraSpin", 0), -360, 360);
     o.camera_cell = std::clamp(int_par(bp, L"CameraCell", -1), -1, 8);
     o.camera_tilt = std::clamp(int_par(bp, L"CameraTilt", -1), -1, 100);
     o.camera_zoom = std::clamp(int_par(bp, L"CameraZoom", -1), -1, 1000);  // past 100: higher than the wheel goes
@@ -434,6 +484,10 @@ void begin(const Options &options) {
         g_run->record << "rules " << BattleRules::to_text(BattleRules::active()) << '\n';
     }
     if (options.trace_draws_until_ms >= 0) random::set_draw_observer(observe_draw);
+    if (const char *mode = std::getenv("PBO_SIM_PROFILE")) {
+        SimProfile::recorder.detailed = std::strcmp(mode, "detail") == 0;
+        SimProfile::enabled = SimProfile::recorder.detailed || std::strcmp(mode, "1") == 0;
+    }
     lgr.info("SimLab active: map {} seed {} step {} ms")(utils::from_wstring(g_MatrixMap->MapName()), options.seed,
                                                        options.step_ms);
 }
@@ -471,6 +525,7 @@ int run(const Options &options) {
         g_run->trace << std::format("closed frame={} t={}\n", g_run->frames, game_time());
     }
     random::set_draw_observer(nullptr);
+    SimProfile::finish();
     delete g_run;
     g_run = nullptr;
     return result;

@@ -77,10 +77,9 @@ void CVOShadowStencil::Build(CVectorObject &obj, int frame, const D3DXVECTOR3 &v
         m_Frames.resize(m_FramesCnt);
         for (int i = 0; i < m_FramesCnt; ++i)
         {
-            m_Frames[i].m_preVerts.reserve(256);
+            // Allocate only visited animation frames, using their actual edge counts below.
             m_Frames[i].m_preVerts.clear();
 
-            m_Frames[i].m_preInds.reserve(256);
             m_Frames[i].m_preInds.clear();
 
             m_Frames[i].m_len = 0;

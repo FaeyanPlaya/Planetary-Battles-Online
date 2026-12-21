@@ -225,9 +225,8 @@ void CFlamePuff::Takt(float step) {
     if (m_Light.effect) {
         BYTE alpha2 = BYTE(m_Alpha * k1 * 0.3f);
         BYTE alpha3 = BYTE(m_Alpha * k1 * 0.1f);
-        ((CMatrixEffectPointLight *)m_Light.effect)
-                ->SetColor((alpha2 << 24) | (alpha2 << 16) | (alpha2 << 8) | (alpha3));
-        ((CMatrixEffectPointLight *)m_Light.effect)->SetPosAndRadius(m_Pos, m_Scale * 3);
+        static_cast<CMatrixEffectPointLight *>(m_Light.effect)->SetPosAndRadius(
+            m_Pos, m_Scale * 3, (alpha2 << 24) | (alpha2 << 16) | (alpha2 << 8) | alpha3);
     }
 
     for (int i = 0; i < FLAME_NUM_BILLS; ++i) {

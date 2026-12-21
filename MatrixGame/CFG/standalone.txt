@@ -22,6 +22,26 @@ ProjectedShadows=On
 // Off, Low or High. Restart the game after changing the sky or robot shadows.
 Skybox=High
 RobotShadows=On
+// Graphics > Performance. In a shared battle, resolution, window mode and VSync changes apply next battle.
+ShowFps=Off
+// Frame rate limit. Off leaves rendering uncapped.
+MaxFps=Off
+// Wait for vertical refresh independently of the FPS cap.
+VSync=Off
+RenderStats=Off
+// Combine opaque static meshes in the base pass.
+StaticBatch=On
+// Hardware instancing for compatible shader world and depth passes.
+Instancing=On
+// Skip fully covered objects in the camera view. Shadows are independent.
+Occlusion=On
+// Draw distance in percent. Zero for shadows or effects selects automatic distance.
+DrawDistance=100
+ShadowDistance=0
+EffectDistance=0
+TrimHidden=On
+ModelDetail=1
+SceneThreads=On
 // Camera scroll speed as a percentage of the configured speed, 25-300.
 CameraSpeed=100
 // On or Off. Display the pilot's nickname above a manually controlled robot or turret in a network battle.

@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_set>
+#include <bit>
 
 namespace ShaderLights {
 namespace {
@@ -55,31 +55,52 @@ std::vector<Light> pick(const std::vector<Light> &lights, float eye_x, float eye
         float score;
         const Light *light;
     };
-    std::vector<Scored> scored;
+    if (count<=0 || lights.empty()) return {};
+    std::vector<Scored> scored,units;
     scored.reserve(lights.size());
-    std::unordered_set<const void *> givers;
+    // One flat allocation instead of a heap node per emitter. Keep the first visible occurrence.
+    std::vector<const void *> givers(std::bit_ceil(2*lights.size()),nullptr);
+    const auto mask=givers.size()-1;
     for (const auto &light : lights) {
         if (light.radius <= 0 || !visible(light)) continue;
-        if (light.who && !givers.insert(light.who).second) continue;
+        if (light.who) {
+            auto h=reinterpret_cast<std::uintptr_t>(light.who)>>2;
+            auto slot=((h*0x9e3779b1u)^(h>>8))&mask;
+            while (givers[slot] && givers[slot]!=light.who) slot=(slot+1)&mask;
+            if (givers[slot]) continue;
+            givers[slot]=light.who;
+        }
         const float dx = light.x - eye_x, dy = light.y - eye_y, dz = light.z - eye_z;
         const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         const float strength = std::max({light.r, light.g, light.b}) * light.radius;
         scored.push_back({strength / (1.0f + distance / 300.0f), &light});
+        if (light.unit) units.push_back(scored.back());
     }
-    // The strongest first; equal ones as they came (the same frame gives the same lights).
-    std::ranges::stable_sort(scored, [](const Scored &a, const Scored &b) { return a.score > b.score; });
-    std::vector<Light> result;
-    std::vector<bool> taken(scored.size(), false);
-    const auto take = [&](std::size_t i) {
-        Light light = *scored[i].light;
-        light.seed = seed(light.who);
-        result.push_back(light);
-        taken[i] = true;
+    // Only the strongest count entries can survive. All pointers refer to the
+    // same input array, so address order breaks ties exactly like stable_sort.
+    auto strongest=[](auto &list,size_t limit) {
+        size_t keep=std::min(list.size(),limit);
+        std::partial_sort(list.begin(),list.begin()+keep,list.end(),[](const Scored &a,const Scored &b) {
+            return a.score==b.score ? a.light<b.light : a.score>b.score;
+        });
+        list.resize(keep);
     };
-    for (std::size_t i = 0; i < scored.size() && int(result.size()) < count / 2; ++i)
-        if (scored[i].light->unit) take(i);
-    for (std::size_t i = 0; i < scored.size() && int(result.size()) < count; ++i)
-        if (!taken[i]) take(i);
+    strongest(units,count/2);
+    strongest(scored,count);
+    std::vector<Light> result;
+    result.reserve(scored.size());
+    auto take=[&](const Scored &entry) {
+        result.push_back(*entry.light);
+        result.back().seed=seed(entry.light->who);
+    };
+    for (auto &entry:units) take(entry);
+    // The first unit entries in the global ranking are precisely the reserved ones.
+    size_t reserved=units.size();
+    for (auto &entry:scored) {
+        if (result.size()==scored.size()) break;
+        if (entry.light->unit && reserved) { --reserved; continue; }
+        take(entry);
+    }
     return result;
 }
 

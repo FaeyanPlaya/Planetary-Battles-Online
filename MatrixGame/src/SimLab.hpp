@@ -31,6 +31,7 @@ struct Options {
     int camera_zoom = -1;       // 0..100: how far out the camera is (100: as far as the wheel goes)
     // CameraAt=x,y,deg: the camera held over that point (percent of the map's size, past its edges too: the view
     // from the sea) turned by deg; in place of the tour's cell.
+    int camera_spin = 0; // degrees per second about CameraAt
     std::optional<std::array<int, 3>> camera_at;
     std::wstring trace = L"simlab-trace.txt";
     int slow_frames_ms = 0;  // SlowFramesMs=: frames that took longer (wall clock) into simlab-slow.txt; 0: none

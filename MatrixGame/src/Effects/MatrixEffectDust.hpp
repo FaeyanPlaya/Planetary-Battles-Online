@@ -12,7 +12,8 @@
 class CMatrixEffectDust : public CMatrixEffect {
     CMatrixEffectBillboard m_BBoards[DUST_BILLS_CNT];
     D3DXVECTOR2 m_Dirs[DUST_BILLS_CNT];
-    D3DXVECTOR2 m_AddSpeed;
+    D3DXVECTOR2 m_Origin;
+    D3DXVECTOR2 m_AddSpeed;  // inherited velocity in world units per millisecond
     float m_TTL;
 
     CMatrixEffectDust(const D3DXVECTOR2 &pos, const D3DXVECTOR2 &adddir, float ttl);

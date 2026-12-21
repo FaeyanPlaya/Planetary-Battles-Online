@@ -622,9 +622,9 @@ void CMatrixEffectExplosion::Takt(float step) {
         if (m_Time < m_Props->light_time1) {
             float k = (m_Time / m_Props->light_time1);
 
-            ((CMatrixEffectPointLight *)m_Light.effect)->SetColor(LIC(m_Props->light_color1, m_Props->light_color2, k));
-            ((CMatrixEffectPointLight *)m_Light.effect)
-                    ->SetRadius(LERPFLOAT(k, m_Props->light_radius1, m_Props->light_radius2));
+            static_cast<CMatrixEffectPointLight *>(m_Light.effect)->SetRadius(
+                LERPFLOAT(k, m_Props->light_radius1, m_Props->light_radius2),
+                LIC(m_Props->light_color1, m_Props->light_color2, k));
         }
         else {
             float kill_time = float(m_Props->light_time2 - m_Props->light_time1) / DEBRIS_SPEED;

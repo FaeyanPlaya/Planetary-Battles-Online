@@ -13,6 +13,6 @@ DescriptionEn=- Now people's robots do it too; it is on when a robot is built.
 DescriptionEn=- Each robot keeps its own choice: a right click on the bomb order turns it off or on for the selected robots.
 Author=Planetary Battles Online
 Kind=battle
-Default=on
+Default=off
 Dll=autoboom.dll
 Switches=AutoBoom

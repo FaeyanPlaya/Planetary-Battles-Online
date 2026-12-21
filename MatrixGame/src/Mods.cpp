@@ -1,6 +1,5 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "Mods.hpp"
-#include "ModHooks.hpp"
 
 #include "GameData.hpp"
 #include "GameLanguage.hpp"
@@ -20,7 +19,6 @@ namespace Mods {
 namespace {
 
 Switches g_switches;
-float g_far_view_scale = 2.0f;
 std::vector<std::string> g_battle_on, g_personal_on;  // the mods on: the battle's, this person's
 bool g_verified_only = false;
 
@@ -42,7 +40,6 @@ constexpr SwitchName battle_switches[] = {
     {"pointblanksight", &Switches::point_blank_sight},
     {"indirectmortar", &Switches::indirect_mortar},
     {"parallelrepair", &Switches::parallel_repair},
-    {"smartroutes", &Switches::smart_routes},
     {"grouppositions", &Switches::group_positions},
     {"pathrecovery", &Switches::path_recovery},
     {"friendlyyield", &Switches::friendly_yield},
@@ -69,7 +66,6 @@ constexpr SwitchName personal_switches[] = {
     {"camerashift", &Switches::camera_shift},
     {"chassismotion", &Switches::chassis_motion},
     {"hideinterface", &Switches::hide_interface},
-    {"farview", &Switches::far_view},
     {"firstperson", &Switches::first_person},
     {"newsky", &Switches::new_sky},
 };
@@ -124,7 +120,7 @@ void set_on(const std::vector<std::string> &battle, const std::vector<std::strin
     g_personal_on = personal;
 }
 
-void set_personal(const std::vector<std::string> &personal, float far_view_scale) {
+void set_personal(const std::vector<std::string> &personal) {
     Switches on = g_switches;
     for (const auto &known : personal_switches) on.*known.flag = false;
     const auto absent = collect_personal(installed(), personal, on);
@@ -132,12 +128,6 @@ void set_personal(const std::vector<std::string> &personal, float far_view_scale
     g_personal_on.clear();
     for (const auto &id : personal)
         if (std::find(absent.begin(), absent.end(), id) == absent.end()) g_personal_on.push_back(id);
-    g_far_view_scale = std::clamp(far_view_scale, 1.0f, 3.0f);
-}
-
-float view_scale() {
-    const auto hook = ModHooks::hooks().view_scale;  // the far view mod's
-    return g_switches.far_view && hook ? hook(g_far_view_scale) : 1.0f;
 }
 
 std::string id_of(std::wstring_view folder_name) {
@@ -278,7 +268,7 @@ std::vector<Mod> scan(const std::filesystem::path &folder) {
         if (!it->is_directory(error)) continue;
         const std::string id = id_of(it->path().filename().wstring());
         // An installation updated in place can still contain the original Battle fixes folder.
-        if (id == "fixes") continue;
+        if (id == "fixes" || id == "farview") continue;
         const auto bytes = file_bytes(it->path() / L"mod.txt");
         if (id.empty() || !bytes || find(mods, id)) continue;
         Mod mod = parse(decode(*bytes));

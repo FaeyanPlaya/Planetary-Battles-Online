@@ -22,7 +22,8 @@ constexpr std::array fullscreen_modes{Mode::Borderless, Mode::Exclusive};
 constexpr std::array skyboxes{Skybox::Off, Skybox::Low, Skybox::High};
 constexpr std::array themes{StandaloneSettings::Theme::System, StandaloneSettings::Theme::Light, StandaloneSettings::Theme::Dark};
 constexpr std::array languages{GameLanguage::Choice::System, GameLanguage::Choice::Russian, GameLanguage::Choice::English};
-constexpr std::array far_views{0, 150, 200, 300};  // off, then the scale in percent
+constexpr std::array far_views{100, 150, 200, 250, 300};
+constexpr std::array ranges_percent{0, 25, 50, 75, 100};
 constexpr std::array saved_designs{1, 10, 20, 30, 40, 50};
 
 template<class T, size_t N>
@@ -72,28 +73,25 @@ std::wstring info_bitmap() { return L"SettingsInfo"; }
 
 bool is_group(int row) {
     const auto value = static_cast<Row>(row);
-    return value == Row::DisplayGroup || value == Row::SoundGroup || value == Row::GraphicsGroup ||
+    return value == Row::GeneralGroup || value == Row::PerformanceGroup || value == Row::DisplayGroup || value == Row::SoundGroup || value == Row::GraphicsGroup ||
            value == Row::GameplayGroup;
 }
 
-bool mods_row(int row) { return row >= mods_first && row < row_count; }
-
 bool opener(int row) {
-    return row == static_cast<int>(Row::Keys) || row == static_cast<int>(Row::Mods) || row == static_cast<int>(Row::Shaders) ||
+    return row == int(Row::Graphics) || row == int(Row::Back) || row == static_cast<int>(Row::Keys) || row == static_cast<int>(Row::Mods) || row == static_cast<int>(Row::Shaders) ||
            row == static_cast<int>(Row::ResourcePacks);
 }
 
 namespace {
 bool g_battle_rules_locked = false;
+bool g_shared_battle = false;
 }
 
 std::vector<int> main_page() {
-    std::vector<int> rows;
-    for (int row = 0; row < main_rows; ++row) {
-        if (row > 0 && is_group(row)) rows.push_back(-1);
-        rows.push_back(row);
-    }
-    return rows;
+    return {int(Row::GeneralGroup), int(Row::Graphics), int(Row::Theme), int(Row::Language), -1,
+            int(Row::SoundGroup), int(Row::SoundVolume), int(Row::MusicVolume), -1,
+            int(Row::GameplayGroup), int(Row::CameraSpeed), int(Row::PilotNames), int(Row::RandomGenerator),
+            int(Row::DelayedDamage), int(Row::Keys), int(Row::Mods)};
 }
 
 int rows_for_screen(int screen_height) {
@@ -102,14 +100,19 @@ int rows_for_screen(int screen_height) {
     return std::clamp((screen_height - around) / Layout::row_height, least_rows, tall_rows);
 }
 
-void lock_battle_rules(bool locked) { g_battle_rules_locked = locked; }
+void lock_battle_rules(bool locked, bool shared) {
+    g_battle_rules_locked = locked;
+    g_shared_battle = shared;
+}
 
 bool needs_restart(int row) {
     const auto value = static_cast<Row>(row);
     // NewSky: the sky is loaded with the map, so from the next battle; SavedDesigns: a battle loads that many.
     return value == Row::Skybox || value == Row::Language || value == Row::RobotShadows || value == Row::RandomGenerator || value == Row::NewSky ||
            value == Row::ResourcePacks ||
-           value == Row::SavedDesigns || (value == Row::DelayedDamage && g_battle_rules_locked);
+           value == Row::SavedDesigns || (g_battle_rules_locked && value == Row::DelayedDamage) ||
+           (g_shared_battle && (value == Row::VSync || value == Row::Resolution ||
+                                value == Row::WindowMode || value == Row::FullscreenMode));
 }
 
 int row_top(int place) { return Layout::first_row_y + place * Layout::row_height; }
@@ -136,7 +139,7 @@ Window::Window(StandaloneSettings::Values values, std::vector<Resolution> resolu
                KeyBindings::Keys keys, KeyBindings::Keys base, const std::vector<Mods::Mod> &mods,
                Mods::SettingValues mod_settings, std::vector<ShaderPacks::Pack> packs, ShaderPacks::Choice shaders)
   : m_Values(values), m_Original(values), m_Resolutions(std::move(resolutions)), m_Language(language),
-    m_Selected(static_cast<int>(Row::Resolution)), m_DefaultPersonal(std::move(default_personal)),
+    m_Selected(int(Row::Graphics)), m_DefaultPersonal(std::move(default_personal)),
     m_Unavailable(std::move(unavailable)), m_Keys(keys), m_KeysOriginal(keys), m_KeysBase(base),
     m_Installed(mods), m_ModSettings(mod_settings), m_ModSettingsOriginal(std::move(mod_settings)),
     m_ShaderMenu(std::move(packs), std::move(shaders), language == Language::Russian) {
@@ -184,7 +187,6 @@ bool Window::option(int row) const {
 std::string Window::row_mod(int row) const {
     if (row >= row_count) return option(row) && !setting_row(row) ? m_Mods[m_FolderRows[row - row_count].mod].id : std::string();
     switch (static_cast<Row>(row)) {
-        case Row::FarView: return "farview";
         case Row::InterfaceFixes: return "interface";
         case Row::FirstPerson: return "firstperson";
         case Row::NewSky: return "newsky";
@@ -192,11 +194,95 @@ std::string Window::row_mod(int row) const {
     }
 }
 
-bool Window::info_row(int row) const {
-    return !row_mod(row).empty();
+static const wchar_t *graphics_help(int row, bool russian) {
+    switch (static_cast<Row>(row)) {
+        case Row::FarView:
+            return russian ? L"Задаёт расстояние, на котором видны объекты. Чем оно меньше, тем меньше объектов приходится рисовать."
+                           : L"Sets how far away objects are visible. A shorter distance reduces the number drawn.";
+        case Row::ShadowDistance:
+            return russian ? L"Ограничивает дальность теней. Сами объекты остаются видимыми. В режиме «Авто» дальность зависит от дальности прорисовки."
+                           : L"Limits distant shadows without hiding their objects. Auto follows the draw distance.";
+        case Row::EffectDistance:
+            return russian ? L"Ограничивает показ далёких эффектов. Снижает нагрузку при большом числе взрывов и выстрелов."
+                           : L"Limits distant visual effects to reduce rendering work in battles.";
+        case Row::ModelDetail:
+            return russian ? L"Упрощает геометрию далёких моделей. Чем ниже детализация, тем меньше треугольников. Исходная детализация сохраняет оригинальные модели."
+                           : L"Uses simpler meshes for distant models. Lower detail reduces triangle count. Original keeps the source meshes.";
+        case Row::StencilShadows:
+            return russian ? L"Рисует тени с помощью трафаретного буфера. Отключение уменьшает объём обрабатываемой геометрии."
+                           : L"Draws shadows using the stencil buffer. Disabling them reduces geometry processing.";
+        case Row::ProjectedShadows:
+            return russian ? L"Проецирует тени на поверхности. Отключение снижает нагрузку на видеокарту."
+                           : L"Projects shadows onto surfaces. Disabling them reduces rendering work.";
+        case Row::RobotShadows:
+            return russian ? L"Отключение теней роботов может ускорить отрисовку массовых боёв."
+                           : L"Disabling robot shadows can improve performance in large battles.";
+        case Row::MaxFps:
+            return russian ? L"Ограничивает частоту кадров и снижает энергопотребление. В положении «Выкл» ограничение снимается. VSync может по-прежнему ограничивать частоту кадров."
+                           : L"Caps the frame rate to reduce power use. Off removes this limit. VSync can still limit the frame rate.";
+        case Row::VSync:
+            return russian ? L"Согласует вывод кадров с частотой монитора и устраняет разрывы изображения. Может увеличить задержку управления."
+                           : L"Synchronizes frames with the monitor to prevent tearing. May increase input latency.";
+        case Row::SceneThreads:
+            return russian ? L"Распределяет подготовку сцены между ядрами процессора. На расчёт боя не влияет."
+                           : L"Distributes scene preparation across CPU cores. The battle simulation stays unchanged.";
+        case Row::StaticBatch:
+            return russian ? L"Объединяет совместимые неподвижные объекты, чтобы процессор отправлял меньше команд отрисовки."
+                           : L"Groups compatible static objects so the CPU issues fewer draw calls.";
+        case Row::Instancing:
+            return russian ? L"Позволяет видеокарте рисовать несколько копий одной модели за один вызов. Особенно полезно на картах с повторяющимися объектами."
+                           : L"Draws multiple copies of a model in one GPU call. Most useful for repeated objects.";
+        case Row::Occlusion:
+            return russian ? L"Пропускает объекты, полностью закрытые от камеры другой геометрией. При движении камеры видимость обновляется."
+                           : L"Skips objects fully blocked from the camera by other geometry. Visibility changes as the camera moves.";
+        case Row::TrimHidden:
+            return russian ? L"Пропускает треугольники, полностью скрытые внутри других неподвижных моделей, даже если часть объекта видна. На столкновения это не влияет."
+                           : L"Skips triangles hidden inside other static models, even when part of the object is visible. Collision stays unchanged.";
+        case Row::ShowFps:
+            return russian ? L"Показывает текущую частоту кадров в бою."
+                           : L"Shows the current frame rate during a battle.";
+        case Row::RenderStats:
+            return russian ? L"Показывает статистику отрисовки кадра для сравнения настроек графики."
+                           : L"Shows rendering counters to help compare graphics settings.";
+        default: return nullptr;
+    }
 }
 
-bool Window::switch_row(int row) const { return info_row(row) && row != static_cast<int>(Row::FarView); }
+bool Window::info_row(int row) const {
+    return graphics_help(row, false) || !row_mod(row).empty();
+}
+
+static bool binary_setting(const Mods::SettingLine &setting) {
+    const auto &v = setting.values;
+    return v.size() == 2 && ((v[0] == L"On" && v[1] == L"Off") || (v[1] == L"On" && v[0] == L"Off"));
+}
+
+bool Window::switch_row(int row) const {
+    if (setting_row(row)) {
+        const auto &place = m_FolderRows[row - row_count];
+        return binary_setting(m_Mods[place.mod].settings[place.setting]);
+    }
+    return builtin_switch(row).has_value() || !row_mod(row).empty();
+}
+
+std::optional<bool> Window::builtin_switch(int row) const {
+    const auto &values = m_Values;
+    switch (static_cast<Row>(row)) {
+        case Row::StencilShadows: return shader_decided(row).value_or(values.stencil_shadows);
+        case Row::ProjectedShadows: return shader_decided(row).value_or(values.projected_shadows);
+        case Row::RobotShadows: return values.robot_shadows;
+        case Row::ShowFps: return values.show_fps;
+        case Row::RenderStats: return values.render_stats;
+        case Row::SceneThreads: return values.scene_threads;
+        case Row::StaticBatch: return values.static_batch;
+        case Row::Instancing: return values.instancing;
+        case Row::VSync: return values.vsync;
+        case Row::TrimHidden: return values.trim_hidden;
+        case Row::Occlusion: return values.occlusion;
+        case Row::PilotNames: return values.show_pilot_names;
+        default: return std::nullopt;
+    }
+}
 
 bool Window::nested_row(int row) const {
     return setting_row(row) && m_Mods[m_FolderRows[row - row_count].mod].kind == Mods::Kind::Personal;
@@ -204,10 +290,18 @@ bool Window::nested_row(int row) const {
 
 bool Window::switched_on(int row) const {
     const std::string id = row_mod(row);
-    return !id.empty() && personal(id.c_str());
+    if (!id.empty()) return enabled(row) && personal(id.c_str());
+    if (setting_row(row)) return enabled(row) && value(row) == L"On";
+    return builtin_switch(row).value_or(false);
 }
 
 ModInfo::Info Window::info(int row) const {
+    if (const auto *description = graphics_help(row, m_Language == Language::Russian)) {
+        ModInfo::Info help;
+        help.name = label(row);
+        help.description = description;
+        return help;
+    }
     const std::string id = row_mod(row);
     const auto found = std::ranges::find(m_Installed, id, &Mods::Mod::id);
     const Mods::Mod *mod = found != m_Installed.end() ? &*found : nullptr;
@@ -238,20 +332,20 @@ void Window::show(int row) {
     const auto found = std::ranges::find(order, row);
     if (found == order.end()) return;
     int place = int(found - order.begin());
-    int &top = m_ModsPage ? m_ModsTop : m_MainTop;
+    int &top = m_GraphicsPage ? m_GraphicsTop : m_ModsPage ? m_ModsTop : m_MainTop;
     // Up to a row: its group's too (and the empty row before it).
     if (place < top) top = place >= 1 && is_group(order[place - 1]) && !m_ModsPage ? std::max(0, place - 2) : place;
     if (place >= top + m_Rows) top = place - m_Rows + 1;
 }
 
 void Window::scroll(int rows) {
-    int &top = m_ModsPage ? m_ModsTop : m_MainTop;
+    int &top = m_GraphicsPage ? m_GraphicsTop : m_ModsPage ? m_ModsTop : m_MainTop;
     top = std::clamp(top + rows, 0, std::max(0, int(page_rows().size()) - m_Rows));
 }
 
 void Window::set_rows(int rows) {
     m_Rows = std::clamp(rows, 1, tall_rows);
-    m_MainTop = m_ModsTop = 0;
+    m_MainTop = m_GraphicsTop = m_ModsTop = 0;
     m_KeyTop = 0;
     show(m_Selected);
 }
@@ -344,7 +438,6 @@ bool Window::enabled(int row) const {
     const auto value = static_cast<Row>(row);
     const char *id = value == Row::NewSky           ? "newsky"
                      : value == Row::InterfaceFixes ? "interface"
-                     : value == Row::FarView        ? "farview"
                      : value == Row::FirstPerson    ? "firstperson"
                                                     : nullptr;
     return !(id && std::ranges::find(m_Unavailable, id) != m_Unavailable.end());
@@ -359,9 +452,7 @@ void Window::set_personal(const char *id, bool on) {
 }
 
 bool Window::select(int row) {
-    const bool on_page = wide_page() ? false
-                         : m_ModsPage  ? mods_row(row) || row >= row_count
-                                       : row < row_count && !mods_row(row);
+    const bool on_page = !wide_page() && std::ranges::find(page_rows(), row) != page_rows().end();
     if (!enabled(row) || !on_page || row == m_Selected) return false;
     m_Selected = row;
     show(row);
@@ -369,25 +460,23 @@ bool Window::select(int row) {
 }
 
 void Window::move(int delta) {
-    if (mods_page()) {
-        const auto &order = mods_rows();
-        const int count = int(order.size());
-        int place = int(std::ranges::find(order, m_Selected) - order.begin());
-        do {
-            place = (place + delta + count) % count;
-        } while (!enabled(order[place]));
-        m_Selected = order[place];
-        show(m_Selected);
-        return;
+    const auto &order = page_rows();
+    const int count = int(order.size());
+    int place = int(std::ranges::find(order, m_Selected) - order.begin());
+    for (int i = 0; i < count; ++i) {
+        place = (place + delta + count) % count;
+        if (enabled(order[place])) {
+            select(order[place]);
+            show(m_Selected);
+            break;
+        }
     }
-    const int first = m_ModsPage ? mods_first : 0;
-    const int count = m_ModsPage ? row_count - mods_first : main_rows;
-    int row = m_Selected;
-    do {
-        row = first + (row - first + delta + count) % count;
-    } while (!enabled(row));
-    m_Selected = row;
-    show(row);
+}
+
+void Window::close_graphics() {
+    m_GraphicsPage = false;
+    m_Selected = int(Row::Graphics);
+    show(m_Selected);
 }
 
 void Window::close_mods() {
@@ -409,6 +498,16 @@ void Window::close_packs() {
 }
 
 bool Window::change(int row, int direction) {
+    if (row == int(Row::Graphics)) {
+        m_GraphicsPage = true;
+        m_GraphicsTop = 0;
+        m_Selected = int(Row::Resolution);
+        return true;
+    }
+    if (row == int(Row::Back)) {
+        close_graphics();
+        return true;
+    }
     if (row == static_cast<int>(Row::Keys)) {  // either arrow, Enter or a click opens it
         m_KeysPage = true;
         m_Capturing = false;
@@ -416,7 +515,8 @@ bool Window::change(int row, int direction) {
     }
     if (row == static_cast<int>(Row::Mods)) {
         m_ModsPage = true;
-        m_Selected = mods_first;
+        m_Selected = m_ModsOrder.front();
+        if (!enabled(m_Selected)) move(1);
         m_ModsTop = 0;
         return true;
     }
@@ -476,14 +576,20 @@ bool Window::change(int row, int direction) {
         case Row::ProjectedShadows: values.projected_shadows = !values.projected_shadows; break;
         case Row::Skybox: values.skybox = cycle(skyboxes, values.skybox, direction); break;
         case Row::RobotShadows: values.robot_shadows = !values.robot_shadows; break;
+        case Row::MaxFps: values.max_fps = cycle(StandaloneSettings::fps_limits, values.max_fps, direction); break;
         case Row::ShowFps: values.show_fps = !values.show_fps; break;
+        case Row::RenderStats: values.render_stats = !values.render_stats; break;
+        case Row::SceneThreads: values.scene_threads = !values.scene_threads; break;
+        case Row::StaticBatch: values.static_batch = !values.static_batch; break;
+        case Row::Instancing: values.instancing = !values.instancing; break;
+        case Row::VSync: values.vsync = !values.vsync; break;
+        case Row::Occlusion: values.occlusion = !values.occlusion; break;
         case Row::PilotNames: values.show_pilot_names = !values.show_pilot_names; break;
-        case Row::FarView: {
-            const int next = cycle(far_views, personal("farview") ? values.far_view_scale : 0, direction);
-            set_personal("farview", next != 0);
-            if (next != 0) values.far_view_scale = next;
-            break;
-        }
+        case Row::FarView: values.far_view_scale = cycle(far_views, values.far_view_scale, direction); break;
+        case Row::ShadowDistance: values.shadow_distance = cycle(ranges_percent, values.shadow_distance, direction); break;
+        case Row::EffectDistance: values.effect_distance = cycle(ranges_percent, values.effect_distance, direction); break;
+        case Row::ModelDetail: values.model_detail = cycle(std::array{0, 1, 2, 3}, values.model_detail, direction); break;
+        case Row::TrimHidden: values.trim_hidden = !values.trim_hidden; break;
         case Row::InterfaceFixes: switch_mod("interface"); break;
         case Row::FirstPerson: switch_mod("firstperson"); break;
         case Row::NewSky: switch_mod("newsky"); break;
@@ -568,6 +674,7 @@ const wchar_t *Window::text(const wchar_t *english, const wchar_t *russian) cons
 std::wstring Window::title() const {
     if (m_ShadersPage) return m_ShaderMenu.title();
     if (m_PacksPage) return m_PackMenu.title();
+    if (m_GraphicsPage) return text(L"Graphics", L"Графика");
     if (m_ModsPage) return text(L"Mods", L"\u041c\u043e\u0434\u044b");  // Mody
     return text(L"Settings", L"\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438");  // Nastroiki
 }
@@ -587,6 +694,17 @@ std::wstring Window::label(int row) const {
     }
     std::wstring result;
     switch (static_cast<Row>(row)) {
+        case Row::GeneralGroup: result = text(L"General", L"Общие"); break;
+        case Row::Graphics: result = text(L"Graphics", L"Графика"); break;
+        case Row::Back: result = text(L"Back", L"Назад"); break;
+        case Row::PerformanceGroup: result = text(L"Performance", L"Производительность"); break;
+        case Row::MaxFps: result = text(L"Maximum FPS", L"Максимальный FPS"); break;
+        case Row::RenderStats: result = text(L"Frame statistics", L"Статистика кадра"); break;
+        case Row::SceneThreads: result = text(L"Multithreaded rendering", L"Многопоточная обработка"); break;
+        case Row::StaticBatch: result = text(L"Batch static objects", L"Группировка объектов"); break;
+        case Row::Instancing: result = text(L"GPU instancing", L"Инстансинг GPU"); break;
+        case Row::VSync: result = text(L"VSync", L"Вертикальная синхронизация (VSync)"); break;
+        case Row::Occlusion: result = text(L"Occlusion culling", L"Отсечение скрытых объектов"); break;
         case Row::DisplayGroup: result = text(L"Display", L"\u042d\u043a\u0440\u0430\u043d"); break;
         case Row::Resolution:
             result = text(L"Resolution", L"\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u0435");
@@ -602,7 +720,7 @@ std::wstring Window::label(int row) const {
             result = text(L"Volume", L"\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c");
             break;
         case Row::MusicVolume: result = text(L"Music", L"\u041c\u0443\u0437\u044b\u043a\u0430"); break;
-        case Row::GraphicsGroup: result = text(L"Graphics", L"\u0413\u0440\u0430\u0444\u0438\u043a\u0430"); break;
+        case Row::GraphicsGroup: result = text(L"Scene", L"Окружение"); break;
         case Row::StencilShadows:
             result = text(L"Stencil shadows",
                           L"\u041e\u0431\u044a\u0451\u043c\u043d\u044b\u0435 \u0442\u0435\u043d\u0438");
@@ -618,9 +736,11 @@ std::wstring Window::label(int row) const {
         case Row::ShowFps:  // Pokazyvat' FPS
             result = text(L"Show FPS", L"\u041f\u043e\u043a\u0430\u0437\u044b\u0432\u0430\u0442\u044c FPS");
             break;
-        case Row::FarView:
-            result = text(L"Far view", L"\u0414\u0430\u043b\u044c\u043d\u044f\u044f \u043f\u0440\u043e\u0440\u0438\u0441\u043e\u0432\u043a\u0430");
-            break;
+        case Row::FarView: result = text(L"Draw distance", L"Дальность прорисовки"); break;
+        case Row::ShadowDistance: result = text(L"Shadow distance", L"Дальность теней"); break;
+        case Row::EffectDistance: result = text(L"Effect distance", L"Дальность эффектов"); break;
+        case Row::ModelDetail: result = text(L"Model detail", L"Детализация моделей"); break;
+        case Row::TrimHidden: result = text(L"Cull interior triangles", L"Отсечение невидимых треугольников"); break;
         case Row::InterfaceFixes:
             // The mod's own name, Ispravleniya interfeisa, is wider than the label: Pravki interfeisa.
             result = text(L"Interface fixes", L"\u041f\u0440\u0430\u0432\u043a\u0438 \u0438\u043d\u0442\u0435\u0440\u0444\u0435\u0439\u0441\u0430");
@@ -660,6 +780,7 @@ std::wstring Window::value(int row) const {
     const auto on_off = [this](bool on) {
         return std::wstring(on ? text(L"On", L"\u0412\u043a\u043b") : text(L"Off", L"\u0412\u044b\u043a\u043b"));
     };
+    if (auto state = builtin_switch(row)) return on_off(*state);
     const auto mode = [this](Mode value) -> std::wstring {
         switch (value) {
             case Mode::Windowed: return text(L"Windowed", L"\u041e\u043a\u043e\u043d\u043d\u044b\u0439");
@@ -697,8 +818,6 @@ std::wstring Window::value(int row) const {
             return {};
         case Row::SoundVolume: return std::to_wstring(values.sound_volume) + L"%";
         case Row::MusicVolume: return std::to_wstring(values.music_volume) + L"%";
-        case Row::StencilShadows: return on_off(shader_decided(row).value_or(values.stencil_shadows));
-        case Row::ProjectedShadows: return on_off(shader_decided(row).value_or(values.projected_shadows));
         case Row::Skybox:
             switch (values.skybox) {
                 case Skybox::Off: return on_off(false);
@@ -706,15 +825,19 @@ std::wstring Window::value(int row) const {
                 case Skybox::High: return text(L"High", L"\u0412\u044b\u0441\u043e\u043a\u043e\u0435");
             }
             return {};
-        case Row::RobotShadows: return on_off(values.robot_shadows);
-        case Row::ShowFps: return on_off(values.show_fps);
-        case Row::PilotNames: return on_off(values.show_pilot_names);
-        case Row::FarView: {
-            if (!personal("farview")) return on_off(false);
-            const int scale = values.far_view_scale;
-            std::wstring times = std::to_wstring(scale / 100);
-            if (scale % 100) times += (m_Language == Language::Russian ? L"," : L".") + std::to_wstring(scale % 100 / 10);
-            return L"x" + times;
+        case Row::MaxFps: return values.max_fps ? std::to_wstring(values.max_fps) : on_off(false);
+        case Row::FarView: return std::to_wstring(values.far_view_scale) + L"%";
+        case Row::ModelDetail:
+            switch (values.model_detail) {
+                case 1: return text(L"High", L"Высокая");
+                case 2: return text(L"Medium", L"Средняя");
+                case 3: return text(L"Low", L"Низкая");
+                default: return text(L"Original", L"Оригинальная");
+            }
+        case Row::ShadowDistance:
+        case Row::EffectDistance: {
+            int n = row == int(Row::ShadowDistance) ? values.shadow_distance : values.effect_distance;
+            return n ? std::to_wstring(n) + L"%" : text(L"Auto", L"Авто");
         }
         case Row::InterfaceFixes: return on_off(personal("interface"));
         case Row::FirstPerson: return on_off(personal("firstperson"));
@@ -722,6 +845,8 @@ std::wstring Window::value(int row) const {
         case Row::SavedDesigns: return std::to_wstring(values.saved_designs);
         case Row::Keys:
         case Row::Mods: return text(L"Change", L"\u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c");  // Izmenit'
+        case Row::Back: return L"";
+        case Row::Graphics:
         case Row::ResourcePacks: return text(L"Open", L"Открыть");
         case Row::Shaders: {
             const auto &menu = m_ShaderMenu;
@@ -1086,6 +1211,11 @@ std::wstring shaders_text(const Window &window) {
                                    note && !focused ? legend_color() : color, text_x, y, label_right - text_x, 0);
             if (info) result += bitmap_at(SL::info_x, y, info_bitmap());
             if (note) continue;
+            if (item.kind == ShaderPacks::Item::Kind::Setting && binary_setting(menu.pack()->settings[item.index])) {
+                const int x = SL::value_x + (SL::value_width - Layout::button_size) / 2;
+                result += bitmap_at(x, y, switch_bitmap(menu.setting_on(item.index)));
+                continue;
+            }
             const bool setting = item.kind == ShaderPacks::Item::Kind::Setting ||
                                  item.kind == ShaderPacks::Item::Kind::Profile;  // (its < value > too)
             const uint32_t arrows = focused ? selected_color() : arrow_color();
@@ -1283,7 +1413,7 @@ std::wstring options_text(const Window &window) {
         const bool selected = row == window.selected();
         const bool enabled = window.enabled(row);
         // A row that cannot change, or opens a page, has no arrows; nor has a mod's switch on the mods page.
-        const bool arrowed = enabled && !opener(row) && !(window.mods_page() && window.switch_row(row));
+        const bool arrowed = enabled && !opener(row) && !(window.switch_row(row));
         const uint32_t color = !enabled                    ? disabled_color()
                                : window.conflicting(row) ? error_color()
                                : selected                ? selected_color()
@@ -1299,8 +1429,8 @@ std::wstring options_text(const Window &window) {
             result += L"|_POS:" + std::to_wstring(x) + L":" + std::to_wstring(y) + L"|_BITMAP:" + bitmap + L":B";
         };
         if (info) button(Layout::info_x, info_bitmap());
-        if (window.mods_page() && info && window.switch_row(row)) {
-            button(Layout::switch_x, switch_bitmap(enabled && window.switched_on(row)));
+        if (window.switch_row(row)) {
+            button(Layout::switch_x, switch_bitmap(window.switched_on(row)));
             continue;
         }
         if (arrowed)

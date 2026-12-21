@@ -4,10 +4,15 @@
 // Refer to the LICENSE file included
 
 #include <new>
+#include <cstdint>
+#include <cstring>
+#include <float.h>
+#include "SimProfile.hpp"
 #include <algorithm>
 #include <filesystem>
 
 #include "MatrixObject.hpp"
+#include "MapDraw.hpp"
 #include "MatrixObjectBuilding.hpp"
 #include "MatrixObjectRobot.hpp"
 #include "MatrixShadowManager.hpp"
@@ -434,6 +439,46 @@ float CMatrixRobot::Z_From_Pos(void) {
     return roboz;
 }
 
+namespace {
+// Cache pure D3DX operations only. Never skip pose updates, animation, weapon
+// callbacks or terrain sampling. A slot collision only forces recomputation.
+struct RobotTransformCache {
+    struct Entry {
+        D3DXMATRIX local, parent, world, inverse;
+        unsigned mode;
+        bool mirrored;
+        bool valid;
+    };
+    Entry entries[1024]{};
+
+    void update(D3DXMATRIX &world, D3DXMATRIX &inverse, const D3DXMATRIX &local,
+                const D3DXMATRIX &parent, bool mirrored, unsigned mode) {
+        static_assert(sizeof(D3DXMATRIX) == 16 * sizeof(float));
+        // The address selects storage only. No robot pointers survive a call.
+        const auto key = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&world));
+        auto &slot = entries[(key * 2654435761u) >> 22];
+        if (slot.valid && slot.mode == mode && slot.mirrored == mirrored &&
+            std::memcmp(&slot.parent, &parent, sizeof(parent)) == 0 &&
+            std::memcmp(&slot.local, &local, sizeof(local)) == 0) {
+            world = slot.world;
+            inverse = slot.inverse;
+            return;
+        }
+
+        world = local * parent;
+        if (mirrored) {
+            world._11 = -world._11;
+            world._12 = -world._12;
+            world._13 = -world._13;
+        }
+        // A singular matrix leaves the destination dependent on its prior state.
+        if (!D3DXMatrixInverse(&inverse, nullptr, &world)) return;
+        slot = {local, parent, world, inverse, mode, mirrored, true};
+    }
+};
+thread_local RobotTransformCache robotTransforms;
+} // namespace
+
 void CMatrixRobot::RNeed(dword need) {
     DTRACE();
 
@@ -482,6 +527,7 @@ void CMatrixRobot::RNeed(dword need) {
     }
     DCP();
     if (need & m_RChange & (MR_Matrix)) {
+        SimProfile::Scope transforms(SimProfile::RobotTransforms);
         m_RChange &= ~MR_Matrix;
         float roboz;
         D3DXVECTOR3 side, up;
@@ -636,6 +682,7 @@ void CMatrixRobot::RNeed(dword need) {
             m_Unit[0].u1.s1.m_IMatrix = m_Core->m_IMatrix;
         }
 
+        const auto transformMode = _controlfp(0, 0);
         bool robot_has_repair_weapon = false;
 
         for (int i = 1; i < m_UnitCnt; i++) {
@@ -648,14 +695,8 @@ void CMatrixRobot::RNeed(dword need) {
                 }
 
                 tm = m_Unit[narmor].m_Graph->GetMatrixById(m_Unit[i].u1.s1.m_LinkMatrix);
-                m_Unit[i].m_Matrix = (*tm) * m_Unit[narmor].m_Matrix;
-                if (m_Unit[i].u1.s1.m_Invert) {
-                    D3DXMATRIX *temp = &m_Unit[i].m_Matrix;
-                    temp->_11 = -temp->_11;
-                    temp->_12 = -temp->_12;
-                    temp->_13 = -temp->_13;
-                }
-                D3DXMatrixInverse(&m_Unit[i].u1.s1.m_IMatrix, NULL, &m_Unit[i].m_Matrix);
+                robotTransforms.update(m_Unit[i].m_Matrix, m_Unit[i].u1.s1.m_IMatrix, *tm,
+                                       m_Unit[narmor].m_Matrix, m_Unit[i].u1.s1.m_Invert, transformMode);
             }
             else if (m_Unit[i].m_Type == MRT_ARMOR) {
                 narmor = i;
@@ -692,8 +733,8 @@ void CMatrixRobot::RNeed(dword need) {
                 D3DXMatrixRotationZ(&m, m_Unit[i].u1.s1.m_Angle);
             calc:
                 *(D3DXVECTOR3 *)&m._41 = p;
-                m_Unit[i].m_Matrix = m * m_Core->m_Matrix;
-                D3DXMatrixInverse(&m_Unit[i].u1.s1.m_IMatrix, NULL, &m_Unit[i].m_Matrix);
+                robotTransforms.update(m_Unit[i].m_Matrix, m_Unit[i].u1.s1.m_IMatrix, m,
+                                       m_Core->m_Matrix, false, transformMode);
 
                 ASSERT(m_Unit[i].m_Graph);
                 tm = m_Unit[i].m_Graph->GetMatrixById(1);
@@ -1054,7 +1095,7 @@ void CMatrixRobot::Takt(int cms) {
         if (m_Unit[0].u1.s1.m_Kind == RUK_CHASSIS_HOVERCRAFT) {
             while (m_ChassisData.u1.s2.m_DustCount > 1.0) {
                 D3DXVECTOR2 spd(m_Velocity.x, m_Velocity.y);
-                spd *= float(float(cms) / LOGIC_TAKT_PERIOD);
+                spd *= 1.0f / LOGIC_TAKT_PERIOD;  // world units per millisecond
                 CMatrixEffect::CreateDust(NULL, *(D3DXVECTOR2 *)&GetGeoCenter(), spd, 500);
                 m_ChassisData.u1.s2.m_DustCount -= 1.0f;
             }
@@ -1122,7 +1163,9 @@ void CMatrixRobot::BeforeDraw(void) {
     // RNeed(MR_Matrix|MR_Graph|MR_GraphSort|MR_ShadowStencil|MR_ShadowProj);
     DWORD sh = (g_Config.m_ShowProjShadows ? (MR_ShadowProjGeom | MR_ShadowProjTex) : 0) |
                (g_Config.m_ShowStencilShadows ? MR_ShadowStencil : 0);
-    RNeed(MR_Matrix | MR_Graph | sh);
+    // Same cutoff as the caster list. Keep dirty shadow bits for the next visible frame.
+    const bool shadows=IsInterfaceDraw() || m_CamDistSq < DRAW_SHADOWS_DISTANCE_SQ;
+    RNeed(MR_Matrix | MR_Graph | (shadows ? sh : 0));
 
     if (m_ShowHitpointTime > 0 && m_HitPoint > 0 && m_CurrState != ROBOT_DIP) {
         D3DXVECTOR3 pos(*(D3DXVECTOR3 *)&m_Core->m_Matrix._41);
@@ -1139,13 +1182,13 @@ void CMatrixRobot::BeforeDraw(void) {
     if (g_Config.m_ShowStencilShadows && !IsInterfaceDraw()) {
         for (int i = 0; i < m_UnitCnt; i++) {
             m_Unit[i].m_Graph->BeforeDraw();
-            if (m_CurrState != ROBOT_DIP && m_Unit[i].u1.s1.m_ShadowStencil)
+            if (shadows && m_CurrState != ROBOT_DIP && m_Unit[i].u1.s1.m_ShadowStencil)
                 m_Unit[i].u1.s1.m_ShadowStencil->BeforeRender();
         }
-        if (m_CurrState != ROBOT_DIP && m_DecorShadow)
+        if (shadows && m_CurrState != ROBOT_DIP && m_DecorShadow)
             m_DecorShadow->BeforeRender();
     }
-    if (m_CurrState != ROBOT_DIP && m_ShadowProj && g_Config.m_ShowProjShadows)
+    if (m_CurrState != ROBOT_DIP && m_ShadowProj && g_Config.m_ShowProjShadows && shadows)
         m_ShadowProj->BeforeRender();
 
     if (m_Unit[0].u1.s1.m_Kind == RUK_CHASSIS_ANTIGRAVITY) {
@@ -1224,6 +1267,9 @@ void CMatrixRobot::Draw(void) {
     else {
         for (int i = 0; i < m_UnitCnt; i++) {
             ASSERT(m_Unit[i].m_Graph);
+            if (!IsInterfaceDraw() && (i!=0 || !sides) &&
+                DrawRobotModule(m_Unit[i].m_Graph,m_Unit[i].m_Matrix,m_Core->m_TerainColor,coltex,
+                                m_Unit[i].u1.s1.m_Invert!=0)) continue;
             g_D3DD->SetRenderState(D3DRS_TEXTUREFACTOR, m_Core->m_TerainColor);
 
             ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &(m_Unit[i].m_Matrix)));
@@ -1243,6 +1289,7 @@ void CMatrixRobot::Draw(void) {
             m_DecorHead->Draw(coltex);
         }
         for (int i = 0; i < m_UnitCnt; i++) {
+            if (!m_Unit[i].m_Graph->HasLights()) continue;
             if (IsInterfaceDraw()) {
                 m_Unit[i].m_Graph->DrawLights(true, m_Unit[i].m_Matrix, &g_MatrixMap->m_Camera.GetDrawNowIView());
             }

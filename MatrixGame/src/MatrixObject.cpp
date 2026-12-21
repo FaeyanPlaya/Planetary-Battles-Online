@@ -104,6 +104,25 @@ CMatrixMapObject::~CMatrixMapObject() {
     }
 }
 
+// Lobby battles keep destructible props and their effects, but only Terron is a victory objective.
+// The initial roster stays fixed even when players leave or surrender.
+static bool UsesCampaignObjectives() {
+    return g_InitialHumanSides == 0;
+}
+
+static void BreakSpecialObject(DWORD &state) {
+    if (!FLAG(state, OBJECT_STATE_SPECIAL)) return;
+    RESETFLAG(state, OBJECT_STATE_SPECIAL);
+    if (!UsesCampaignObjectives()) return;
+
+    auto *side = g_MatrixMap->GetCampaignSide();
+    side->IncStatValue(STAT_BUILDING_KILL);
+    if (--g_MatrixMap->m_BeforeWinCount <= 0) {
+        SETFLAG(g_MatrixMap->m_Flags, MMFLAG_SPECIAL_BROKEN);
+        side->SetStatus(SS_JUST_WIN);
+    }
+}
+
 bool CMatrixMapObject::Damage(
     EWeapon weap,
     const D3DXVECTOR3 &,
@@ -209,15 +228,7 @@ bool CMatrixMapObject::Damage(
         }
 
         if (m_BreakHitPoint <= 0) {
-            if (FLAG(m_ObjectState, OBJECT_STATE_SPECIAL)) {
-                RESETFLAG(m_ObjectState, OBJECT_STATE_SPECIAL);
-                --g_MatrixMap->m_BeforeWinCount;
-                g_MatrixMap->GetCampaignSide()->IncStatValue(STAT_BUILDING_KILL);
-                if (g_MatrixMap->m_BeforeWinCount <= 0) {
-                    SETFLAG(g_MatrixMap->m_Flags, MMFLAG_SPECIAL_BROKEN);
-                    g_MatrixMap->GetCampaignSide()->SetStatus(SS_JUST_WIN);
-                }
-            }
+            BreakSpecialObject(m_ObjectState);
 
             g_MatrixMap->RemoveEffectSpawnerByObject(this);
 
@@ -251,15 +262,7 @@ bool CMatrixMapObject::Damage(
         }
 
         if (m_BreakHitPoint <= 0) {
-            if (FLAG(m_ObjectState, OBJECT_STATE_SPECIAL)) {
-                RESETFLAG(m_ObjectState, OBJECT_STATE_SPECIAL);
-                --g_MatrixMap->m_BeforeWinCount;
-                g_MatrixMap->GetCampaignSide()->IncStatValue(STAT_BUILDING_KILL);
-                if (g_MatrixMap->m_BeforeWinCount <= 0) {
-                    SETFLAG(g_MatrixMap->m_Flags, MMFLAG_SPECIAL_BROKEN);
-                    g_MatrixMap->GetCampaignSide()->SetStatus(SS_JUST_WIN);
-                }
-            }
+            BreakSpecialObject(m_ObjectState);
 
             if (m_PB != NULL) {
                 HDelete(CMatrixProgressBar, m_PB, g_MatrixHeap);
@@ -777,7 +780,7 @@ void CMatrixMapObject::BeforeDraw(void) {
     RNeed(MR_Matrix | MR_Graph | MR_MiniMap | sh);
 
     m_Graph->BeforeDraw();
-    if (m_ShadowStencil && g_Config.m_ShowStencilShadows)
+    if (m_ShadowStencil && g_Config.m_ShowStencilShadows && m_CamDistSq<DRAW_SHADOWS_DISTANCE_SQ)
         m_ShadowStencil->BeforeRender();
     if (m_ShadowProj && g_Config.m_ShowProjShadows)
         m_ShadowProj->BeforeRender();
@@ -973,8 +976,6 @@ void CMatrixMapObject::Init(int ids) {
 
     if (temp[0] == '+') {
         temp.erase(0, 1);
-        ++g_MatrixMap->m_BeforeWinCount;
-
         SETFLAG(m_ObjectState, OBJECT_STATE_SPECIAL);
     }
 
@@ -1040,6 +1041,8 @@ void CMatrixMapObject::Init(int ids) {
         m_SpawnRobotCore = NULL;
         AddLT();
     }
+    if (IsSpecial() && (UsesCampaignObjectives() || m_BehFlag == BEHF_TERRON))
+        ++g_MatrixMap->m_BeforeWinCount;
 }
 
 std::optional<BattleSnapshot::MapPropState> CMatrixMapObject::CaptureSnapshotState() const {

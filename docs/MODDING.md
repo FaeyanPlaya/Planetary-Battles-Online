@@ -2,7 +2,7 @@
 
 [Русская версия](MODDING.ru.md)
 
-Mods live in the `mods` folder beside `MatrixGame.exe`, one folder per mod. The game reads them as it starts: no rebuild of the game is needed for a mod that has only data, and a mod with code is a DLL built against this engine.
+Mods live in the `mods` folder beside `MatrixGame.exe`, one folder per mod. The game reads them as it starts: no rebuild of the game is needed for a mod that has only data, and a mod with code is a DLL built against this engine. The design and the reasons behind it are in `games/space-rangers-hd/MODS-DESIGN.md` of the project.
 
 ## A mod's folder
 
@@ -23,7 +23,7 @@ UTF-8 (or UTF-16 with a BOM). One `Name=value` a line; `#` and `//` start a comm
 
 | Line | Meaning |
 | --- | --- |
-| `Name=`, `NameEn=` | The mod's name in Russian and English (English falls back to Russian). |
+| `Name=`, `NameEn=` | The mod's name in Russian and English (either falls back to the other; so do its other texts). |
 | `Description=`, `DescriptionEn=` | Its description; several lines join, one paragraph each. Shown in the mod's "i" window. |
 | `Author=` | Who made it. |
 | `Kind=battle` or `Kind=personal` | A battle mod changes the battle; a personal mod changes only what one person sees and how they play (see below). |
@@ -32,7 +32,7 @@ UTF-8 (or UTF-16 with a BOM). One `Name=value` a line; `#` and `//` start a comm
 | `Dependence=a, b` | Mods it needs: the lobby asks to turn them on. |
 | `Conflict=a, b` | Mods it cannot run with: a battle with both does not start. |
 | `Key.<Id>=<key>\|<Russian>\|<English>\|<group>` | A key of the mod on the settings' keys page, as `KEY_F2`; English and the group may be left out. The person's choice is kept in `CFG\keys.txt` as `<mod>.<Id>`. |
-| `Setting.<Id>=<values, comma-separated>\|<default>\|<Russian>\|<English>` | A choice on the settings' mods page; kept in `CFG\mods.txt` as `<mod>.<Id>`. |
+| `Setting.<Id>=<values, comma-separated>\|<default>\|<Russian>\|<English>[\|cycle or range]` | A choice on the settings' mods page; kept in `CFG\mods.txt` as `<mod>.<Id>`. The last part says how "<" and ">" go through the values: `cycle` round and round (a few choices), `range` from the first to the last and no further; without it, `range` when every value is a number, else `cycle`. |
 | `ShaderValue=a, b` | Numbers the mod gives shader packs: its code sets one with `ShaderPacks::set_mod_value("a", 0.5f)` (usually 0 to 1), a pack reads it as `MOD_A` (docs/SHADERS.md). Our Шутер gives `Shooter`: how far the view has gone into the robot or turret. |
 | `Switches=` | Our own mods' switches in the engine (below); not for a new mod. |
 
@@ -61,7 +61,7 @@ A personal mod's `data.txt` is not read. Only the values the game reads for a ba
   }
   ```
 
-- `mods\sky\data.txt` (Помощь с небес) replaces the reinforcements' templates (`FlyerOrders { GiveBot { ReplaceBlocks=1 ... } }`). It also sets what a call brings, `CallPoints=150` (the game's is 100). Its self-repairing robots wear `SelfRepairHead=%MOD%\reparator.vo` with the game's texture `SelfRepairHeadTexture=`.
+- `mods\sky\data.txt` (Помощь с небес) replaces the reinforcements' templates (`FlyerOrders { GiveBot { ReplaceBlocks=1 ... } }`). It also sets what a call brings, `CallPoints=150` (the game's is 100). Its self-repairing robots wear `SelfRepairHead=%MOD%\reparator.vo` with its own texture `SelfRepairHeadTexture=%MOD%\reparator` (`reparator.png`, the same for every side; a mod's `*.png` files are copied beside its `mod.txt`).
 
 ## A mod with code: the DLL
 

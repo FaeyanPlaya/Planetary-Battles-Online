@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "MatrixMap.hpp"
+#include "SimProfile.hpp"
 #include "MatrixObject.hpp"
 #include "MatrixObjectRobot.hpp"
 #include "MatrixFlyer.hpp"
@@ -382,6 +383,7 @@ CMatrixMap::EScanResult CMatrixMap::ScanLandscapeGroup(void *d, int gx, int gy, 
 CMatrixMapStatic *CMatrixMap::Trace(D3DXVECTOR3 *result, const D3DXVECTOR3 &start, const D3DXVECTOR3 &end, DWORD mask,
                                     CMatrixMapStatic *skip) {
     DTRACE();
+    SimProfile::Scope profile(SimProfile::Trace);
 
     ++m_IntersectFlagTracer;
 

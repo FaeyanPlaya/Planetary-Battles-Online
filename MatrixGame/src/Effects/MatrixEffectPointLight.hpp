@@ -124,8 +124,14 @@ class CMatrixEffectPointLight : public CMatrixEffect {
     int m_NumTris;
 
     D3DXVECTOR2 m_RealDisp;
+    float m_LandMinZ, m_LandMaxZ;
 
-    SPL_VBIB *m_DX;
+    mutable SPL_VBIB *m_DX;
+    std::vector<BYTE> m_Vertices;
+    std::vector<WORD> m_Indices;
+    mutable bool m_VerticesDirty=false, m_IndicesDirty=false;
+    void stage_geometry(const void *vertices,size_t bytes,const WORD *indices,int count);
+    bool upload_geometry() const;
 
     CTextureManaged *m_Tex;
 
@@ -143,7 +149,7 @@ class CMatrixEffectPointLight : public CMatrixEffect {
 
     void UpdateData(void);
     void RemoveColorData(void);
-    void AddColorData(void);
+    void AddColorData(bool replace=false);
 
     void Clear(void);
 
@@ -154,6 +160,11 @@ public:
 
     static void StaticInit(void) { SPL_VBIB::StaticInit(); }
     static void ClearAll(void) { SPL_VBIB::ReleaseFree(); }
+
+    void SetPosAndRadius(const D3DXVECTOR3 &pos, float r, DWORD color) {
+        m_Color=color;
+        SetPosAndRadius(pos,r);
+    }
 
     void SetPosAndRadius(const D3DXVECTOR3 &pos, float r) {
         ASSERT(r > 0);
@@ -168,12 +179,18 @@ public:
     }
 
     void SetColor(DWORD c) {
+        if (c==m_Color) return;
         if (m_Bill) {
             m_Bill->SetColor(c);
         }
-        RemoveColorData();
+        const bool changed=((m_Color^c)&0xffffff)!=0;
         m_Color = c;
-        AddColorData();
+        if (changed) AddColorData(true);
+    }
+
+    void SetRadius(float r,DWORD color) {
+        m_Color=color;
+        SetRadius(r);
     }
 
     void SetRadius(float r) {

@@ -62,4 +62,36 @@ std::vector<std::pair<std::string, std::string>> conflicting(const std::vector<M
     return pairs;
 }
 
+std::vector<std::string> toggle_all_battle(const std::vector<Mod> &mods, bool any_on,
+                                           const std::vector<std::string> &personal) {
+    return any_on ? std::vector<std::string>{} : compatible_battle(mods, personal);
+}
+
+// Prefer defaults, then catalogue order. Accept each dependency group as a whole.
+std::vector<std::string> compatible_battle(const std::vector<Mod> &mods, const std::vector<std::string> &personal) {
+    std::vector<std::string> result;
+    for (bool preferred : {true, false}) {
+        for (const auto &mod : mods) {
+            if (mod.kind != Kind::Battle || mod.default_on != preferred ||
+                std::ranges::find(result, mod.id) != result.end()) continue;
+            auto group = needs(mods, result, mod.id);
+            group.push_back(mod.id);
+            auto on = personal;
+            on.insert(on.end(), result.begin(), result.end());
+            on.insert(on.end(), group.begin(), group.end());
+            const auto valid = [&](const std::string &id) {
+                const auto *item = found(mods, id);
+                return item && item->problem == Problem::None &&
+                       std::ranges::all_of(item->depends, [&](const auto &dep) {
+                           return std::ranges::find(on, dep) != on.end();
+                       }) && (item->kind == Kind::Battle || std::ranges::find(personal, id) != personal.end());
+            };
+            if (!std::ranges::all_of(group, valid) || !conflicting(mods, on).empty()) continue;
+            for (const auto &id : group)
+                if (found(mods, id)->kind == Kind::Battle) result.push_back(id);
+        }
+    }
+    return result;
+}
+
 }  // namespace Mods

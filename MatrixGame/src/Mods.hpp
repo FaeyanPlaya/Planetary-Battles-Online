@@ -46,7 +46,6 @@ struct Switches {
     bool point_blank_sight = false;  // PointBlankSight: units can acquire enemies inside their close contact area
     bool indirect_mortar = false;    // IndirectMortar: a designated target can be attacked over cover with mortars
     bool parallel_repair = false;    // ParallelRepair: a robot's repair beam can work while its weapons fire
-    bool smart_routes = false;    // SmartRoutes: distance-aware navigation and local shortcuts
     bool group_positions = false; // GroupPositions: approach arcs and compact capture escorts
     bool path_recovery = false;      // PathRecovery: route from cells without a navigation zone
     bool friendly_yield = false;     // FriendlyYield: friendly robots give way immediately and resume their orders
@@ -87,8 +86,6 @@ struct Switches {
     bool camera_shift = false;       // CameraShift: the camera moves over the map twice as fast while Shift is held
     bool chassis_motion = false;     // ChassisMotion: wheels and tracks drawn as each side moves (back, turning)
     bool hide_interface = false;     // HideInterface: its key (F1) hides the battle's interface (InterfaceHide)
-    // Personal: Дальняя прорисовка
-    bool far_view = false;  // FarView: the view, effects and shadows reach farther (far_view_scale)
     // Personal: Вид от первого лица
     bool first_person = false;  // FirstPerson: the wheel all the way in, in a robot or turret, looks from it
     // Personal: Небо высокого разрешения
@@ -99,11 +96,7 @@ const Switches &switches();
 void set_switches(const Switches &switches);  // tests; apply sets them for a battle
 // Tests: the mods on (on), as apply and set_personal set them.
 void set_on(const std::vector<std::string> &battle, const std::vector<std::string> &personal);
-// This person's own mods, also during a battle (the battle's switches stay), and how far the far view reaches in
-// times the original (1.5 to 3).
-void set_personal(const std::vector<std::string> &personal, float far_view_scale);
-// How far the view reaches in times the original: 1 without the far view.
-float view_scale();
+void set_personal(const std::vector<std::string> &personal);
 
 enum class Kind { Battle, Personal };
 
@@ -212,6 +205,10 @@ bool apply(const std::vector<std::string> &battle, const std::vector<std::string
 // Whether a mod is on now: one of the battle's (apply) or of this person's (apply, set_personal).
 bool on(std::string_view id);
 
+// The host's all-on selection, including dependencies and respecting active personal mods.
+std::vector<std::string> toggle_all_battle(const std::vector<Mod> &mods, bool any_on,
+                                           const std::vector<std::string> &personal);
+std::vector<std::string> compatible_battle(const std::vector<Mod> &mods, const std::vector<std::string> &personal);
 // The ids on after switching `id` (of these mods): off, it goes with every mod that depends on it; on, it comes with
 // what it depends on (those of `mods`; what conflicts stays: conflicting). Order kept, new at the end.
 std::vector<std::string> toggled(const std::vector<Mod> &mods, std::vector<std::string> on, const std::string &id);

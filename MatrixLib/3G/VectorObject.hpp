@@ -332,6 +332,19 @@ class CVectorObject : public CCacheData {
 
 public:
     friend class CVOShadowStencil;
+    // Render-only override for one static model. The source uses absolute vertex indices.
+    inline static const CVectorObject *lod_model = nullptr;
+    inline static SBigIBSource *lod_indices = nullptr;
+    static void register_lod(SBigIBSource &src) {
+        m_IB->AddSource(&src);
+        m_IB->BeforeDraw();
+    }
+    static void unregister_lod(SBigIBSource &src) {
+        if (m_IB->DelSource(&src)) {
+            CBigIB::DestroyBigIB(m_IB);
+            m_IB = nullptr;
+        } else m_IB->BeforeDraw();
+    }
 
     SVOGeometrySimple *GetGS(void) { return m_GeometrySimple; }
 
@@ -376,6 +389,7 @@ public:
         m_Geometry.m_Idxs.MarkNoNeed(m_IB);
     }
 
+    const SVOGeometry &RenderGeometry() const { return m_Geometry; }
     int GetFramesCnt(void) const { return m_Geometry.m_FramesCnt; }
     const SVOKadr *GetFrame(int no) const { return m_Geometry.m_Frames + no; }
 
@@ -510,6 +524,7 @@ public:
     void Clear(void);
 
     CVectorObject *VO(void) { return m_VO; }
+    bool HasLights() const { return m_LightsCnt > 0; }
     const SSkin *GetSkin(void) const { return m_Skin; }
     void SetSkin(const SSkin *s) { m_Skin = s; }
 

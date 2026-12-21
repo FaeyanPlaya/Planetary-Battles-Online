@@ -7,6 +7,7 @@
 #include "BattleChoice.hpp"
 #include "random.hpp"
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,6 +18,8 @@ namespace Base { class CBlockPar; }
 // the contracts of Display::resolve and RandomConfiguration::resolve; other keys fall back
 // individually to their defaults.
 namespace StandaloneSettings {
+
+inline constexpr std::array fps_limits{0, 30, 60, 75, 90, 100, 120, 144, 165, 180, 200, 240, 280, 300, 360, 480, 540};
 
 enum class Skybox { Off, Low, High };
 using Theme = UiTheme::Choice;  // Theme=System|Light|Dark: this project's windows
@@ -41,6 +44,13 @@ struct Values {
     Skybox skybox = Skybox::High;
     bool robot_shadows = true;
     bool show_pilot_names = true;
+    bool render_stats = false;
+    bool static_batch = true;
+    bool scene_threads = true;
+    bool instancing = true;
+    bool occlusion = true;
+    bool vsync = false;
+    int max_fps = 0;  // 0 disables frame pacing.
     bool show_fps = false;  // ShowFps=: the frame rate under the battle's Menu button
     DamageAttribution delayed_damage = DamageAttribution::Corrected;
     std::wstring map;  // Remembered battle map, Matrix\Map\<name>.cmap; empty selects Config/Map.
@@ -53,7 +63,11 @@ struct Values {
     std::optional<std::vector<std::string>> mods;
     // This person's own mods (PersonalMods=, the same forms): what they see and how they control, in every battle.
     std::optional<std::vector<std::string>> personal_mods;
-    int far_view_scale = 200;  // FarViewScale=: how far the far view reaches, percent of the original's (150-300)
+    int far_view_scale = 100;
+    int shadow_distance = 0, effect_distance = 0;
+    bool trim_hidden = true;
+    int model_detail = 1; // 0 original, 1 high, 2 medium, 3 low
+    float view_scale() const { return float(far_view_scale) / 100.f; }
     int saved_designs = 20;    // SavedDesigns=: how many robot designs built are kept between battles (1-50)
     Theme theme = Theme::System;
     LanguageChoice language = LanguageChoice::System;

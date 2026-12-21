@@ -1,5 +1,6 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "SettingsWindow.hpp"
+#include "Commands.hpp"
 #include "GameLanguage.hpp"
 #include "SettingsModel.hpp"
 #include "StandaloneRuntime.hpp"
@@ -279,7 +280,7 @@ std::vector<SettingsModel::Resolution> adapter_modes() {
 // or unable to load; NewSky also without PBNewSky in the game (looked for each time the window opens).
 std::vector<std::string> unavailable() {
     std::vector<std::string> result;
-    for (const char *id : {"farview", "interface", "firstperson", "newsky"}) {
+    for (const char *id : {"interface", "firstperson", "newsky"}) {
         const Mods::Mod *mod = Mods::find(Mods::installed(), id);
         if (!mod || mod->problem != Mods::Problem::None) result.push_back(id);
     }
@@ -708,14 +709,20 @@ bool active() {
 
 void open() {
     if (!available() || !g_MatrixMap) return;
-    SettingsModel::lock_battle_rules(StandaloneSettings::battle_rules_locked());
+    const bool shared = Commands::deferred();
+    SettingsModel::lock_battle_rules(StandaloneSettings::battle_rules_locked(), shared);
     auto values = StandaloneSettings::current();
-    values.display.mode = Display::current_mode();  // Alt+Enter changes are shown and saved by Apply.
-    values.display.fullscreen = Display::fullscreen_mode();
-    // A rejected or unavailable size keeps the one in use, so the window shows that size.
+    // Keep the next battle's choices when reopening settings during a shared match.
     const auto size = Display::current_size();
-    values.display.width = size.width;
-    values.display.height = size.height;
+    if (!shared) {
+        values.display.mode = Display::current_mode();
+        values.display.fullscreen = Display::fullscreen_mode();
+        values.display.width = size.width;
+        values.display.height = size.height;
+    } else if (!values.display.width || !values.display.height) {
+        values.display.width = size.width;
+        values.display.height = size.height;
+    }
     make_model(values);
     resume();
 }
@@ -802,6 +809,11 @@ bool keyboard(uint8_t vk, bool down) {
             close(true);
             return true;
         case VK_ESCAPE:
+            if (model->graphics_page()) {
+                model->close_graphics();
+                update = true;
+                break;
+            }
             if (model->mods_page()) {  // back to the main page
                 model->close_mods();
                 update = true;
@@ -1014,7 +1026,7 @@ void startup_rebuild() {
 
 void open_startup(StandaloneSettings::Values &values) {
     if (!available() || g_MatrixMap) return;
-    SettingsModel::lock_battle_rules(false);
+    SettingsModel::lock_battle_rules(false, false);
     auto shown = values;
     shown.display.mode = Display::current_mode();
     shown.display.fullscreen = Display::fullscreen_mode();
@@ -1048,6 +1060,7 @@ void startup_close(bool apply) {
         }
         Display::request(values.display.mode, values.display.fullscreen);
         Display::request_size(values.display.width, values.display.height);
+        Display::request_vsync(values.vsync);
         *startup_values = std::move(values);
         lgr.notice("Settings saved to CFG/standalone.txt from the startup menu");
     }
@@ -1089,6 +1102,11 @@ bool startup_keyboard(uint8_t vk, bool down) {
             startup_close(true);
             return true;
         case VK_ESCAPE:
+            if (model->graphics_page()) {
+                model->close_graphics();
+                update = true;
+                break;
+            }
             if (model->mods_page()) {
                 model->close_mods();
                 update = true;

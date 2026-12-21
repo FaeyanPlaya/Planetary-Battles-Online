@@ -25,9 +25,8 @@ void apply_immediate(const Values &values) {
     SoundBridge::master_volume(static_cast<float>(values.sound_volume) / 100.0f);
     SoundBridge::music_volume(static_cast<float>(values.music_volume) / 100.0f);
     // This person's own mods: drawing and input only, so at once, in a battle too.
-    Mods::set_personal(values.personal_mods ? *values.personal_mods : Mods::default_personal(Mods::installed()),
-                       static_cast<float>(values.far_view_scale) / 100.0f);
-    SetViewScale(Mods::view_scale());
+    Mods::set_personal(values.personal_mods ? *values.personal_mods : Mods::default_personal(Mods::installed()));
+    SetViewScale(values.view_scale());
     CHistory::m_Kept = values.saved_designs;
     if (battle_rules_locked())
         return;
@@ -45,6 +44,8 @@ BattleRules::Rules battle_rules(const Values &values) {
 }
 
 void apply_startup(const Values &values, SRobotsSettings &settings) {
+    // The standalone preference overrides the host default.
+    settings.m_VSync = values.vsync;
     settings.m_ShowStencilShadows = values.stencil_shadows;
     settings.m_ShowProjShadows = values.projected_shadows;
     settings.m_SkyBox = static_cast<byte>(values.skybox);
@@ -62,9 +63,11 @@ void initialize_runtime(const Values &values) {
 void apply_runtime(const Values &values) {
     apply_immediate(values);
     UiTheme::choose(values.theme);
-    if (Display::enabled()) {
+    // A synchronous display reset can stall every participant in a shared battle.
+    if (Display::enabled() && !Commands::deferred()) {
         Display::request(values.display.mode, values.display.fullscreen);
         Display::request_size(values.display.width, values.display.height);
+        Display::request_vsync(values.vsync);
     }
     saved = values;
 }
@@ -74,7 +77,8 @@ const Values &current() { return saved; }
 bool restart_pending(const Values &values) {
     return values.random != started.random || values.skybox != started.skybox ||
            values.robot_shadows != started.robot_shadows ||
-           (battle_rules_locked() && values.delayed_damage != started.delayed_damage);
+           (battle_rules_locked() && values.delayed_damage != started.delayed_damage) ||
+           (Commands::deferred() && (values.vsync != started.vsync || values.display != started.display));
 }
 
 bool battle_rules_locked() { return Commands::deferred() || BattleRules::prescribed().has_value(); }

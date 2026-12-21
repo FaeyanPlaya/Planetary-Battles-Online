@@ -26,8 +26,9 @@ constexpr std::array keys{L"RandomGenerator", L"ResolutionWidth", L"ResolutionHe
                           L"Skybox",          L"RobotShadows",    L"CameraSpeed",      L"DelayedDamage",
                           L"Map",             L"GroupCounts",      L"BattleBonus",      L"PlaceContainment",
                           L"ZeroXTrace",      L"MusicVolume",      L"Mods",             L"PersonalMods",
-                          L"FarViewScale",    L"SavedDesigns",     L"Theme",            L"Language",
-                          L"ShowFps",         L"ShowPilotNames"};
+                          L"DrawDistance",    L"SavedDesigns",     L"Theme",            L"Language",
+                          L"ShowFps",         L"ShowPilotNames",
+                          L"RenderStats", L"StaticBatch", L"Instancing", L"Occlusion", L"MaxFps", L"VSync", L"ShadowDistance", L"EffectDistance", L"TrimHidden", L"ModelDetail", L"SceneThreads"};
 
 std::optional<std::wstring> single(const Base::CBlockPar &options, const wchar_t *key) {
     if (options.ParCount(key) != 1) return std::nullopt;
@@ -155,7 +156,14 @@ std::wstring value_text(const Values &values, std::wstring_view key) {
     if (key == L"Theme") return utils::to_wstring(name(values.theme));
     if (key == L"Language") return utils::to_wstring(name(values.language));
     if (key == L"RobotShadows") return on_off(values.robot_shadows);
+    if (key == L"VSync") return on_off(values.vsync);
+    if (key == L"MaxFps") return values.max_fps ? std::to_wstring(values.max_fps) : L"Off";
     if (key == L"ShowFps") return on_off(values.show_fps);
+    if (key == L"RenderStats") return on_off(values.render_stats);
+    if (key == L"SceneThreads") return on_off(values.scene_threads);
+    if (key == L"StaticBatch") return on_off(values.static_batch);
+    if (key == L"Instancing") return on_off(values.instancing);
+    if (key == L"Occlusion") return on_off(values.occlusion);
     if (key == L"ShowPilotNames") return on_off(values.show_pilot_names);
     if (key == L"CameraSpeed") return std::to_wstring(values.camera_speed);
     if (key == L"DelayedDamage") return utils::to_wstring(name(values.delayed_damage));
@@ -171,7 +179,11 @@ std::wstring value_text(const Values &values, std::wstring_view key) {
     if (key == L"PlaceContainment") return utils::to_wstring(name(values.place_containment));
     if (key == L"ZeroXTrace") return utils::to_wstring(name(values.zero_x_trace));
     if (key == L"MusicVolume") return std::to_wstring(values.music_volume);
-    if (key == L"FarViewScale") return std::to_wstring(values.far_view_scale);
+    if (key == L"ModelDetail") return std::to_wstring(values.model_detail);
+    if (key == L"TrimHidden") return on_off(values.trim_hidden);
+    if (key == L"ShadowDistance") return std::to_wstring(values.shadow_distance);
+    if (key == L"EffectDistance") return std::to_wstring(values.effect_distance);
+    if (key == L"DrawDistance") return std::to_wstring(values.far_view_scale);
     if (key == L"SavedDesigns") return std::to_wstring(values.saved_designs);
     if (key == L"Mods" || key == L"PersonalMods") {
         const auto &mods = key == L"Mods" ? values.mods : values.personal_mods;
@@ -353,7 +365,19 @@ Selection resolve(const Base::CBlockPar &options) {
     read(options, L"Theme", values.theme, theme, selection);
     read(options, L"Language", values.language, language, selection);
     read(options, L"RobotShadows", values.robot_shadows, boolean, selection);
+    read(options, L"VSync", values.vsync, boolean, selection);
+    read(options, L"MaxFps", values.max_fps, [](const std::wstring &value) -> std::optional<int> {
+        if (value == L"off") return 0;
+        auto fps = percent(value, 0, 540);
+        if (fps && std::ranges::find(fps_limits, *fps) != fps_limits.end()) return fps;
+        return std::nullopt;
+    }, selection);
     read(options, L"ShowFps", values.show_fps, boolean, selection);
+    read(options, L"RenderStats", values.render_stats, boolean, selection);
+    read(options, L"SceneThreads", values.scene_threads, boolean, selection);
+    read(options, L"StaticBatch", values.static_batch, boolean, selection);
+    read(options, L"Instancing", values.instancing, boolean, selection);
+    read(options, L"Occlusion", values.occlusion, boolean, selection);
     read(options, L"ShowPilotNames", values.show_pilot_names, boolean, selection);
     read(options, L"DelayedDamage", values.delayed_damage, delayed_damage, selection);
     if (options.ParCount(L"Map")) {
@@ -368,8 +392,22 @@ Selection resolve(const Base::CBlockPar &options) {
          [](const std::wstring &value) { return percent(value, 0, 100); }, selection);
     read(options, L"Mods", values.mods, [](const auto &value) { return mod_list(value, true); }, selection);
     read(options, L"PersonalMods", values.personal_mods, [](const auto &value) { return mod_list(value, false); }, selection);
-    read(options, L"FarViewScale", values.far_view_scale,
-         [](const std::wstring &value) { return percent(value, 150, 300); }, selection);
+    const bool legacy = values.personal_mods && std::erase(*values.personal_mods, "farview");
+    if (legacy && !options.ParCount(L"DrawDistance")) {
+        values.far_view_scale = 200;
+        read(options, L"FarViewScale", values.far_view_scale,
+             [](const auto &v) { return percent(v, 150, 300); }, selection);
+    }
+    read(options, L"DrawDistance", values.far_view_scale,
+         [](const auto &v) { return percent(v, 100, 300); }, selection);
+    auto range = [](const auto &v) -> std::optional<int> {
+        auto n = percent(v, 0, 100);
+        return n && *n % 25 == 0 ? n : std::nullopt;
+    };
+    read(options, L"ShadowDistance", values.shadow_distance, range, selection);
+    read(options, L"EffectDistance", values.effect_distance, range, selection);
+    read(options, L"ModelDetail", values.model_detail, [](const auto &v) { return percent(v, 0, 3); }, selection);
+    read(options, L"TrimHidden", values.trim_hidden, boolean, selection);
     read(options, L"SavedDesigns", values.saved_designs,
          [](const std::wstring &value) { return percent(value, 1, 50); }, selection);
     return selection;
@@ -408,6 +446,11 @@ std::wstring update_text(const std::wstring &text, const Values &values) {
     for (const auto &option : scanner.options) {
         const std::wstring key = utils::trim(text.substr(option.begin, option.equals - option.begin));
         const auto found = std::ranges::find(keys, key);
+        if (key == L"FarViewScale") {
+            copy_to(option.begin);
+            copied = option.end;
+            continue;
+        }
         if (found == keys.end()) continue;
         const auto index = static_cast<size_t>(std::distance(keys.begin(), found));
         if (written[index]) {

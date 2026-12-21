@@ -67,6 +67,7 @@ class CMatrixShadowProj;
 #define GRPFLAG_HASBASE SETBIT(3)
 
 struct SBottomGeometry {
+    int farBase, farCount;
     int idxbase;  // index base
     int tricnt;   // primitives count
     int vertcnt;  // verts count
@@ -223,7 +224,7 @@ public:
     /**
      * @brief Draws the bottom layer terrain.
      */
-    void Draw(void);
+    void Draw(int *lastTexture=nullptr);
     // void DrawZ(void);
 
     void DX_Free(void) {

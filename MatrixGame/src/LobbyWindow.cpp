@@ -210,6 +210,8 @@ LobbyModel::MapSort load_sort() {
     std::ifstream in{std::filesystem::path(sort_file)};
     std::string word;
     in >> word;
+    if (word == "people-desc") return LobbyModel::MapSort::PeopleDesc;
+    if (word == "name-desc") return LobbyModel::MapSort::NameDesc;
     return word == "people" ? LobbyModel::MapSort::People : LobbyModel::MapSort::Name;
 }
 LobbyModel::MapSort map_sort = LobbyModel::MapSort::Name;  // read when the lobby opens (the EXE's folder)
@@ -891,10 +893,11 @@ void page_to_selected(State &s) {
 }
 
 void set_sort(State &s, LobbyModel::MapSort sort) {
-    if (sort == map_sort) return;
-    map_sort = sort;
+    map_sort = LobbyModel::next_sort(map_sort, sort);
     std::ofstream out{std::filesystem::path(sort_file), std::ios::trunc};
-    out << (sort == LobbyModel::MapSort::People ? "people" : "name") << '\n';
+    out << (map_sort == LobbyModel::MapSort::PeopleDesc ? "people-desc" :
+            map_sort == LobbyModel::MapSort::NameDesc ? "name-desc" :
+            map_sort == LobbyModel::MapSort::People ? "people" : "name") << '\n';
     page_to_selected(s);
     s.dirty = true;
 }
@@ -918,8 +921,7 @@ void set_mods(State &s, const std::vector<std::string> &ids) {
 }
 
 // The host switches a battle mod (the row's place among the installed battle mods). Off, what needs it goes too;
-// on, when it needs mods that are off, the host is asked to switch them on with it (no: it stays off). Mods that
-// conflict may be on together: the lobby then names them and does not start (Screen::conflicts).
+// on, check the whole dependency group before asking the host to enable it.
 void toggle_mod(State &s, int row) {
     std::vector<std::string> ids;
     for (const auto &r : s.host.state().mods) ids.push_back(r.id);
@@ -928,12 +930,33 @@ void toggle_mod(State &s, int row) {
     for (const Mods::Mod &m : Mods::installed())
         if (m.kind == Mods::Kind::Battle && index++ == row) mod = &m;
     if (!mod) return;
-    const auto needed = Mods::needs(Mods::installed(), ids, mod->id);
-    if (std::find(ids.begin(), ids.end(), mod->id) != ids.end() || needed.empty()) {
-        set_mods(s, Mods::toggled(Mods::installed(), ids, mod->id));
+    const auto &catalogue = Mods::installed();
+    const auto proposed = Mods::toggled(catalogue, ids, mod->id);
+    if (std::find(ids.begin(), ids.end(), mod->id) != ids.end()) {
+        set_mods(s, proposed);
         return;
     }
     const bool ru = s.language == Language::Russian;
+    auto combined = proposed;
+    for (const auto &ref : own_personal(s.values)) combined.push_back(ref.id);
+    const auto conflicts = Mods::conflicting(catalogue, combined);
+    if (!conflicts.empty()) {
+        const auto &[a, b] = conflicts.front();
+        auto info = ModInfo::of(*mod, catalogue, s.language);
+        const auto name = [&](const std::string &id) {
+            const auto *item = Mods::find(catalogue, id);
+            return item ? (ru ? item->name : item->name_en) : utils::to_wstring(id);
+        };
+        info.problem = name(a) + (ru ? L" и " : L" and ") + name(b) +
+                       (ru ? L" нельзя включить вместе." : L" cannot be enabled together.");
+        ModInfoWindow::show(info, s.language, LobbyModel::scale_for(g_ScreenX, g_ScreenY));
+        return;
+    }
+    const auto needed = Mods::needs(catalogue, ids, mod->id);
+    if (needed.empty()) {
+        set_mods(s, proposed);
+        return;
+    }
     ModInfo::Question question{ru ? mod->name : mod->name_en};
     for (const auto &id : needed) {
         const Mods::Mod *need = Mods::find(Mods::installed(), id);
@@ -1353,7 +1376,7 @@ void takt() {
         save_sides();  // all read: the next lobby (and run) need not
     }
     // By people, rows move while the maps are read: the host's page follows the lobby's map.
-    if (reading && map_sort == LobbyModel::MapSort::People && s.mode == Mode::Host) page_to_selected(s);
+    if (reading && LobbyModel::by_people(map_sort) && s.mode == Mode::Host) page_to_selected(s);
     if (s.dirty) rebuild();
 }
 
@@ -1495,6 +1518,11 @@ bool mouse_down(int x, int y) {
         s.dirty = true;
     }
     else if (view.mods_view && target.page) page_mods(s, target.page);
+    else if (target.all_mods && s.mode == Mode::Host) {
+        std::vector<std::string> personal;
+        for (const auto &ref : own_personal(s.values)) personal.push_back(ref.id);
+        set_mods(s, Mods::toggle_all_battle(Mods::installed(), !s.host.state().mods.empty(), personal));
+    }
     else if (target.mod >= 0 && target.info) {
         ModInfoWindow::show(LobbyModel::mod_info(view, target.mod), s.language, view.scale);
     }

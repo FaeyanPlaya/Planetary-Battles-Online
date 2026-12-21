@@ -22,8 +22,30 @@ D3D_VB CBillboard::m_VB{nullptr};
 D3D_IB CBillboard::m_IB{nullptr};
 
 static std::vector<std::pair<double, const CBillboard*>> _bboards;
-static preallocated_list<CBillboard> _intense_queue;
-static preallocated_list<CBillboardLine> _draw_queue;
+// List iterators hold indices, so they survive growth of the node pool.
+// Preserve the old order: new textures at the front, each repeat after its first particle.
+template<class Item>
+class TextureQueue : public preallocated_list<Item> {
+    using Iterator = typename preallocated_list<Item>::iterator;
+    std::vector<std::pair<CTextureManaged *,Iterator>> heads;
+public:
+    void enqueue(CTextureManaged *texture,const Item *item) {
+        for (auto &entry:heads) {
+            if (entry.first!=texture) continue;
+            this->insert(entry.second,item);
+            return;
+        }
+        this->insert(this->end(),item);
+        heads.emplace_back(texture,this->begin());
+    }
+    void clear() {
+        heads.clear();
+        preallocated_list<Item>::clear();
+    }
+};
+static TextureQueue<CBillboard> _intense_queue;
+static TextureQueue<CBillboardLine> _draw_queue;
+static constexpr int quad_capacity=65536/4; // WORD indices, shared by both passes
 
 /////////////////////////////////////////////////////////////
 
@@ -39,6 +61,10 @@ void CBillboard::SortEndDraw(const D3DXMATRIX &iview, const D3DXVECTOR3 &campos)
     if (!_bboards.empty())
     {
         ns = _bboards.size();
+        // Sort once before locking the GPU buffer. Equal depths keep submission order.
+        std::stable_sort(_bboards.begin(),_bboards.end(),[](const auto &a,const auto &b) {
+            return a.first<b.first;
+        });
 
         LOCK_VB_DYNAMIC(m_VB, &vb);
 
@@ -63,7 +89,7 @@ void CBillboard::SortEndDraw(const D3DXMATRIX &iview, const D3DXVECTOR3 &campos)
 
     if (!_intense_queue.empty() || !_draw_queue.empty())
     {
-        int ost = (MAX_BBOARDS * 2) - ns;
+        int ost = quad_capacity - ns;
 
         if (ns == 0) {
             // lock VB/IB if not locked yet
@@ -102,7 +128,7 @@ void CBillboard::SortEndDraw(const D3DXMATRIX &iview, const D3DXVECTOR3 &campos)
                 --ost;
 
                 auto next = iter.next();
-                if (!next || bl->m_Tex != (*next)->m_Tex)
+                if (!ost || !next || bl->m_Tex != (*next)->m_Tex)
                 {
                     // end of group
                     groups[groupscnt].cntv = n * 4;
@@ -220,16 +246,7 @@ void CBillboard::SortEndDraw(const D3DXMATRIX &iview, const D3DXVECTOR3 &campos)
 
 void CBillboard::SortIntense(void) const
 {
-    auto iter =
-        std::find_if(
-            _intense_queue.begin(),
-            _intense_queue.end(),
-            [&](const auto& item) {
-                return m_Tex == item->m_Tex;
-            }
-        );
-
-    _intense_queue.insert(iter, this);
+    _intense_queue.enqueue(m_Tex,this);
 }
 
 void CBillboard::Sort(const D3DXMATRIX &sort) const
@@ -245,20 +262,9 @@ void CBillboard::Sort(const D3DXMATRIX &sort) const
         return;
     }
 
-    // here was a smart-ass optimized algorithm to build a sorted list of billboard in a plain array
-    // trying to minimize memory copying/moving, but still using them to insert the element into
-    // correct position.
-    // i've thrown in away for the sake of code readability. now we'll have a vector here, which will
-    // most probably optimize all the movement under the hood anyway as long as we're storing POD types,
-    // but will do it in 3 lines of code instead of 50.
-    // yes, pessimization. on modern platform most probably it's not. shall not try to optimize it
-    // until performance gain is explicitly proven.
-
     double z_index = Double2Int((sort._13 * m_Pos.x + sort._23 * m_Pos.y + sort._33 * m_Pos.z + sort._43) * 256.0);
 
-    auto comp = [](const double new_value, const auto item) { return new_value < item.first; };
-    auto position = std::upper_bound(_bboards.begin(), _bboards.end(), z_index, comp);
-    _bboards.emplace(position, z_index, this);
+    _bboards.emplace_back(z_index,this);
 }
 
 CBillboard::~CBillboard() {
@@ -295,16 +301,16 @@ void CBillboard::Init(void) {
     DTRACE();
 
     if (m_VB == NULL) {
-        CREATE_VB_DYNAMIC(MAX_BBOARDS * 2 * 4 * sizeof(SBillboardVertex), BILLBOARD_FVF, m_VB);
+        CREATE_VB_DYNAMIC(quad_capacity * 4 * sizeof(SBillboardVertex), BILLBOARD_FVF, m_VB);
     }
 
     if (m_IB == NULL) {
-        CREATE_IB16(MAX_BBOARDS * 6, m_IB);
+        CREATE_IB16(quad_capacity * 6, m_IB);
 
         if (m_IB != NULL) {
             WORD *p;
             LOCK_IB(m_IB, &p);
-            for (int i = 0; i < MAX_BBOARDS; ++i) {
+            for (int i = 0; i < quad_capacity; ++i) {
                 DWORD vol = i * 4;
                 *(DWORD *)p = vol | ((vol + 1) << 16);
                 *(DWORD *)(p + 2) = (vol + 2) | ((vol + 1) << 16);
@@ -614,14 +620,5 @@ void CBillboardLine::DrawNow(const D3DXVECTOR3 &campos) const
 
 void CBillboardLine::AddToDrawQueue(void) const
 {
-    auto iter =
-        std::find_if(
-            _draw_queue.begin(),
-            _draw_queue.end(),
-            [&](const auto& item) {
-                return m_Tex == item->m_Tex;
-            }
-        );
-
-    _draw_queue.insert(iter, this);
+    _draw_queue.enqueue(m_Tex,this);
 }

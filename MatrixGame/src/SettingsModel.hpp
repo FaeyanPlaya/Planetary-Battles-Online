@@ -29,6 +29,8 @@ using GameLanguage::Language;
 constexpr int window_border = 5;
 
 enum class Row {
+    GeneralGroup,
+    Graphics,
     DisplayGroup,
     Resolution,
     WindowMode,
@@ -43,9 +45,19 @@ enum class Row {
     ProjectedShadows,
     Skybox,
     RobotShadows,
+    MaxFps,
+    VSync,
     ShowFps,         // the frame rate under the battle's Menu button
     Shaders,         // opens the shaders page (ShaderPacks): on, the pack, its settings
     ResourcePacks,   // opens the resource packs page (PackMenu): from the next start
+    PerformanceGroup,
+    RenderStats,
+    SceneThreads,
+    StaticBatch,
+    Instancing,
+    Occlusion,
+    FarView, ShadowDistance, EffectDistance, TrimHidden, ModelDetail,
+    Back,
     GameplayGroup,
     CameraSpeed,
     PilotNames,
@@ -53,7 +65,6 @@ enum class Row {
     DelayedDamage,
     Keys,            // opens the keys page (18, key rebinding)
     Mods,            // opens the mods page, this person's own mods (the rows after it)
-    FarView,         // farview and its scale
     InterfaceFixes,  // interface (a mod of the mods folder): grey and Off while it is not there
     FirstPerson,     // firstperson
     NewSky,          // newsky: grey and Off while the game lacks PBNewSky
@@ -62,14 +73,9 @@ enum class Row {
 };
 
 constexpr int row_count = static_cast<int>(Row::Count);
-// The main page has the rows up to Mods, an empty row before each group but the first; the mods page the rest (and
-// the rows of the mods folder's personal mods, numbered from row_count: Window). The window is as many rows high on
-// every page (Window::rows_shown): the main page's all where the screen has the room, fewer on a small screen (the
-// pages scroll).
-constexpr int main_rows = static_cast<int>(Row::Mods) + 1;
-constexpr int mods_first = static_cast<int>(Row::FarView);
-constexpr int main_groups = 4;
-constexpr int tall_rows = main_rows + main_groups - 1;  // the main page with its empty rows
+// Personal mods from folders use IDs above the built-in rows.
+constexpr int mods_first = static_cast<int>(Row::InterfaceFixes);
+constexpr int tall_rows = 25;  // Keep the available height for the mods and keys pages.
 constexpr int least_rows = 21;                           // the window on a 640x480 screen
 // The main page's rows in order, -1 an empty one.
 std::vector<int> main_page();
@@ -115,12 +121,11 @@ std::wstring switch_bitmap(bool on);
 std::wstring info_bitmap();
 
 bool is_group(int row);
-bool mods_row(int row);
 // A row that opens a page (Keys, Mods): no arrows, any click or Enter opens it.
 bool opener(int row);
 bool needs_restart(int row);
 // A battle shared by several people keeps its rules: rule rows then apply from the next battle.
-void lock_battle_rules(bool locked);
+void lock_battle_rules(bool locked, bool shared);
 // The top of the window's row at a place (0 the first shown).
 int row_top(int place);
 // The rows a screen this high has room for (the window with its frame and buttons on it), least_rows to tall_rows.
@@ -177,7 +182,10 @@ public:
     // The rows shown on the main, keys and mods pages (tall_rows unless set: rows_for_screen).
     int rows_shown() const { return m_Rows; }
     void set_rows(int rows);
-    int legend_y() const { return Layout::first_row_y + m_Rows * Layout::row_height + 2; }
+    int legend_y() const {
+        const int rows = m_KeysPage || m_ModsPage || m_GraphicsPage ? m_Rows : int(m_MainOrder.size()) + 1;
+        return Layout::first_row_y + rows * Layout::row_height + 2;
+    }
 
     // The keys page (Row::Keys opens it): a row per action under its group's (the engine's, then the mods' of
     // KeyBindings::mod_actions as the window opens), then one that puts back all the game's keys; rows_shown of
@@ -215,12 +223,14 @@ public:
     // The mods page (Row::Mods opens it; Esc back to the main page, its Mods row selected): the built-in personal
     // mods' rows, then for each personal mod of the mods folder a row (its name; grey when it cannot be used) and one
     // per setting of it, then Saved designs; scrolled as the keys page when they are more than fit.
+    bool graphics_page() const { return m_GraphicsPage; }
+    void close_graphics();
     bool mods_page() const { return m_ModsPage; }
     void close_mods();
     const std::vector<int> &mods_rows() const { return m_ModsOrder; }
     // The main page's or the mods page's rows (-1 an empty one), the first shown, scrolled by the wheel.
-    const std::vector<int> &page_rows() const { return m_ModsPage ? m_ModsOrder : m_MainOrder; }
-    int page_top() const { return m_ModsPage ? m_ModsTop : m_MainTop; }
+    const std::vector<int> &page_rows() const { return m_GraphicsPage ? m_GraphicsOrder : m_ModsPage ? m_ModsOrder : m_MainOrder; }
+    int page_top() const { return m_GraphicsPage ? m_GraphicsTop : m_ModsPage ? m_ModsTop : m_MainTop; }
     void scroll(int rows);
     bool more_above() const { return page_top() > 0; }
     bool more_below() const { return page_top() + m_Rows < int(page_rows().size()); }
@@ -242,9 +252,9 @@ public:
     bool setting_row(int row) const;
     // One under its personal mod's row (drawn further in; a battle mod's stands alone, the mod named in it).
     bool nested_row(int row) const;
-    // A mod's own row (Far view, Interface fixes, First person, HD sky, a mods folder's personal mod): it has an "i".
+    // Help is available for graphics options and individual mods.
     bool info_row(int row) const;
-    // A mod's row that is on or off (all of them but Far view, which has its scales): a switch, no arrows.
+    // On/off options use a switch. Named alternatives and ranges keep their arrows.
     bool switch_row(int row) const;
     bool switched_on(int row) const;
     // The window a row's "i" opens.
@@ -265,6 +275,7 @@ public:
     // An option row that can be selected and changed (not one of a mod this PC lacks).
     bool enabled(int row) const;
     // A row the shader pack applied decides (ShaderPacks::game_setting): grey, with the pack's value.
+    std::optional<bool> builtin_switch(int row) const;
     std::optional<bool> shader_decided(int row) const;
     Language language() const { return m_Language; }
 
@@ -295,6 +306,14 @@ private:
     std::vector<std::string> m_Unavailable;
     KeyBindings::Keys m_Keys, m_KeysOriginal, m_KeysBase;
     bool m_KeysPage = false;
+    bool m_GraphicsPage = false;
+    int m_GraphicsTop = 0;
+    std::vector<int> m_GraphicsOrder = {
+        int(Row::DisplayGroup), int(Row::Resolution), int(Row::WindowMode), int(Row::FullscreenMode),
+        int(Row::GraphicsGroup), int(Row::FarView), int(Row::ShadowDistance), int(Row::EffectDistance), int(Row::ModelDetail), int(Row::StencilShadows), int(Row::ProjectedShadows), int(Row::RobotShadows),
+        int(Row::Skybox), int(Row::Shaders), int(Row::ResourcePacks),
+        int(Row::PerformanceGroup), int(Row::MaxFps), int(Row::VSync), int(Row::SceneThreads), int(Row::StaticBatch), int(Row::Instancing), int(Row::Occlusion), int(Row::TrimHidden),
+        int(Row::ShowFps), int(Row::RenderStats), -1, int(Row::Back)};
     bool m_ModsPage = false;
     bool m_Capturing = false;
     int m_KeySelected = 1;  // the first action (row 0 is its group's)
@@ -335,7 +354,7 @@ private:
     void fit_header();  // the shaders screens' Back and Reset: as wide as their texts (measured as the page opens)
 
     bool personal(const char *id) const;
-    std::string row_mod(int row) const;  // the mod a row is (info_row); empty: none
+    std::string row_mod(int row) const;  // empty for non-mod rows
     std::vector<std::string> personal_on() const;
     std::vector<Mods::Mod> personal_mods() const;  // the installed personal mods (what they need, what they conflict)
     void switch_mod(const std::string &id);

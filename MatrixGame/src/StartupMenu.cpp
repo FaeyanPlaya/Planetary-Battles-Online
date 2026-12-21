@@ -207,7 +207,7 @@ public:
         ASSERT_DX(g_D3DD->BeginScene());
         CMatrixHint::DrawAll();
         ASSERT_DX(g_D3DD->EndScene());
-        Rendering::CheckPresentResult(g_D3DD->Present(nullptr, nullptr, nullptr, nullptr));
+        Rendering::CheckPresentResult(Display::present_menu(CMatrixHint::VisibleHintsFit));
         // The static menu does not need an uncapped render loop.
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 16, QS_ALLINPUT);
     }

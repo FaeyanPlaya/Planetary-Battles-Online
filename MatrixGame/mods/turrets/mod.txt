@@ -18,6 +18,6 @@ DescriptionEn=- A built turret can be driven as a robot: it turns to the cursor 
 DescriptionEn=- A built turret can be dismantled: its place is freed and half its price comes back, times the share of its hit points left.
 Author=Planetary Battles Online
 Kind=battle
-Default=on
+Default=off
 Dll=turrets.dll
 Switches=TurretControl

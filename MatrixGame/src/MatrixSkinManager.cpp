@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixSkinManager.hpp"
+#include "MapDraw.hpp"
 #include "MatrixMap.hpp"
 #include "MatrixObject.hpp"
 
@@ -1189,6 +1190,7 @@ static void obj_ord_tex4(const SSkin *sk, uintptr_t user_param, int pass) {
         }
         else if (pass == 1) {
             // mask / back proceed
+            ShaderRender::instance_overlay();
             ShaderRender::world_overlay_material(ms->m_Tex->Tex(), ms->m_TexMask->Tex());
             ASSERT_DX(g_D3DD->SetTexture(0, ms->m_TexMask->Tex()));
             if (ms->m_TexBack) {
@@ -1539,17 +1541,45 @@ static bool obj_ord2(const SSkin *sk, uintptr_t user_param, int pass) {
     return false;
 }
 
-namespace {
+bool RobotModuleSkin(const SSkin *skin, ShaderRender::InstanceMaterial &material) {
+    using ShaderRender::InstanceMaterial;
+    if (!skin) return false;
+    const auto *m=static_cast<const SMatrixSkin *>(skin);
+    if (!m->m_Tex || m->m_TexMask || m->m_TexBack || (m->m_Tex->Flags() & TF_ALPHATEST)) return false;
+    // In side4 the base alpha blends team paint, not scene transparency.
+    if (skin->m_SetupStages==obj_side4 && skin->m_SetupTex==obj_side_tex4)
+        material=m->m_TexGloss ? InstanceMaterial::SideGloss : InstanceMaterial::Side;
+    else if (skin->m_SetupStages==obj_side4NA && skin->m_SetupTex==obj_side_tex4NA)
+        material=m->m_TexGloss ? InstanceMaterial::Gloss : InstanceMaterial::Basic;
+    else return false;
+    return true;
+}
 
-bool setup_depth_only(const SSkin *skin, uintptr_t user_param, int pass) {
-    if (pass || user_param || (skin->m_SetupStages != obj_ord4 && skin->m_SetupStages != obj_ord2))
+bool LayeredMapSkin(const SSkin *skin) {
+    if (!skin || skin->m_SetupStages != obj_ord4 || skin->m_SetupTex != obj_ord_tex4) return false;
+    auto *m=static_cast<const SMatrixSkin *>(skin);
+    if (!m->m_Tex || (m->m_Tex->Flags() & TF_ALPHABLEND)) return false;
+    if (m->m_TexMask) return m->m_TexBack && !(m->m_Tex->Flags() & TF_ALPHATEST);
+    return m->m_TexGloss && !m->m_TexBack;
+}
+
+bool PlainMapSkin(const SSkin *skin, bool allow_cutout) {
+    if (!skin || (skin->m_SetupStages != obj_ord4 && skin->m_SetupStages != obj_ord2))
         return false;
 
     const auto *material = static_cast<const SMatrixSkin *>(skin);
-    if (!material->m_Tex || (material->m_Tex->Flags() & (TF_ALPHATEST | TF_ALPHABLEND)) ||
+    if (!material->m_Tex || (material->m_Tex->Flags() & (allow_cutout ? TF_ALPHABLEND : TF_ALPHATEST | TF_ALPHABLEND)) ||
         material->m_TexGloss || material->m_TexMask || material->m_TexBack)
         return false;
 
+    return true;
+}
+
+namespace {
+
+bool setup_depth_only(const SSkin *skin, uintptr_t user_param, int pass) {
+    ShaderRender::InstanceMaterial material;
+    if (pass || (user_param ? !RobotModuleSkin(skin, material) : !PlainMapSkin(skin, false))) return false;
     // The target has color writes disabled. Sample no texture for this opaque surface.
     SetAlphaOpDisable(0);
     SetColorOpDisable(0);

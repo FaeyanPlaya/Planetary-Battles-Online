@@ -1,5 +1,8 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "ShaderRender.hpp"
+#include "MapDraw.hpp"
+#include <bit>
+#include "RenderStats.hpp"
 
 #include "ShaderPacks.hpp"
 #include "ShaderLights.hpp"
@@ -12,6 +15,7 @@
 #include "MatrixConfig.hpp"
 #include "StandaloneRuntime.hpp"
 #include "3g.hpp"
+#include "VectorObject.hpp"
 #include "Cache.hpp"
 #include "CBillboard.hpp"
 #include "CBuf.hpp"
@@ -169,6 +173,18 @@ struct PassCode {
     ShaderPacks::Inputs inputs;  // the pictures its code reads, at picture_sampler and on
 };
 
+// Stage state is already numeric. Format it only for diagnostics, never per particle draw.
+using EffectKey=std::array<std::array<DWORD,8>,ShaderPacks::effect_stages>;
+std::string describe_effect(const EffectKey &key) {
+    std::string text;
+    for (const auto &stage:key) {
+        if (!stage[0]) break;
+        for (int i=0;i<7;++i) text+=std::to_string(stage[i])+",";
+        text+=stage[7] ? "c;" : ";";
+    }
+    return text;
+}
+
 struct State {
     std::uint32_t version = 0;  // ShaderPacks::choice_version() built (0: nothing)
     bool ready = false;         // the pack's code and textures are built
@@ -213,6 +229,15 @@ struct State {
     IDirect3DPixelShader9 *world = nullptr;
     std::vector<int> world_outputs;
     std::map<DWORD, IDirect3DVertexShader9 *> world_vertices;
+    IDirect3DVertexDeclaration9 *instance_layout = nullptr;
+    IDirect3DVertexBuffer9 *instance_stream = nullptr;
+    unsigned instance_cursor = 0;
+    IDirect3DPixelShader9 *depth_pixel = nullptr;
+    IDirect3DPixelShader9 *material_pixels[6]{};
+    bool overlay_pending = false;
+    IDirect3DPixelShader9 *cutout_pixel = nullptr;
+    IDirect3DVertexShader9 *instance_shader = nullptr;  // borrowed from world_vertices
+    bool instance_failed = false;
     IDirect3DSurface9 *world_depth = nullptr;
     D3DXMATRIX world_view_proj;
     float world_plane[4]{};  // the clip plane as the hook left it (the game's, into the shader's space)
@@ -235,6 +260,7 @@ struct State {
     // (managed; none: null), a few milliseconds of it a frame; which a texture has, found once a frame.
     bool world_maps = false;
     bool world_land = false;
+    IDirect3DVertexShader9 *land_vertex = nullptr;
     std::unordered_map<std::wstring, std::array<IDirect3DTexture9 *, 4>> maps;
     struct Seen {
         bool picture = false;  // a picture's own texture (not a gloss, not unnamed)
@@ -326,10 +352,10 @@ struct State {
     std::string effects_source;
     std::shared_ptr<const ShaderPacks::Files> files;
     const char *effects_profile = nullptr;
-    std::map<std::string, IDirect3DPixelShader9 *> effects;
+    std::map<EffectKey, IDirect3DPixelShader9 *> effects;
     // A kind's code being compiled beside the drawing (one at a time; meanwhile such effects are the game's): its
     // stages' key, the compiled code or the compiler's words, since when.
-    std::string effects_key;
+    EffectKey effects_key{};
     std::future<std::pair<std::string, std::string>> effects_build;
     std::chrono::steady_clock::time_point effects_started;
     bool effects_drawing = false;
@@ -351,10 +377,11 @@ State g_state;
 
 // Measuring (time_begin): a set of the card's timestamps for each of the last frames (read a few frames later, when
 // the card has them: no waiting), and the sums of the frames read.
-const bool g_timing = [] {
+const bool log_timing = [] {
     const char *value = std::getenv("PBO_SHADER_TIMING");
     return value && value[0] == '1';
 }();
+bool g_timing = log_timing;
 constexpr int timing_sets = 4;
 constexpr int timing_parts = int(Part::Count);
 struct TimingSet {
@@ -498,6 +525,9 @@ void reset_material_mirrors() {
 }
 
 void release_default() {
+    drop(g_state.instance_stream);
+    g_state.instance_cursor = 0;
+    g_state.instance_shader = nullptr;
     reset_material_mirrors();
     drop(g_state.mirror_survey_ready);
     drop(g_state.mirror_survey);
@@ -557,6 +587,12 @@ void release_code() {
     g_state.world_before.clear();
     for (auto &[format, shader] : g_state.world_vertices) drop(shader);
     g_state.world_vertices.clear();
+    drop(g_state.instance_layout);
+    drop(g_state.depth_pixel);
+    drop(g_state.cutout_pixel);
+    for (auto &pixel:g_state.material_pixels) drop(pixel);
+    g_state.overlay_pending=false;
+    g_state.instance_failed = false;
     g_state.world_outputs.clear();
     drop(g_state.water_vertex);
     drop(g_state.water);
@@ -1273,7 +1309,7 @@ void constants(const CMatrixMap &map) {
     const float near_plane = proj._33 != 0 ? -proj._43 / proj._33 : 1.0f;
     const float far_plane = proj._33 != 1 ? proj._43 / (1.0f - proj._33) : MAX_VIEW_DISTANCE;
     set(9, {proj._33, proj._43, near_plane, far_plane});
-    set(10, {FLAG(map.m_Flags, MMFLAG_PAUSE) ? 1.0f : 0.0f, Mods::view_scale(), g_state.history,
+    set(10, {FLAG(map.m_Flags, MMFLAG_PAUSE) ? 1.0f : 0.0f, StandaloneSettings::current().view_scale(), g_state.history,
              g_state.solid_taken ? 1.0f : 0.0f});
     set(11, {WATER_LEVEL, float(map.m_Size.x) * GLOBAL_SCALE, float(map.m_Size.y) * GLOBAL_SCALE, 0});
     set(130, g_horizon.color);
@@ -1632,6 +1668,7 @@ void begin_frame() {
 }
 
 void timing_frame_begin() {
+    g_timing = log_timing || RenderStats::active;
     if (g_timing && !g_timing_state.broken) {
         auto &t = g_timing_state;
         t.now = (t.now + 1) % timing_sets;
@@ -1701,7 +1738,10 @@ void timing_frame_end() {
         UINT64 a = 0, b = 0;
         if (old.begin[i]->GetData(&a, sizeof(a), 0) != S_OK || old.end[i]->GetData(&b, sizeof(b), 0) != S_OK || b < a)
             continue;
-        t.sums[i] += double(b - a) * 1000.0 / double(frequency);
+        const double ms = double(b - a) * 1000.0 / double(frequency);
+        t.sums[i] += ms;
+        if (RenderStats::active && i == int(Part::Frame))
+            RenderStats::gpu = RenderStats::gpu > 0 ? .9 * RenderStats::gpu + .1 * ms : ms;
         t.submit_ms[i] += old.submit_ms[i];
         t.counts[i] += 1;
         if (i == int(Part::World)) t.world_draw_setups += old.world_draw_setups;
@@ -1723,6 +1763,15 @@ void timing_frame_end() {
     if (const int count = t.counts[int(Part::World)]; count != 0)
         lgr.notice("Shaders: world submission {:.2f} ms wall time and {:.1f} draw setups per frame over {} frames")(
                 t.submit_ms[int(Part::World)] / count, double(t.world_draw_setups) / count, count);
+    const auto &stats = RenderStats::frame;
+    if (RenderStats::active) {
+        lgr.notice("Models: {} candidates, {} in view, {} hidden ({} cannons), {} draws, {} triangles, {} merged, {} instances in {} batches")(
+            stats.tested, stats.visible, stats.hidden, stats.hidden_cannons, stats.draws, stats.triangles, stats.merged, stats.instances, stats.batches);
+    }
+    if (RenderStats::active) {
+        lgr.notice("Geometry: {} triangles skipped, {} spatial candidates, {} cached pairs, {} pairs loaded, {} solids, {} AutoLOD triangles saved, {} HLOD groups ({} props, {} backfaces skipped)")(
+            stats.trimmed, stats.pairs, stats.cached, stats.loaded, stats.solids, stats.lod_saved, stats.clusters, stats.clustered, stats.cluster_saved);
+    }
     t.world_draw_setups = 0;
     t.water_parts_most = 0;
     t.lights_most = t.lights_seen_most = 0;
@@ -1777,11 +1826,11 @@ namespace {
 
 // The vertex shader for a vertex format of the world's drawing: the place, and what of the normal, the colour and the
 // texture's coordinates the format has (the others as nothing). The place in the world goes on to the pixel shader.
-IDirect3DVertexShader9 *world_vertex(DWORD format) {
+IDirect3DVertexShader9 *world_vertex(DWORD format, bool instances = false) {
     if ((format & D3DFVF_POSITION_MASK) != D3DFVF_XYZ) return nullptr;
     const bool normal = format & D3DFVF_NORMAL, color = format & D3DFVF_DIFFUSE;
     const bool uv = (format & D3DFVF_TEXCOUNT_MASK) != 0;
-    const DWORD key = (normal ? 1 : 0) | (color ? 2 : 0) | (uv ? 4 : 0);
+    const DWORD key = (normal ? 1 : 0) | (color ? 2 : 0) | (uv ? 4 : 0) | (instances ? 8 : 0);
     if (const auto found = g_state.world_vertices.find(key); found != g_state.world_vertices.end())
         return found->second;
     const std::string source =
@@ -1792,6 +1841,7 @@ IDirect3DVertexShader9 *world_vertex(DWORD format) {
                         "struct In {\n    float4 pos : POSITION;\n") +
             (normal ? "    float3 normal : NORMAL;\n" : "") + (color ? "    float4 color : COLOR0;\n" : "") +
             (uv ? "    float2 uv : TEXCOORD0;\n" : "") +
+            (instances ? "float4 a:TEXCOORD1; float4 b:TEXCOORD2; float4 c:TEXCOORD3; float4 d:TEXCOORD4;\n" : "") +
             "};\n"
             "struct Out {\n"
             "    float4 hpos : POSITION;\n"
@@ -1803,7 +1853,8 @@ IDirect3DVertexShader9 *world_vertex(DWORD format) {
             "    float4 color : COLOR0;\n"
             "};\n"
             "Out main(In i) {\n"
-            "    Out o;\n"
+            "    Out o;\n" +
+            (instances ? "float4x4 M=float4x4(i.a,i.b,i.c,i.d);\n#define WorldM M\n#define WorldBeforeM M\n" : "") +
             "    float4 p = mul(float4(i.pos.xyz, 1), WorldM);\n"
             "    o.hpos = mul(p, ViewProjM);\n"
             "    o.pos = p.xyz;\n"
@@ -2071,9 +2122,13 @@ void world_hook(bool visible) {
     if (g_timing && !g_timing_state.broken) ++g_timing_state.sets[g_timing_state.now].world_draw_setups;
     DWORD format = 0;
     g_D3DD->GetFVF(&format);
-    IDirect3DVertexShader9 *vertex = world_vertex(format);
-    g_D3DD->SetVertexShader(vertex);
-    g_D3DD->SetPixelShader(vertex ? g_state.world : nullptr);
+    IDirect3DVertexShader9 *vertex = g_state.instance_shader ? g_state.instance_shader : world_vertex(format);
+    // The uninterrupted land pass owns both shaders until the material changes.
+    if (!vertex || !g_state.world_land || vertex!=g_state.land_vertex) {
+        HRESULT vs=g_D3DD->SetVertexShader(vertex);
+        HRESULT ps=g_D3DD->SetPixelShader(vertex ? g_state.world : nullptr);
+        g_state.land_vertex=g_state.world_land && SUCCEEDED(vs) && SUCCEEDED(ps) ? vertex : nullptr;
+    }
     D3DXMATRIX world;
     g_D3DD->GetTransform(D3DTS_WORLD, &world);
     if (g_state.world_transform != world && SUCCEEDED(g_D3DD->SetVertexShaderConstantF(0, &world._11, 4)))
@@ -2127,6 +2182,225 @@ void world_hook(bool visible) {
 }
 
 }  // namespace
+
+// Stream 0 keeps the ordinary map mesh. Stream 1 advances by one world transform per copy.
+void instance_overlay() {
+    if (g_state.overlay_pending) {
+        g_D3DD->SetPixelShader(g_state.material_pixels[3]);
+        g_state.overlay_pending=false;
+    }
+}
+
+void end_instances() {
+    g_state.overlay_pending=false;
+    g_D3DD->SetStreamSourceFreq(0, 1);
+    g_D3DD->SetStreamSourceFreq(1, 1);
+    g_D3DD->SetStreamSource(1, nullptr, 0, 0);
+    g_D3DD->SetFVF(VO_FVF);
+    g_D3DD->SetVertexShader(nullptr);
+    g_D3DD->SetPixelShader(nullptr);
+    g_state.instance_shader = nullptr;
+    RenderStats::copies = 1;
+}
+
+// Match the ordinary object stages, including linear table fog.
+// Affine matrices leave the last column free for terrain RGB and the normal multiplier.
+static IDirect3DVertexShader9 *plain_vertex(bool gloss, bool team) {
+    const DWORD key = 16 + unsigned(gloss) + 2*unsigned(team); // world_vertex uses four flag bits
+    auto &cache = g_state.world_vertices;
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+    constexpr auto source = R"(
+        row_major float4x4 vp : register(c0);
+        float4 sun : register(c4);
+        float4 diffuse : register(c5);
+        float4 ambient : register(c6);
+        row_major float4x4 view : register(c7);
+        struct Out { float4 pos:POSITION; float2 uv:TEXCOORD0; float4 color:COLOR0; float2 depth:TEXCOORD1;
+#ifdef TEAM
+            float3 tint:TEXCOORD3;
+#endif
+#ifdef GLOSS
+            float2 reflection:TEXCOORD2;
+#endif
+        };
+        Out main(float3 pos:POSITION, float3 normal:NORMAL, float2 uv:TEXCOORD0,
+                 float4 a:TEXCOORD1, float4 b:TEXCOORD2, float4 c:TEXCOORD3, float4 d:TEXCOORD4) {
+            Out o;
+            float3x3 basis = float3x3(a.xyz,b.xyz,c.xyz);
+            o.pos = mul(float4(mul(pos,basis)+d.xyz,1),vp);
+            o.depth = o.pos.zw;
+            float3 n = mul(normal,basis)*d.w;
+#ifdef GLOSS
+            float3 eye = mul(float4(mul(pos,basis)+d.xyz,1),view).xyz;
+            o.reflection = reflect(normalize(eye),mul(n,(float3x3)view)).xy;
+#endif
+            float3 lit = saturate(ambient.rgb + diffuse.rgb * max(0,dot(n,-sun.xyz)));
+#ifdef TEAM
+            o.tint = float3(a.w,b.w,c.w);
+            o.color = float4(lit,1);
+#else
+            o.color = float4(lit*float3(a.w,b.w,c.w),1);
+#endif
+            o.uv = uv;
+            return o;
+        })";
+    std::wstring error;
+    auto code = compile(std::string(team ? "#define TEAM\n" : "") + (gloss ? "#define GLOSS\n" : "") + source, "plain instances", "main", "vs_3_0", nullptr, error);
+    auto &shader = cache[key];
+    if (!code || FAILED(g_D3DD->CreateVertexShader(reinterpret_cast<const DWORD *>(code->data()), &shader)))
+        return nullptr;
+    return shader;
+}
+
+// Match sampler order in obj_ord_tex4, including the scrolling second pass.
+static bool prepare_pixel(unsigned variant) {
+    auto &pixel=g_state.material_pixels[variant];
+    if (pixel) return true;
+    static constexpr const char *entries[]={"basic","gloss","masked","overlay","side","sideGloss"};
+    std::wstring problem;
+    auto code=compile(R"(
+        sampler2D sBase:register(s0);
+        sampler2D sLayer:register(s1);
+        sampler2D sThird:register(s2);
+        sampler2D sTeam:register(s3);
+        float4 fog:register(c0);
+        float4 params:register(c1);
+        float4 offset:register(c2);
+        float4 finish(float4 pixel,float2 depth) {
+            float z=params.z>0 ? depth.y : depth.x/depth.y;
+            return float4(lerp(pixel.rgb,fog.rgb,saturate((z-params.x)*params.y)),pixel.a);
+        }
+        float4 basic(float2 uv:TEXCOORD0,float4 color:COLOR0,float2 depth:TEXCOORD1):COLOR0 {
+            return finish(tex2D(sBase,uv)*color,depth);
+        }
+        float4 gloss(float2 uv:TEXCOORD0,float4 color:COLOR0,float2 depth:TEXCOORD1,float2 r:TEXCOORD2):COLOR0 {
+            float4 p=tex2D(sThird,uv)*color;
+            p.rgb=saturate(p.rgb+tex2D(sBase,uv).rgb*tex2D(sLayer,r).rgb);
+            return finish(p,depth);
+        }
+        float4 masked(float2 uv:TEXCOORD0,float4 color:COLOR0,float2 depth:TEXCOORD1):COLOR0 {
+            float4 p=tex2D(sBase,uv)*color;
+            p.rgb=lerp(p.rgb,tex2D(sThird,uv+offset.xy).rgb,tex2D(sLayer,uv).a);
+            return finish(p,depth);
+        }
+        float4 side(float2 uv:TEXCOORD0,float4 color:COLOR0,float2 depth:TEXCOORD1,float3 tint:TEXCOORD3):COLOR0 {
+            float4 p=tex2D(sBase,uv);
+            p.rgb=lerp(tex2D(sLayer,uv).rgb,p.rgb*tint,p.a)*color.rgb;
+            return finish(p,depth);
+        }
+        float4 sideGloss(float2 uv:TEXCOORD0,float4 color:COLOR0,float2 depth:TEXCOORD1,float2 r:TEXCOORD2,float3 tint:TEXCOORD3):COLOR0 {
+            float4 p=tex2D(sThird,uv);
+            p.rgb=lerp(tex2D(sTeam,uv).rgb,p.rgb*tint,p.a)*color.rgb;
+            p.rgb=saturate(p.rgb+tex2D(sBase,uv).rgb*tex2D(sLayer,r).rgb);
+            return finish(p,depth);
+        }
+        float4 overlay(float2 uv:TEXCOORD0,float2 depth:TEXCOORD1):COLOR0 {
+            return finish(float4(tex2D(sLayer,uv+offset.xy).rgb,tex2D(sBase,uv).a),depth);
+        })","instance material",entries[variant],"ps_3_0",nullptr,problem);
+    return code && SUCCEEDED(g_D3DD->CreatePixelShader(reinterpret_cast<const DWORD *>(code->data()), &pixel));
+}
+
+static bool upload_instance_constants() {
+    DWORD enabled=0, fogColor=0, start=0, end=0;
+    if (FAILED(g_D3DD->GetRenderState(D3DRS_FOGENABLE, &enabled)) ||
+        FAILED(g_D3DD->GetRenderState(D3DRS_FOGCOLOR, &fogColor)) ||
+        FAILED(g_D3DD->GetRenderState(D3DRS_FOGSTART, &start)) ||
+        FAILED(g_D3DD->GetRenderState(D3DRS_FOGEND, &end))) return false;
+    float nearFog = std::bit_cast<float>(start), farFog = std::bit_cast<float>(end);
+    D3DXVECTOR4 fog(GetColorR(fogColor), GetColorG(fogColor), GetColorB(fogColor), 1);
+    D3DXVECTOR4 params(nearFog, enabled && farFog > nearFog ? 1.f/(farFog-nearFog) : 0.f,
+                       (g_D3DDCaps.RasterCaps & D3DPRASTERCAPS_WFOG) ? 1.f : 0.f, 0);
+    const D3DXVECTOR4 pixel[] = {fog, params};
+    if (FAILED(g_D3DD->SetPixelShaderConstantF(0, &pixel[0].x, 2))) return false;
+    D3DXMATRIX view, projection;
+    D3DLIGHT9 light{};
+    DWORD color = 0;
+    if (FAILED(g_D3DD->GetTransform(D3DTS_VIEW, &view)) ||
+        FAILED(g_D3DD->GetTransform(D3DTS_PROJECTION, &projection)) ||
+        FAILED(g_D3DD->GetLight(0, &light)) || light.Type != D3DLIGHT_DIRECTIONAL ||
+        FAILED(g_D3DD->GetRenderState(D3DRS_AMBIENT, &color))) return false;
+    auto vp = view * projection;
+    D3DXVECTOR3 dir(light.Direction);
+    D3DXVec3Normalize(&dir, &dir);
+    D3DXVECTOR4 sun(dir.x, dir.y, dir.z, 0), ambient(GetColorR(color), GetColorG(color), GetColorB(color), 1);
+    // The next batch may need gloss even when the first one does not.
+    const D3DXVECTOR4 lighting[] = {sun, D3DXVECTOR4(light.Diffuse.r, light.Diffuse.g,
+                                                    light.Diffuse.b, light.Diffuse.a), ambient};
+    return SUCCEEDED(g_D3DD->SetVertexShaderConstantF(0, &vp._11, 4)) &&
+           SUCCEEDED(g_D3DD->SetVertexShaderConstantF(4, &lighting[0].x, 3)) &&
+           SUCCEEDED(g_D3DD->SetVertexShaderConstantF(7, &view._11, 4));
+}
+
+bool begin_instances(const D3DXMATRIX *matrices, unsigned count, bool depth, bool cutout, bool plain,
+                     InstanceMaterial material, float u, float v, bool reuse_constants) {
+    auto &s = g_state;
+    constexpr unsigned capacity = 2048;
+    if (s.instance_failed || count < 2 || count > capacity || (plain ? (depth || g_WorldDrawHook != nullptr) : (!depth && g_WorldDrawHook != world_hook)) ||
+        g_D3DDCaps.VertexShaderVersion < D3DVS_VERSION(3, 0) || g_D3DDCaps.MaxStreams < 2) return false;
+    static const D3DVERTEXELEMENT9 layout[] = {
+        {0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0},
+        {0, 12, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_NORMAL, 0},
+        {0, 24, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+        {1, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 1},
+        {1, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 2},
+        {1, 32, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 3},
+        {1, 48, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_TEXCOORD, 4}, D3DDECL_END()};
+    auto fail = [&] {
+        s.instance_failed = true;
+        lgr.warning("GPU instancing unavailable, using individual draws");
+        return false;
+    };
+    const bool team=material==InstanceMaterial::Side || material==InstanceMaterial::SideGloss;
+    const bool gloss=material==InstanceMaterial::Gloss || material==InstanceMaterial::GlossMask || material==InstanceMaterial::SideGloss;
+    const unsigned variant=team ? (gloss ? 5 : 4) : gloss ? 1 : material==InstanceMaterial::Mask ? 2 : 0;
+    auto *shader = plain ? plain_vertex(gloss,team) : world_vertex(VO_FVF, true);
+    if (plain && shader) {
+        if (!prepare_pixel(variant) || (material==InstanceMaterial::GlossMask && !prepare_pixel(3))) return fail();
+        if (variant==2 || material==InstanceMaterial::GlossMask) {
+            D3DXVECTOR4 offset(u,v,0,0);
+            if (FAILED(g_D3DD->SetPixelShaderConstantF(2,&offset.x,1))) return false;
+        }
+        if (!reuse_constants && !upload_instance_constants()) return false;
+    }
+    if (!shader) return fail();
+    auto &pixel = cutout ? s.cutout_pixel : s.depth_pixel;
+    if (depth && !pixel) {
+        std::wstring problem;
+        auto code = compile(cutout ? "sampler2D tex:register(s0); float4 main(float2 uv:TEXCOORD2):COLOR0{return tex2D(tex,uv);}"
+                                   : "float4 main():COLOR0{return 0;}", "instance depth", "main", "ps_3_0", nullptr, problem);
+        if (!code || FAILED(g_D3DD->CreatePixelShader(reinterpret_cast<const DWORD *>(code->data()), &pixel)))
+            return fail();
+    }
+    if (!s.instance_layout && FAILED(g_D3DD->CreateVertexDeclaration(layout, &s.instance_layout))) return fail();
+    if (!s.instance_stream && FAILED(g_D3DD->CreateVertexBuffer(sizeof(D3DXMATRIX) * capacity,
+            D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC, 0, D3DPOOL_DEFAULT, &s.instance_stream, nullptr))) return fail();
+    void *data = nullptr;
+    const unsigned bytes = count * sizeof(D3DXMATRIX);
+    // Append to untouched ranges until the stream wraps. Drivers without
+    // stream offsets still get one DISCARD per draw at byte zero.
+    const unsigned first = (g_D3DDCaps.DevCaps2 & D3DDEVCAPS2_STREAMOFFSET) &&
+                           s.instance_cursor + count <= capacity ? s.instance_cursor : 0;
+    const unsigned offset = first * sizeof(D3DXMATRIX);
+    if (FAILED(s.instance_stream->Lock(offset, bytes, &data, first ? D3DLOCK_NOOVERWRITE : D3DLOCK_DISCARD))) return false;
+    std::memcpy(data, matrices, bytes);
+    if (FAILED(s.instance_stream->Unlock())) return fail();
+    s.instance_cursor = first + count;
+    if (FAILED(g_D3DD->SetVertexDeclaration(s.instance_layout)) ||
+        FAILED(g_D3DD->SetStreamSource(1, s.instance_stream, offset, sizeof(D3DXMATRIX))) ||
+        FAILED(g_D3DD->SetStreamSourceFreq(0, D3DSTREAMSOURCE_INDEXEDDATA | count)) ||
+        FAILED(g_D3DD->SetStreamSourceFreq(1, D3DSTREAMSOURCE_INSTANCEDATA | 1)) ||
+        FAILED(g_D3DD->SetVertexShader(shader)) ||
+        (plain && FAILED(g_D3DD->SetPixelShader(s.material_pixels[variant]))) ||
+        (depth && (FAILED(g_D3DD->SetPixelShader(pixel)) ||
+                   FAILED(g_D3DD->SetVertexShaderConstantF(4, &s.shadow_view_proj._11, 4))))) {
+        end_instances();
+        return fail();
+    }
+    s.overlay_pending=material==InstanceMaterial::GlossMask;
+    s.instance_shader = shader;
+    RenderStats::copies = count;
+    return true;
+}
 
 IDirect3DTexture9 *gloss(IDirect3DTexture9 *gloss, IDirect3DTexture9 *picture) {
     if (!g_state.taken || !g_state.world || !g_state.world_shine || !g_state.black || !picture) return gloss;
@@ -2229,6 +2503,7 @@ void world_material(int material, const void *who) {
     g_state.overlay_material.clear();
     g_state.world_who = who;
     g_state.world_index = 0;
+    g_state.land_vertex = nullptr;
     g_state.world_land = material == int(ShaderPacks::Material::Land);
     const D3DXVECTOR4 info{float(material), g_state.land ? 1.0f : 0.0f, 0, 0};
     if (g_state.world_material_constant != info && SUCCEEDED(g_D3DD->SetPixelShaderConstantF(137, &info.x, 1)))
@@ -2500,11 +2775,12 @@ void effect_hook(bool facing) {
         return;
     }
     ShaderPacks::Stages stages{};
-    std::string key;
+    EffectKey key{};
     bool plain = true;  // nothing the code cannot do (a stage's result into a temporary, a fourth stage)
     for (int s = 0; s < ShaderPacks::effect_stages; ++s) {
-        DWORD v[7]{};
+        auto &v=key[s];
         g_D3DD->GetTextureStageState(s, D3DTSS_COLOROP, &v[0]);
+        if (v[0]==D3DTOP_DISABLE) { v[0]=0; break; }
         g_D3DD->GetTextureStageState(s, D3DTSS_COLORARG1, &v[1]);
         g_D3DD->GetTextureStageState(s, D3DTSS_COLORARG2, &v[2]);
         g_D3DD->GetTextureStageState(s, D3DTSS_ALPHAOP, &v[3]);
@@ -2516,15 +2792,13 @@ void effect_hook(bool facing) {
         const bool cube = texture && texture->GetType() == D3DRTYPE_CUBETEXTURE;
         if (texture) texture->Release();
         stages[s] = {v[0], v[1], v[2], v[3], v[4], v[5], cube};
-        if (v[0] == D3DTOP_DISABLE) break;
+        v[7]=cube;
         plain = plain && v[6] == D3DTA_CURRENT;
         if (s == ShaderPacks::effect_stages - 1) {
             DWORD next = D3DTOP_DISABLE;
             g_D3DD->GetTextureStageState(s + 1, D3DTSS_COLOROP, &next);
             plain = plain && next == D3DTOP_DISABLE;
         }
-        for (DWORD value : v) key += std::to_string(value) + ",";
-        key += cube ? "c;" : ";";
     }
     IDirect3DPixelShader9 *shader = nullptr;
     if (plain) {
@@ -2538,7 +2812,7 @@ void effect_hook(bool facing) {
                 IDirect3DPixelShader9 *made = nullptr;
                 if (!bytes.empty()) g_D3DD->CreatePixelShader(reinterpret_cast<const DWORD *>(bytes.data()), &made);
                 if (!made)
-                    lgr.warning("Shaders: effects of stages {}drawn as the game draws them: {}")(g_state.effects_key,
+                    lgr.warning("Shaders: effects of stages {}drawn as the game draws them: {}")(describe_effect(g_state.effects_key),
                                                                                                words);
                 else if (g_timing)
                     lgr.notice("Shaders: a kind of effects built in {:.1f} ms beside the drawing")(
@@ -2551,7 +2825,7 @@ void effect_hook(bool facing) {
             if (!shader && !build.valid() && !g_state.effects.contains(key)) {
                 const auto combine = ShaderPacks::combiner(stages);
                 if (!combine || !g_state.files) {
-                    lgr.warning("Shaders: effects of stages {}drawn as the game draws them")(key);
+                    lgr.warning("Shaders: effects of stages {}drawn as the game draws them")(describe_effect(key));
                     g_state.effects.emplace(key, nullptr);
                 }
                 else {

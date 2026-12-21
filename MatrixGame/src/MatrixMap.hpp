@@ -838,7 +838,7 @@ public:
     /**
      * @brief Draws the bottom layer terrain surface.
      */
-    void DrawLandscape(bool all = false);
+    void DrawLandscape(bool all = false, bool shadow = false);
 
     /**
      * @brief Draws terrain surfaces i.e. all those which are not the bottom base layer of terrain.

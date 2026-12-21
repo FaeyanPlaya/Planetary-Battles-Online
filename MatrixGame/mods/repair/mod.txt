@@ -12,6 +12,6 @@ DescriptionEn=- A factory repairs the nearest damaged robot of its side in its c
 DescriptionEn=- A captured factory repairs for its new side; a neutral one repairs nobody.
 Author=Planetary Battles Online
 Kind=battle
-Default=on
+Default=off
 Dll=repair.dll
 Switches=RepairPlant

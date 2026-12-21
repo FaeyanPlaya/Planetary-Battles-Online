@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixLogic.hpp"
+#include "SimProfile.hpp"
 #include "BattleSnapshotWorld.hpp"
 #include "MatrixObject.hpp"
 #include "MatrixObjectBuilding.hpp"
@@ -1306,72 +1307,6 @@ void CMatrixMapLogic::SetWeightFromTo(int size, int x1, int y1, int x2, int y2) 
     }
 }
 
-namespace {
-// Octile distance in tenths of a cell. Stable ties by zone id on every peer.
-int ZoneDistance(const CPoint &a, const CPoint &b) {
-    const int dx = std::abs(a.x - b.x), dy = std::abs(a.y - b.y);
-    return 10 * std::max(dx, dy) + 4 * std::min(dx, dy);
-}
-
-int ZoneRoute(const CMatrixRoadNetwork &roads, unsigned mask, int start, int end, int *path) {
-    const auto *zones = roads.m_Zone;
-    const int count = roads.m_ZoneCnt;
-    if (start < 0 || start >= count || end < 0 || end >= count || (zones[end].m_Move & mask))
-        return 0;
-    using Entry = std::tuple<int, int, int>;
-    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
-    std::vector<int> cost(count, INT_MAX), parent(count, -1);
-    cost[start] = 0;
-    open.emplace(0, start, 0);
-    while (!open.empty()) {
-        const auto [estimate, id, distance] = open.top();
-        open.pop();
-        if (distance != cost[id]) continue;
-        if (id == end) {
-            int length = 0;
-            for (int i = end; i >= 0; i = parent[i]) path[length++] = i;
-            std::reverse(path, path + length);
-            return length;
-        }
-        const auto &zone = zones[id];
-        for (int i = 0; i < zone.m_NearZoneCnt; ++i) {
-            const int next = zone.m_NearZone[i];
-            if (next < 0 || next >= count || ((zone.m_NearZoneMove[i] | zones[next].m_Move) & mask))
-                continue;
-            const auto &p = zones[next].m_Center;
-            int candidate = distance + std::max(1, ZoneDistance(zone.m_Center, p));
-            if (zone.m_NearZoneConnectSize[i] > 0 && zone.m_NearZoneConnectSize[i] < 5) candidate += 5;
-            if (parent[id] >= 0) {
-                const auto &a = zones[parent[id]].m_Center;
-                const auto &b = zone.m_Center;
-                if ((b.x - a.x) * (p.x - b.x) + (b.y - a.y) * (p.y - b.y) <= 0) candidate += 5;
-            }
-            if (candidate >= cost[next]) continue;
-            cost[next] = candidate;
-            parent[next] = id;
-            open.emplace(candidate + ZoneDistance(p, zones[end].m_Center), next, candidate);
-        }
-    }
-    return 0;
-}
-
-// Visit every cell touched by the segment, including both sides of a diagonal corner.
-template<class Clear>
-bool ClearSegment(int x, int y, int tx, int ty, Clear clear) {
-    const int dx = std::abs(tx - x), dy = std::abs(ty - y);
-    const int sx = tx > x ? 1 : -1, sy = ty > y ? 1 : -1;
-    int ix = 0, iy = 0;
-    while (ix < dx || iy < dy) {
-        const int cmp = (2 * ix + 1) * dy - (2 * iy + 1) * dx;
-        if (!cmp && (!clear(x + sx, y) || !clear(x, y + sy))) return false;
-        if (cmp <= 0) { x += sx; ++ix; }
-        if (cmp >= 0) { y += sy; ++iy; }
-        if (!clear(x, y)) return false;
-    }
-    return true;
-}
-} // namespace
-
 int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Начальная точка
                                    int *zonepath, int zonepathcnt,  // Список зон через которые нужной найти путь
                                    int dx, int dy,   // Точка назначения
@@ -1381,7 +1316,8 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
                                    CPoint **other_path_list,  // Список указателей на другие пути
                                    int *other_path_cnt,  // Список кол-во элементов в других путях
                                    CPoint *other_des,  // Список конечных точек в других путях
-                                   [[maybe_unused]] bool test, const bool *yielding, unsigned shared) {
+                                   [[maybe_unused]] bool test) {
+    SimProfile::Scope profile(SimProfile::LocalPath);
     SMatrixMapMove *smm2, *smm;
     int i, u, x, y, sme, cnt, next, level, findok, findbest;
     CPoint tp, tpfind;
@@ -1398,34 +1334,6 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
     if (!m_MapPoint)
         m_MapPoint = (CPoint *)HAlloc(m_SizeMove.x * m_SizeMove.y * sizeof(CPoint), g_MatrixHeap);
 
-    const bool smart = Mods::switches().smart_routes;
-    const unsigned footprint = (shared | (1u << nsh)) << (6 * (size - 1));
-    if (smart && ZoneDistance({mx, my}, {dx, dy}) >= size * 30 && dx >= 0 && dy >= 0 &&
-        dx + size <= m_SizeMove.x && dy + size <= m_SizeMove.y &&
-        ClearSegment(mx, my, dx, dy, [&](int cx, int cy) {
-            // Keep grid steering at choke points: a clear centerline alone cannot accommodate avoidance.
-            return cx > 0 && cy > 0 && cx + size < m_SizeMove.x && cy + size < m_SizeMove.y &&
-                   !((MoveGet(cx, cy)->m_Stop | MoveGet(cx - 1, cy)->m_Stop | MoveGet(cx + 1, cy)->m_Stop |
-                      MoveGet(cx, cy - 1)->m_Stop | MoveGet(cx, cy + 1)->m_Stop) & footprint);
-        })) {
-        // Test the swept footprint against hard reservations without consulting stale grid weights.
-        bool free = true;
-        for (int k = 0; k < other_cnt && free; ++k) {
-            if (yielding && yielding[k]) continue;
-            const auto p = other_des[k];
-            if (p.x + other_size[k] <= std::min(mx, dx) || p.x >= std::max(mx, dx) + size ||
-                p.y + other_size[k] <= std::min(my, dy) || p.y >= std::max(my, dy) + size) continue;
-            free = ClearSegment(mx, my, dx, dy, [&](int cx, int cy) {
-                return cx + size <= p.x || cy + size <= p.y ||
-                       cx >= p.x + other_size[k] || cy >= p.y + other_size[k];
-            });
-        }
-        if (free) {
-            path[0] = CPoint(mx, my);
-            path[1] = CPoint(dx, dy);
-            return 2;
-        }
-    }
     int zoneskipcnt = std::min(zonepathcnt - 1, 6);
 
     CRect re = m_RN.m_Zone[zonepath[zoneskipcnt]].m_Rect;
@@ -1463,23 +1371,22 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
         int sy = std::max(0, other_des[i].y - (other_size[i] - 1));
         int ex = std::min(m_SizeMove.x, other_des[i].x + other_size[i]);
         int ey = std::min(m_SizeMove.y, other_des[i].y + other_size[i]);
-        const bool soft = smart && yielding && yielding[i];
-        const int weight = soft ? 8 : 200;
+        constexpr int weight = 200;
         smm = MoveGet(sx, sy);
-        for (y = sy; y < ey; y++, smm += m_SizeMove.x - (smart ? ex - sx : ey - sy)) {
+        for (y = sy; y < ey; y++, smm += m_SizeMove.x - (ey - sy)) {
             for (x = sx; x < ex; x++, smm++) {
                 if (smm->m_Weight < weight)
                     smm->m_Weight = weight;
             }
         }
         // Где робот стоит 30%
-        if (!soft && other_path_cnt[i] > 0) {
+        if (other_path_cnt[i] > 0) {
             int sx = std::max(0, other_path_list[i]->x - (other_size[i] - 1));
             int sy = std::max(0, other_path_list[i]->y - (other_size[i] - 1));
             int ex = std::min(m_SizeMove.x, other_path_list[i]->x + other_size[i]);
             int ey = std::min(m_SizeMove.y, other_path_list[i]->y + other_size[i]);
             smm = MoveGet(sx, sy);
-            for (y = sy; y < ey; y++, smm += m_SizeMove.x - (smart ? ex - sx : ey - sy)) {
+            for (y = sy; y < ey; y++, smm += m_SizeMove.x - (ey - sy)) {
                 for (x = sx; x < ex; x++, smm++) {
                     if (smm->m_Weight < 30)
                         smm->m_Weight = 30;
@@ -1526,6 +1433,22 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
     // zakker stuff. anticrash
     int maxmax = m_SizeMove.x * m_SizeMove.y;
 
+    // A precise capture can leave the chassis overlapping a footprint restriction.
+    // Allow a short outward exit only while every newly swept tile is traversable.
+    const bool exiting = Mods::switches().path_recovery && size == ROBOT_MOVECELLS_PER_SIZE &&
+                         (MoveGet(mx, my)->m_Stop & nsh_mask);
+    const auto clear_edge = [&](CPoint prev, CPoint cell) {
+        if (cell.x == dx && cell.y == dy) return false;
+        const int distance = std::abs(cell.x - mx) + std::abs(cell.y - my);
+        if (distance >= size || distance <= std::abs(prev.x - mx) + std::abs(prev.y - my)) return false;
+        for (int i = 0; i < size; ++i) {
+            const int x = cell.x + (cell.x == prev.x ? i : cell.x > prev.x ? size - 1 : 0);
+            const int y = cell.y + (cell.y == prev.y ? i : cell.y > prev.y ? size - 1 : 0);
+            if (!IsAbsenceWall(nsh, 1, x, y)) return false;
+        }
+        return IsAbsenceWall(nsh, 1, cell.x + size / 2, cell.y + size / 2);
+    };
+
     while (sme < cnt) {
         //        if (sme >= maxmax || cnt >=maxmax) break;
 
@@ -1555,8 +1478,11 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
                     break;
             }
             smm = MoveGet(tp.x, tp.y);
-            if ((sme != 0 || (smart && !(smm2->m_Stop & nsh_mask))) && (smm->m_Stop & nsh_mask)) {
-                continue;
+            if (smm->m_Stop & nsh_mask) {
+                if (exiting) {
+                    if (!(smm2->m_Stop & nsh_mask) || !clear_edge(m_MapPoint[sme], tp)) continue;
+                }
+                else if (sme != 0) continue;
             }
             if (smm->m_Find >= 0 && (smm2->m_Find + smm->m_Weight) >= smm->m_Find)
                 continue;
@@ -1691,7 +1617,8 @@ void CMatrixMapLogic::SetZoneAccess(int *list, int cnt, bool value) {
 
 int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrixRoadRoute *route, int routeno,
                                     int *path,
-                                    [[maybe_unused]] bool test, unsigned shared) {
+                                    [[maybe_unused]] bool test) {
+    SimProfile::Scope profile(SimProfile::Path);
 #if (defined _DEBUG) && !(defined _RELDEBUG)
     if (test && !g_TestLocal)
         CHelper::DestroyByGroup(100);
@@ -1700,14 +1627,6 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
     if (zstart == zend)
         return 0;
 
-    if (Mods::switches().smart_routes) {
-        const unsigned own = 1u << nsh;
-        if (shared & ~own) {
-            const int length = ZoneRoute(m_RN, shared | own, zstart, zend, path);
-            if (length) return length;
-        }
-        return ZoneRoute(m_RN, own, zstart, zend, path);
-    }
     PrepareBuf();
 
     for (int i = 0; i < m_RN.m_Zone[zstart].m_NearZoneCnt; i++) {  // Если конец в соседней зоне
@@ -1766,20 +1685,17 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
     int curzone, newzone, cnt, u, sme, level, next, zonefindok;
     SMatrixMapZone *zone2;
 
-    cnt = m_RN.m_ZoneCnt;
-    SMatrixMapZone *zone = m_RN.m_Zone;
-    while (cnt) {
-        zone->m_FPLevel = 0;
-        zone++;
-        cnt--;
-    }
-
+    // Search levels are private to this query. Clear contiguous integers instead
+    // of touching every road-network zone, even for a short route.
+    static thread_local std::vector<int> levels;
+    levels.assign(m_RN.m_ZoneCnt, 0);
+    SMatrixMapZone *zone;
     // Ищем путь от конца до дороги или до начально зоны
     sme = 0;
     level = 1;
     cnt = 1;
     m_ZoneIndex[0] = zend;
-    m_RN.m_Zone[zend].m_FPLevel = level;
+    levels[zend] = level;
     level++;
     next = cnt;
 
@@ -1796,14 +1712,14 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                 sme = cnt;
                 break;
             }
-            if (zone2->m_FPLevel)
+            if (levels[newzone])
                 continue;
             if (zone2->m_Move & (1 << nsh))
                 continue;
 
             m_ZoneIndex[cnt] = newzone;
             cnt++;
-            zone2->m_FPLevel = level;
+            levels[newzone] = level;
         }
 
         sme++;
@@ -1830,13 +1746,13 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                     continue;
                 newzone = zone->m_NearZone[i];
                 zone2 = m_RN.m_Zone + newzone;
-                if (zone2->m_FPLevel <= 0)
+                if (levels[newzone] <= 0)
                     continue;
-                if (zone2->m_FPLevel < level) {
+                if (levels[newzone] < level) {
                     curzone = newzone;
                     path[cnt] = newzone;
                     cnt++;
-                    level = zone2->m_FPLevel;
+                    level = levels[newzone];
                     break;
                 }
             }
@@ -1858,11 +1774,11 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                     continue;
                 newzone = zone->m_NearZone[i];
                 zone2 = m_RN.m_Zone + newzone;
-                if (zone2->m_FPLevel <= 0)
+                if (levels[newzone] <= 0)
                     continue;
-                if (zone2->m_FPLevel < level) {
+                if (levels[newzone] < level) {
                     curzone = newzone;
-                    level = zone2->m_FPLevel;
+                    level = levels[newzone];
 
                     if (!zone2->m_Access) {
                         zone2->m_Access = true;
@@ -1893,12 +1809,12 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
 
     // Ищем путь от начала до дороги
     for (int i = 0; i < cnt; i++)
-        m_RN.m_Zone[m_ZoneIndex[i]].m_FPLevel = 0;
+        levels[m_ZoneIndex[i]] = 0;
     sme = 0;
     level = 1;
     cnt = 1;
     m_ZoneIndex[0] = zstart;
-    m_RN.m_Zone[zstart].m_FPLevel = level;
+    levels[zstart] = level;
     level++;
     next = cnt;
 
@@ -1915,14 +1831,14 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                 sme = cnt;
                 break;
             }
-            if (zone2->m_FPLevel)
+            if (levels[newzone])
                 continue;
             if (zone2->m_Move & (1 << nsh))
                 continue;
 
             m_ZoneIndex[cnt] = newzone;
             cnt++;
-            zone2->m_FPLevel = level;
+            levels[newzone] = level;
         }
 
         sme++;
@@ -1947,11 +1863,11 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                     continue;
                 newzone = zone->m_NearZone[i];
                 zone2 = m_RN.m_Zone + newzone;
-                if (zone2->m_FPLevel <= 0)
+                if (levels[newzone] <= 0)
                     continue;
-                if (zone2->m_FPLevel < level) {
+                if (levels[newzone] < level) {
                     curzone = newzone;
-                    level = zone2->m_FPLevel;
+                    level = levels[newzone];
 
                     if (!zone2->m_Access) {
                         zone2->m_Access = true;
@@ -1982,7 +1898,7 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
 
     // Ищем путь от конца до начала
     for (int i = 0; i < cnt; i++)
-        m_RN.m_Zone[m_ZoneIndex[i]].m_FPLevel = 0;
+        levels[m_ZoneIndex[i]] = 0;
 
 #if (defined _DEBUG) && !(defined _RELDEBUG)
     if (test && !g_TestLocal) {
@@ -2028,7 +1944,7 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
     level = 1;
     cnt = 1;
     m_ZoneIndex[0] = zend;
-    m_RN.m_Zone[zend].m_FPLevel = level;
+    levels[zend] = level;
     level++;
     next = cnt;
 
@@ -2045,7 +1961,7 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                 sme = cnt;
                 break;
             }
-            if (zone2->m_FPLevel)
+            if (levels[newzone])
                 continue;
             if (!zone2->m_Access)
                 continue;
@@ -2054,7 +1970,7 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
 
             m_ZoneIndex[cnt] = newzone;
             cnt++;
-            zone2->m_FPLevel = level;
+            levels[newzone] = level;
         }
 
         sme++;
@@ -2081,13 +1997,13 @@ int CMatrixMapLogic::FindPathInZone(int nsh, int zstart, int zend, const CMatrix
                     continue;
                 newzone = zone->m_NearZone[i];
                 zone2 = m_RN.m_Zone + newzone;
-                if (zone2->m_FPLevel <= 0)
+                if (levels[newzone] <= 0)
                     continue;
-                if (zone2->m_FPLevel < level) {
+                if (levels[newzone] < level) {
                     curzone = newzone;
                     path[cnt] = newzone;
                     cnt++;
-                    level = zone2->m_FPLevel;
+                    level = levels[newzone];
                     break;
                 }
             }
@@ -2336,23 +2252,6 @@ int CMatrixMapLogic::OptimizeMovePath(int nsh, int size, int cnt, CPoint *path) 
     //	cnt=OptimizeMovePath_Delete(cnt,path,0,os[0].ibegin);
 
     cnt = OptimizeMovePathSimple(nsh, size, cnt, path);
-    if (Mods::switches().smart_routes && cnt > 2 && ZoneDistance(path[0], path[cnt - 1]) >= size * 30) {
-        // The original pass stops at the first blocked shortcut. Look past it on open terrain.
-        for (int i = 0; i + 2 < cnt; ++i) {
-            for (int j = std::min(i + 8, cnt - 1); j > i + 1; --j) {
-                int original = 0;
-                for (int k = i; k < j; ++k) original += ZoneDistance(path[k], path[k + 1]);
-                if (ZoneDistance(path[i], path[j]) * 10 >= original * 9) continue;
-                if (!ClearSegment(path[i].x, path[i].y, path[j].x, path[j].y, [&](int x, int y) {
-                        return IsAbsenceWall(nsh, size, x, y) && MoveGet(x, y)->m_Weight < 10 &&
-                               IsAbsenceWall(nsh, size, x - 1, y) && IsAbsenceWall(nsh, size, x + 1, y) &&
-                               IsAbsenceWall(nsh, size, x, y - 1) && IsAbsenceWall(nsh, size, x, y + 1);
-                    })) continue;
-                cnt = OptimizeMovePath_Delete(cnt, path, i, j);
-                break;
-            }
-        }
-    }
     //	cnt=RandomizeMovePath(nsh,size,cnt,path);
 
     return cnt;
@@ -2897,6 +2796,7 @@ static bool Egg2(
 }
 
 void CMatrixMapLogic::Takt(int step) {
+    SimProfile::Tick tickProfile(GetTime());
     DTRACE();
 
     if (g_RangersInterface) {
@@ -3125,6 +3025,7 @@ void CMatrixMapLogic::Takt(int step) {
     if ((GetTime() - m_GatherInfoLast) > 100) {
         m_GatherInfoLast = GetTime();
 
+        SimProfile::Scope gatherProfile(SimProfile::Gather);
         GatherInfo(0);
         GatherInfo(1);
         //        GatherInfo(2);
@@ -3132,6 +3033,7 @@ void CMatrixMapLogic::Takt(int step) {
     DCP();
 
     int portions = step / LOGIC_TAKT_PERIOD;
+    SimProfile::Scope profile(SimProfile::Objects);
 
     for (int cnt = 0; cnt < portions; cnt++) {
         CMatrixMapStatic::ProceedLogic(LOGIC_TAKT_PERIOD);
@@ -3145,6 +3047,7 @@ void CMatrixMapLogic::Takt(int step) {
     }
     DCP();
 
+    profile.set(SimProfile::Sides);
     while (GetTime() > m_TaktNext) {
         m_TaktNext += LOGIC_TAKT_PERIOD;
         // CMatrixMapStatic::ProceedLogic(LOGIC_TAKT_PERIOD);
@@ -3156,12 +3059,14 @@ void CMatrixMapLogic::Takt(int step) {
 
     DCP();
 
+    profile.set(SimProfile::Driven);
     // Robots driven directly take their step here, after the sides' logic (ProceedLogic skips them). A driven
     // turret takes its step in ProceedLogic as any other.
     for (int i = 0; i < m_SideCnt; i++)
         m_Side[i].TaktDrivenRobots(step);
     DCP();
 
+    profile.set(SimProfile::Other);
     CMatrixMap::Takt(step);  // graphic takts after logic takt
 
     DCP();

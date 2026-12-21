@@ -19,4 +19,4 @@ DescriptionEn=- Robots with the Reparator head (not in the game) repair themselv
 DescriptionEn=- Only a person's side calls reinforcements.
 Author=Planetary Battles Online, по PBHelpFromAbove для Universe (Klaxons)
 Kind=battle
-Default=on
+Default=off

@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixMap.hpp"
+#include "MapDraw.hpp"
 #include "ShaderRender.hpp"
 #include "MatrixLoadProgress.hpp"
 #include "Common.hpp"
@@ -2140,6 +2141,7 @@ void CMatrixMap::InitObjectsLights(void) {
             ((CMatrixMapObject *)item)->m_Graph->InitLights(CMatrixEffect::GetBBTexI(BBT_POINTLIGHT));
         }
     }
+    PrepareMapGroups(m_AllObjects);
 }
 
 void CMatrixMap::CreatePoolDefaultResources(bool loading) {
@@ -2254,6 +2256,7 @@ void CMatrixMap::CreatePoolDefaultResources(bool loading) {
 }
 
 void CMatrixMap::ReleasePoolDefaultResources(void) {
+    ClearMapDrawCache();
     DTRACE();
     random::CosmeticScope cosmetic;
 

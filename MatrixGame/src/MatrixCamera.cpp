@@ -750,14 +750,13 @@ void CMatrixCamera::BeforeDraw(void) {
         D3DXMatrixInverse(&m_MatView, NULL, &m_MatViewInversed);
     }
 
-    // The far view: the near clip plane follows the camera's height above the ground. At 1 the depth buffer told apart
+    // At every draw distance the near clip plane follows the camera's height above the ground. At 1 the depth buffer told apart
     // only 1-2 units at the distances a far zoom sees, and what lies on the ground (its surfaces, the liquid) fought the
     // ground there, flickering as the camera moved. Over a robot or a turret driven too (the camera above and behind
     // it is farther from it than from the ground under itself); not from inside one (first person) or the fly camera.
-    const auto near_plane = ModHooks::hooks().near_plane;
+
     const bool outside = !m_FirstPerson && !FLAG(g_MatrixMap->m_Flags, MMFLAG_FLYCAM);
-    const float near_clip = Mods::switches().far_view && near_plane && outside
-                                ? near_plane(m_MatViewInversed._43 - ground) : 1.0f;
+    const float near_clip = outside ? std::max(1.f, (m_MatViewInversed._43 - ground) * .15f) : 1.0f;
     if (near_clip != m_Near) {
         m_Near = near_clip;
         D3DXMatrixPerspectiveFovLH(&m_MatProj, CAM_HFOV, float(g_ScreenX) * _res_y_inversed, m_Near, MAX_VIEW_DISTANCE);

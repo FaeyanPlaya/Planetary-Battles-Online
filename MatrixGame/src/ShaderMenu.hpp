@@ -88,6 +88,9 @@ public:
 
     // The list: on or off as the person has it now (applied with Done), the pack chosen, the keys' row.
     bool on() const { return m_Pending.on; }
+    bool setting_on(int index) const {
+        return ShaderPacks::setting_value(*pack(), pack()->settings[index], m_Pending.settings) == L"On";
+    }
     int chosen() const { return m_Chosen; }
     int focus() const { return m_Focus; }  // -1: the Shaders row; else a pack
     int list_top() const { return m_ListTop; }

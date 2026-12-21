@@ -10,6 +10,7 @@
 #include <math.h>
 
 #include "MatrixEffectDust.hpp"
+#include "DustMotion.hpp"
 #include "CosmeticRandom.hpp"  // visual-only effects: last include
 
 #define DUST_R1      5
@@ -18,10 +19,9 @@
 #define DUST_R2_VAR  7
 #define DUST_C1      0x4F888888
 #define DUST_C2      0x00777777
-#define DUST_SPEED_K 1.5f
 
 CMatrixEffectDust::CMatrixEffectDust(const D3DXVECTOR2 &pos, const D3DXVECTOR2 &adddir, float ttl)
-  : CMatrixEffect(), m_TTL(ttl), m_AddSpeed(adddir) {
+  : CMatrixEffect(), m_Origin(pos), m_AddSpeed(adddir), m_TTL(ttl) {
     DTRACE();
     m_EffectType = EFFECT_DUST;
 
@@ -42,7 +42,6 @@ CMatrixEffectDust::CMatrixEffectDust(const D3DXVECTOR2 &pos, const D3DXVECTOR2 &
                 NULL);
 
         m_BBoards[i].m_Intense = false;
-        m_Dirs[i] *= DUST_SPEED_K;
     }
 }
 CMatrixEffectDust::~CMatrixEffectDust() {
@@ -76,13 +75,15 @@ void CMatrixEffectDust::Draw() const
 
 void CMatrixEffectDust::Takt(float time) {
     DTRACE();
-    float mul = (float)(pow(0.996, double(time)));
+    const float age = m_TTL - std::max(0.0f, m_BBoards[0].m_TTL - time);
+    const float radius = DustMotion::radius(age);
     int bz = 0;
     for (int i = 0; i < DUST_BILLS_CNT; ++i) {
-        *(D3DXVECTOR2 *)&m_BBoards[i].m_Mat._41 += m_Dirs[i] + m_AddSpeed;
+        auto &mat = m_BBoards[i].m_Mat;
+        mat._41 = DustMotion::position(m_Origin.x, m_Dirs[i].x, radius, m_AddSpeed.x, age);
+        mat._42 = DustMotion::position(m_Origin.y, m_Dirs[i].y, radius, m_AddSpeed.y, age);
         m_BBoards[i].m_Mat._43 = g_MatrixMap->GetZ(m_BBoards[i].m_Mat._41, m_BBoards[i].m_Mat._42) + 0.1f;
 
-        m_Dirs[i] *= mul;
         m_BBoards[i].m_TTL -= time;
         if (m_BBoards[i].m_TTL < 0)
             m_BBoards[i].m_TTL = 0.0f;

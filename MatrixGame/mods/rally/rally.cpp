@@ -1,6 +1,6 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 // Точка сбора (Rally point), a battle mod: rally.dll in mods\rally. A person selects a base and right-clicks the
-// ground: the robots it builds afterwards drive to that point and wait there (the original sent them to a free place
+// ground, scenery or another building. Robots built afterwards drive there and wait (the original used a free place
 // near the base). A right click on the base itself clears its point. Each base has its own; a captured base loses it.
 // A Rally command (RallyPoint). The tests build this file into themselves (PBO_MOD_STATIC).
 #include "ModApi.hpp"
@@ -42,15 +42,22 @@ bool issue_rally(CMatrixSideUnit &side, CMatrixMapStatic *clicked, const D3DXVEC
         !side.m_ActiveObject->IsBase() || side.m_ActiveObject->GetSide() != side.m_Id)
         return false;
     const bool clear = clicked == side.m_ActiveObject;
-    if (!clear && clicked != TRACE_STOP_LANDSCAPE)
+    const bool building = IS_TRACE_STOP_OBJECT(clicked) && clicked->IsLiveBuilding();
+    const bool surface = IS_TRACE_STOP_OBJECT(clicked) && clicked->GetObjectType() == OBJECT_TYPE_MAPOBJECT;
+    if (!clear && !building && !surface && clicked != TRACE_STOP_LANDSCAPE)
         return false;
+    D3DXVECTOR3 point = at;
+    if (building && !clear) {
+        const auto &pad = clicked->AsBuilding()->m_Pos;
+        point = D3DXVECTOR3(pad.x, pad.y, g_MatrixMap->GetZ(pad.x, pad.y));
+    }
     Commands::Command command;
     command.side = side.m_Id;
     command.type = Commands::Type::Rally;
     command.target = side.m_ActiveObject->GetSimId();
-    command.x = at.x;
-    command.y = at.y;
-    command.params = {clear ? 0 : 1};
+    command.x = point.x;
+    command.y = point.y;
+    command.params = {clear ? 0 : (surface || building ? 2 : 1)};
     Commands::issue(command);
     // The game's own menu text tells its language; without it (test data), the original Russian.
     const auto replaces = g_MatrixData->BlockGetNE(PAR_REPLACE);
@@ -60,12 +67,12 @@ bool issue_rally(CMatrixSideUnit &side, CMatrixMapStatic *clicked, const D3DXVEC
     if (!clear) {
         // This client's interface only: the effect's randoms come from the cosmetic stream.
         random::CosmeticScope cosmetic;
-        CMatrixEffect::CreateMoveto(at);
+        CMatrixEffect::CreateMoveto(point);
     }
     return true;
 }
 
-// A Rally command: its base's point set (params 1, on the map's land) or cleared (0).
+// 0 clears, 1 targets land, 2 targets a surface or building over the underlying terrain.
 void rally_command(CMatrixSideUnit &side, const Commands::Command &command, CMatrixMapStatic *target) {
     if (!target || !target->IsLiveBuilding() || target->GetSide() != side.m_Id ||
         !target->AsBuilding()->IsBase() || command.params.size() != 1)
@@ -75,10 +82,10 @@ void rally_command(CMatrixSideUnit &side, const Commands::Command &command, CMat
         base->m_HasRally = false;
         return;
     }
-    // On the map's land: an order to the water or past the edge would send the robots nowhere.
+    // A floor mesh can cover water. Keep bounds checks for both kinds of point.
     const int x = TruncFloat(command.x * INVERT(GLOBAL_SCALE)), y = TruncFloat(command.y * INVERT(GLOBAL_SCALE));
     SMatrixMapUnit *unit = command.x < 0 || command.y < 0 ? NULL : g_MatrixMap->UnitGetTest(x, y);
-    if (!unit || !unit->IsLand())
+    if (!unit || (command.params[0] != 2 && !unit->IsLand()))
         return;
     base->m_HasRally = true;
     base->m_Rally = D3DXVECTOR2(command.x, command.y);

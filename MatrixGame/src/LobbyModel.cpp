@@ -49,6 +49,7 @@ int font_size(std::wstring_view font) {
 
 // The font drawn at the screen's scale: heavier Verdana, with the title in the Rangers face (capitals only).
 std::wstring sized_font(double scale, const wchar_t *font) {
+    if (std::wstring_view(font) == L"Font.Arrows") return L"Font.Arrows" + std::to_wstring(LobbyModel::px(scale, 16));
     const bool title = std::wstring_view(font) == L"Font.2Ranger";
     return (title ? L"Font.Title" : L"Font.Heavy") + std::to_wstring(std::max(6, LobbyModel::px(scale, font_size(font))));
 }
@@ -258,11 +259,11 @@ std::vector<int> map_order(const std::vector<MapRow> &maps, MapSort sort) {
         keys.push_back(sort_key(maps[i].name));
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        if (sort == MapSort::People) {
+        if (by_people(sort)) {
             const int ca = maps[a].capacity > 0 ? maps[a].capacity : 100, cb = maps[b].capacity > 0 ? maps[b].capacity : 100;
-            if (ca != cb) return ca < cb;
+            if (ca != cb) return sort == MapSort::PeopleDesc && ca != 100 && cb != 100 ? ca > cb : ca < cb;
         }
-        return keys[a] < keys[b];
+        return sort == MapSort::NameDesc ? keys[a] > keys[b] : keys[a] < keys[b];
     });
     return order;
 }
@@ -371,14 +372,16 @@ Hit hit(const Screen &s, int x, int y) {
             if (x >= Layout::list_x + Layout::list_width - Layout::pager_width) return {.page = 1};
             return {};
         }
-        if (y < Layout::first_row_y) return {};
+        if (y < Layout::first_row_y)
+            return {.all_mods = s.host && battle_rows(s) > 0 && y >= Layout::header_y &&
+                                x >= Layout::list_x + Layout::list_width - Layout::toggle_size};
         const int row = (y - Layout::first_row_y) / Layout::row_height;
         const int index = s.mods_page * (Layout::visible_rows / Layout::mod_rows) + row / Layout::mod_rows;
         if (row >= Layout::visible_rows || index >= battle_rows(s)) return {};
         return {.mod = index, .info = x >= Layout::info_x && x < Layout::info_x + Layout::info_size};
     }
     if (y >= Layout::header_y && y < Layout::first_row_y)
-        return {.sort = int(x < Layout::list_x + Layout::list_width - 60 ? MapSort::Name : MapSort::People)};
+        return {.sort = int(x < Layout::list_x + Layout::list_width - 80 ? MapSort::Name : MapSort::People)};
     if (y >= Layout::pager_y && y < Layout::pager_y + Layout::row_height) {
         if (!s.cooperative && people(s) > 4) return {};
         if (x < Layout::list_x + Layout::pager_width) return {.page = -1};
@@ -557,10 +560,14 @@ std::wstring hint_template(const Screen &s) {
                  L"Font.2Ranger", text_color(), 0, Layout::title_y, Layout::width, 1);
 
     if (s.mods_view) {
-        // The battle mods, each a name with its switch and a line of what it does; the host's are its to switch.
-        result += el(s, s.host ? text(l, L"Battle mods (click: on/off)", L"\u041c\u043e\u0434\u044b \u0431\u043e\u044f (\u0449\u0435\u043b\u0447\u043e\u043a: \u0432\u043a\u043b/\u0432\u044b\u043a\u043b)")
-                                : text(l, L"Battle mods (the host chooses)", L"\u041c\u043e\u0434\u044b \u0431\u043e\u044f (\u0432\u044b\u0431\u0438\u0440\u0430\u0435\u0442 \u0445\u043e\u0441\u0442)"),
-                     L"Font.2Small", legend_color(), Layout::list_x + 12, Layout::header_y, Layout::list_width - 12, 0);
+        const bool any_on = std::any_of(s.mods.begin(), s.mods.begin() + battle_rows(s),
+                                        [](const ModRow &m) { return m.on; });
+        result += el(s, text(l, L"Battle mods", L"Моды боя"), L"Font.2Normal",
+                     any_on ? selected_color() : s.host ? text_color() : disabled_color(),
+                     Layout::list_x, Layout::header_y, Layout::list_width - Layout::toggle_size, 0);
+        if (battle_rows(s))
+            result += row_button(s, Layout::list_x + Layout::list_width - Layout::toggle_size,
+                                 Layout::header_y, Layout::toggle_size, toggle_bitmap(any_on));
         constexpr int per_page = Layout::visible_rows / Layout::mod_rows;
         if (battle_rows(s) == 0)
             result += el(s, text(l, L"No mods: put them in mods beside the game", L"\u041c\u043e\u0434\u043e\u0432 \u043d\u0435\u0442: \u043f\u0430\u043f\u043a\u0430 mods \u0440\u044f\u0434\u043e\u043c \u0441 \u0438\u0433\u0440\u043e\u0439"),
@@ -580,12 +587,24 @@ std::wstring hint_template(const Screen &s) {
     else {
         // Maps: the ones that do not take everyone are greyed and cannot be chosen. The headers choose the
         // order; the chosen one is in the selection's colour.
-        result += el(s, text(l, L"Map", L"\u041a\u0430\u0440\u0442\u0430"), L"Font.2Small",
-                     s.sort == MapSort::Name ? selected_color() : legend_color(), Layout::list_x + 12, Layout::header_y,
-                     Layout::list_width - 60, 0);
-        result += el(s, text(l, L"People", L"\u0418\u0433\u0440\u043e\u043a\u043e\u0432"), L"Font.2Small",
-                     s.sort == MapSort::People ? selected_color() : legend_color(),
-                     Layout::list_x + Layout::list_width - 60, Layout::header_y, 60, 2);
+        const bool people_sort = by_people(s.sort);
+        const std::wstring arrow = s.sort == MapSort::NameDesc || s.sort == MapSort::PeopleDesc ? L"↓" : L"↑";
+        const std::wstring map_label = text(l, L"Map", L"Карта");
+        const std::wstring people_label = text(l, L"People", L"Игроков");
+        result += el(s, map_label,
+                     L"Font.2Small", people_sort ? legend_color() : selected_color(),
+                     Layout::list_x + 12, Layout::header_y, Layout::list_width - 92, 0);
+        result += el(s, people_label,
+                     L"Font.2Small", people_sort ? selected_color() : legend_color(),
+                     Layout::list_x + Layout::list_width - 80, Layout::header_y, 80, 2);
+        // Verdana has no arrow glyphs. Place the symbol alongside the measured heading.
+        const auto &heading = people_sort ? people_label : map_label;
+        const int heading_width = s.text_width
+            ? int(std::ceil(s.text_width(heading, sized_font(s, L"Font.2Small").c_str()) / s.scale))
+            : int(heading.size()) * 8;
+        const int arrow_x = people_sort ? Layout::list_x + Layout::list_width - heading_width - 20
+                                        : Layout::list_x + 12 + heading_width + 2;
+        result += el(s, arrow, L"Font.Arrows", selected_color(), arrow_x, Layout::header_y - 1, 18, 1);
         const int first = s.page * Layout::visible_rows;
         for (int row = 0; row < Layout::visible_rows && first + row < int(s.maps.size()); ++row) {
             const int index = map_at(s, first + row);

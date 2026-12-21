@@ -1,50 +1,23 @@
-#include <array>
-#include <chrono>
+#pragma once
 
-template<size_t _size>
+#include <chrono>
+#include <deque>
+
 class fps_counter
 {
 public:
-    using clock = std::chrono::high_resolution_clock;
+    using clock = std::chrono::steady_clock;
 
-    void operator ++ (int)
+    void record(clock::time_point now = clock::now())
     {
-        clock::time_point tp = clock::now();
-
-        if (_full)
-        {
-            ++_left %= _size;
-        }
-
-        while (_left != _right && _values[_left] < tp - period)
-        {
-            ++_left %= _size;
-            _full = false;
-        }
-
-        _values[_right] = tp;
-
-        ++_right %= _size;
-
-        _full = _right == _left;
+        const auto cutoff = now - std::chrono::seconds(1);
+        while (!frames.empty() && frames.front() <= cutoff)
+            frames.pop_front();
+        frames.push_back(now);
     }
 
-    size_t count()
-    {
-        std::make_signed_t<size_t> fps = _right - _left + _full * _size;
-        return (fps >= 0) ? fps : _size + fps;
-    }
-
-    void clear()
-    {
-        _left = _right = 0;
-    }
+    int count() const { return static_cast<int>(frames.size()); }
 
 private:
-    static constexpr clock::duration period = std::chrono::seconds(1);
-
-    std::array<clock::time_point, _size> _values;
-    size_t _left{0};
-    size_t _right{0};
-    bool _full{false};
+    std::deque<clock::time_point> frames;
 };

@@ -103,6 +103,14 @@ Change plan(Mode current, Mode fullscreen, bool mode_pending, std::optional<Mode
     return change;
 }
 
+std::optional<RECT> menu_rect(Size render, Size client) {
+    if (client == render || client.width <= 0 || client.height <= 0 ||
+        client.width > render.width || client.height > render.height) return std::nullopt;
+    const int left = (render.width - client.width) / 2;
+    const int top = (render.height - client.height) / 2;
+    return RECT{left, top, left + client.width, top + client.height};
+}
+
 int map_coordinate(int position, int client_extent, int render_extent) {
     if (client_extent <= 1 || render_extent <= 1) return 0;
     const int result = static_cast<int>(static_cast<int64_t>(position) * (render_extent - 1) / (client_extent - 1));

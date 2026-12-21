@@ -44,6 +44,7 @@ struct Change {
 };
 Change plan(Mode current, Mode fullscreen, bool mode_pending, std::optional<Mode> requested, Size current_size,
             std::optional<Size> requested_size);
+std::optional<RECT> menu_rect(Size render, Size client);
 int map_coordinate(int position, int client_extent, int render_extent);
 
 struct Shortcut {

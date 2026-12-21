@@ -15,6 +15,6 @@ DescriptionEn=- Bases and factories don't draw it off: it seeks robots, flyers a
 DescriptionEn=- For robots' and missile turrets' missiles.
 Author=Planetary Battles Online
 Kind=battle
-Default=on
+Default=off
 Dll=homing.dll
 Switches=HomingMissiles

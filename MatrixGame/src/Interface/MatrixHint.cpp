@@ -881,6 +881,16 @@ void CMatrixHint::DrawNow(void) {
     adh();
 }
 
+bool CMatrixHint::VisibleHintsFit(const RECT &area) {
+    for (const auto *hint : m_hints) {
+        if (!hint->IsVisible()) continue;
+        if (hint->m_PosX < area.left || hint->m_PosY < area.top ||
+            hint->m_PosX + hint->Scaled(hint->m_Width) > area.right ||
+            hint->m_PosY + hint->Scaled(hint->m_Height) > area.bottom) return false;
+    }
+    return true;
+}
+
 void CMatrixHint::DrawAll(void) {
     bdh();
 

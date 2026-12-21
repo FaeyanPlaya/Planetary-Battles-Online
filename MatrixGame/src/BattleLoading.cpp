@@ -57,17 +57,23 @@ bool paint(HWND window) noexcept {
         FillRect(dc, &area, background);
         DeleteObject(background);
     }
-    SetBkMode(dc, TRANSPARENT);
+    // Match the native size, face and weight of the D3D Font.Heavy14 fallback.
+    SetBkColor(dc, RGB(20, 35, 44));
+    SetBkMode(dc, OPAQUE);
     SetTextColor(dc, RGB(225, 242, 245));
-    const auto font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+    const HFONT label_font = CreateFontW(14, 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+        DEFAULT_PITCH, L"Verdana");
+    const auto font = SelectObject(dc, label_font ? HGDIOBJ(label_font) : GetStockObject(DEFAULT_GUI_FONT));
     DrawTextW(dc, label(screen.russian), -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, font);
+    if (label_font) DeleteObject(label_font);
     EndPaint(window, &update);
     return true;
 }
 
 const wchar_t *label(bool russian) noexcept {
-    return russian ? L"\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u0431\u0438\u0442\u0432\u044b..." : L"Loading battle...";
+    return russian ? L"\u0417\u0430\u0433\u0440\u0443\u0437\u043a\u0430" : L"Loading";
 }
 
 bool show(HWND game_window, bool russian) noexcept {

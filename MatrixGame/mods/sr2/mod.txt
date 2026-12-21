@@ -20,4 +20,4 @@ DescriptionEn=- The Blocker head adds 30 hit points (HD: 50), the Firewall costs
 DescriptionEn=- The maps' resources are unchanged.
 Author=Planetary Battles Online, по PBSR2Balance для Universe (Klaxons)
 Kind=battle
-Default=on
+Default=off

@@ -73,6 +73,12 @@ void CMatrixEffectSmoke::Draw(void) const
 
     i = 0;
     while (i < m_PuffCnt) {
+        // Only visible puffs need billboard appearance. Motion and RNG stay in Takt.
+        float life = m_Puffs[i].m_PuffTTL / m_PuffTTL;
+        m_Puffs[i].m_Puff.SetAlpha((BYTE)Float2Int((m_Color >> 24) * life));
+        float a = M_PI_MUL(life * m_Speed * 25);
+        SET_SIGN_FLOAT(a, (i & 1));
+        m_Puffs[i].m_Puff.SetAngle(m_Puffs[i].m_PuffAngle + a, 0, 0);
         m_Puffs[i].m_Puff.Sort(g_MatrixMap->m_Camera.GetViewMatrix());
         ++i;
     }
@@ -120,25 +126,12 @@ void CMatrixEffectSmoke::Takt(float step) {
         m_Puffs[i].m_Puff.m_Pos.z += dtime * m_Speed * (5 + (m_Puffs[i].m_Puff.m_Pos.z - m_Puffs[i].m_PuffOrig.z));
         // if (m_Puff[i].m_Pos.z > m_MaxZ) m_MaxZ = m_Puff[i].m_Pos.z;
         m_Puffs[i].m_Puff.SetScale(LERPFLOAT(life, PUFF_SCALE2, PUFF_SCALE1));
-        m_Puffs[i].m_Puff.SetAlpha((BYTE)Float2Int((m_Color >> 24) * life));
-        float a = M_PI_MUL(life * m_Speed * 25);
-        SET_SIGN_FLOAT(a, (i & 1));
-        m_Puffs[i].m_Puff.SetAngle(m_Puffs[i].m_PuffAngle + a, 0, 0);
-
+        if (i == 0) m_Mins = m_Maxs = m_Puffs[i].m_Puff.m_Pos;
+        AddSphereToBox(m_Mins, m_Maxs, m_Puffs[i].m_Puff.m_Pos, m_Puffs[i].m_Puff.GetScale());
         ++i;
     }
 
-    // update bbox
-    if (m_PuffCnt > 0) {
-        m_Mins = m_Puffs[0].m_Puff.m_Pos;
-        m_Maxs = m_Mins;
-        i = 0;
-        while (i < m_PuffCnt) {
-            AddSphereToBox(m_Mins, m_Maxs, m_Puffs[i].m_Puff.m_Pos, m_Puffs[i].m_Puff.GetScale());
-            ++i;
-        }
-    }
-    else {
+    if (m_PuffCnt == 0) {
         m_Mins = m_Pos;
         m_Maxs = m_Pos;
     }
@@ -228,6 +221,14 @@ void CMatrixEffectFire::Draw(void) const {
 
     i = 0;
     while (i < m_PuffCnt) {
+        // Only visible puffs need billboard appearance. Motion and RNG stay in Takt.
+        float life = 1.0f - (m_Puffs[i].m_PuffTTL / m_PuffTTL);
+        byte a = (BYTE)Float2Int(255.0f * (KSCALE(life, 0.0f, 0.3f) - (KSCALE(life, 0.3f, 1.0f))));
+        // byte a = (BYTE)( 255.0f * (KSCALE(life,0.0f, 0.2f) ));
+        byte r = (BYTE)Float2Int((1.0f - KSCALE(life, 0.5f, 1.0f)) * 255);
+        byte g = (BYTE)Float2Int((1.0f - KSCALE(life, 0.0f, 1.0f)) * 255);
+        byte b = 10 + (BYTE)Float2Int((1.0f - KSCALE(life, 0.0f, 0.1f)) * 245);
+        m_Puffs[i].m_Puff.SetColor((a << 24) | (r << 16) | (g << 8) | b);
         m_Puffs[i].m_Puff.Sort(g_MatrixMap->m_Camera.GetViewMatrix());
         ++i;
     }
@@ -298,19 +299,11 @@ void CMatrixEffectFire::Takt(float step) {
 
     i = 0;
     while (i < m_PuffCnt) {
-        float life = 1.0f - (m_Puffs[i].m_PuffTTL / m_PuffTTL);
 
         m_Puffs[i].m_Puff.m_Pos.z += dtime * m_Speed * (10 + (m_Puffs[i].m_Puff.m_Pos.z - m_Puffs[i].m_PuffOrig.z));
         // if (m_Puff[i].m_Pos.z > m_MaxZ) m_MaxZ = m_Puff[i].m_Pos.z;
         m_Puffs[i].m_Puff.SetScale(PUFF_FIRE_SCALE);  //(1.0f - life) * (END_OF_LIFE_SCALE - 1.0f) + 1.0f;
         // m_Puff[i].SetAlpha((BYTE)(255 * life));
-
-        byte a = (BYTE)Float2Int(255.0f * (KSCALE(life, 0.0f, 0.3f) - (KSCALE(life, 0.3f, 1.0f))));
-        // byte a = (BYTE)( 255.0f * (KSCALE(life,0.0f, 0.2f) ));
-        byte r = (BYTE)Float2Int((1.0f - KSCALE(life, 0.5f, 1.0f)) * 255);
-        byte g = (BYTE)Float2Int((1.0f - KSCALE(life, 0.0f, 1.0f)) * 255);
-        byte b = 10 + (BYTE)Float2Int((1.0f - KSCALE(life, 0.0f, 0.1f)) * 245);
-        m_Puffs[i].m_Puff.SetColor((a << 24) | (r << 16) | (g << 8) | b);
 
         float xl = -m_DispFactor, xr = m_DispFactor;
         float yl = -m_DispFactor, yr = m_DispFactor;
@@ -336,20 +329,12 @@ void CMatrixEffectFire::Takt(float step) {
         m_Puffs[i].m_Puff.m_Pos.x += m_Puffs[i].m_PuffDir.x;
         m_Puffs[i].m_Puff.m_Pos.y += m_Puffs[i].m_PuffDir.y;
 
+        if (i == 0) m_Mins = m_Maxs = m_Puffs[i].m_Puff.m_Pos;
+        AddSphereToBox(m_Mins, m_Maxs, m_Puffs[i].m_Puff.m_Pos, m_Puffs[i].m_Puff.GetScale());
         ++i;
     }
 
-    // update bbox
-    if (m_PuffCnt > 0) {
-        m_Mins = m_Puffs[0].m_Puff.m_Pos;
-        m_Maxs = m_Mins;
-        i = 0;
-        while (i < m_PuffCnt) {
-            AddSphereToBox(m_Mins, m_Maxs, m_Puffs[i].m_Puff.m_Pos, m_Puffs[i].m_Puff.GetScale());
-            ++i;
-        }
-    }
-    else {
+    if (m_PuffCnt == 0) {
         m_Mins = m_Pos;
         m_Maxs = m_Pos;
     }

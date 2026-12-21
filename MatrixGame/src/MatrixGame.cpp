@@ -93,8 +93,13 @@ static bool standalone_russian() {
 namespace {
 void show_loading() {
     const bool russian = GameLanguage::russian();
-    if (!BattleLoading::show(g_Wnd, russian))
+    const bool painted = BattleLoading::show(g_Wnd, russian);
+    if (!painted)
         lgr.warning("Cannot paint the loading screen; continuing battle initialization");
+    // The title bar and taskbar can shrink a window below the render size.
+    // Keep the native WM_PAINT label instead of stretching it with Present.
+    if (painted && IsWindowVisible(g_Wnd) &&
+        (g_D3Dpp.Windowed || Display::current_mode() == Display::Mode::Windowed)) return;
     // Present through the game device when available. The window paint handler covers
     // the interval between devices and any repaint while initialization is in progress.
     if (!g_D3DD) return;
@@ -709,7 +714,7 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
         if (!Mods::apply(BattleRules::mods(), personal, missing, skipped))
             throw std::runtime_error("The battle needs mods this PC does not have: " + missing);
         if (!skipped.empty()) lgr.warning("Personal mods left out (not installed, or not built in): {}")(skipped);
-        SetViewScale(Mods::view_scale());  // the far view
+        SetViewScale(StandaloneSettings::current().view_scale());  // the far view
         // The battle mods' data (data.txt: SR2 balance, Help from above) laid over the game's, the battle's values
         // read again; without them the game's own (the last battle's are taken off first).
         std::vector<std::filesystem::path> data;
@@ -869,6 +874,7 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
     // one read at the start (else it draws on part of the back buffer and the rest stays black).
     settings.m_ResolutionX = g_ScreenX;
     settings.m_ResolutionY = g_ScreenY;
+    settings.m_VSync = standalone.values.vsync;  // May have changed in the startup menu.
 #endif
     ApplyVideoParams(settings);
 

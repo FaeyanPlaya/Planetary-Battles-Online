@@ -3,7 +3,12 @@
 // Licensed under GPLv2 or any later version
 // Refer to the LICENSE file included
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include "random.hpp"
+#include "SimProfile.hpp"
+#include "MapDraw.hpp"
 #include "MatrixMap.hpp"
 #include "MatrixMapStatic.hpp"
 #include "MatrixObject.hpp"
@@ -326,6 +331,8 @@ void CMatrixMapStatic::ProceedLogic(int takts) {
             //__int64 t1,t2;
             // EObjectType ot=ms->GetObjectType();
             // QueryPerformanceCounter((LARGE_INTEGER *)(&t1));
+            SimProfile::Scope profile(ms->IsRobot() ? SimProfile::Robots :
+                ms->IsBuilding() ? SimProfile::Buildings : ms->IsCannon() ? SimProfile::Cannons : SimProfile::Objects);
             ms->StaticTakt(takts);
             // QueryPerformanceCounter((LARGE_INTEGER *)(&t2));
             // tv[ot]+=t2-t1;
@@ -732,6 +739,54 @@ void CMatrixMapStatic::ShowGroups(void) {
 
 ///////////////////////////////////////////////////////////////////////////////////
 
+#include "MapDraw.inl"
+#include "EmbeddedVisibility.inl"
+
+void CheckEmbeddedVisibility(const std::vector<PCMatrixMapStatic> &objects) {
+    check_embedded(objects);
+}
+
+void PrepareMapGroups(const std::vector<CMatrixMapStatic *> &objects) {
+    membership.reserve(objects.size());
+    for (auto *o : objects) {
+        auto item = classify(o);
+        if (item.skin) group_for(item.prop, item.skin);
+        if ((item.occluder || item.skin) && item.prop->GetRadius()>0 && !prepared_view.slots.contains(item.prop))
+            prepared_view.add(item.prop,item.skin);
+    }
+    prepared_view.build();
+}
+
+void ClearMapDrawCache() {
+    membership.clear();
+    instanced.clear();
+    instance_groups.clear();
+    frame_groups.clear();
+    scratch.reset();
+    reset_probes();
+    module_states.clear();
+    module_groups.clear();
+    module_order.clear();
+    clear_lods();
+    save_interior();
+    interior_cache = {};
+    pending.clear();
+    placed.clear();
+    local_meshes.clear();
+    opaque_textures.clear();
+    ground_masks.clear();
+    masks.clear();
+    spatial = {};
+    pair_masks.clear();
+    prepared_view={};
+    for (auto &cache : cached_covers) cache.model = nullptr;
+    visual.clear();
+    merged.clear();
+    parents.clear();
+    clusters.clear();
+    cluster_levels.clear();
+}
+
 // sorting mechanics
 
 std::vector<PCMatrixMapStatic> CMatrixMapStatic::objects;
@@ -741,11 +796,12 @@ int CMatrixMapStatic::objects_rite;
 // How many of the nearest objects are drawn: the far view sees an area larger by its scale squared, so the
 // original's limit dropped its far objects before the fog.
 static int ObjectsPerScreen() {
-    const float scale = Mods::view_scale();
+    const float scale = StandaloneSettings::current().view_scale();
     return int(float(MAX_OBJECTS_PER_SCREEN) * scale * scale + 0.5f);
 }
 
 void CMatrixMapStatic::SortBegin(void) {
+    visual.clear();
     objects.clear();
     objects_left = 0;
     objects_rite = 0;
@@ -754,8 +810,8 @@ void CMatrixMapStatic::SortBegin(void) {
 // The objects in the order the original's insertion kept (by depth, equal ones in the order taken); past the
 // limit the farthest are not drawn.
 void CMatrixMapStatic::SortFinish(void) {
-    std::stable_sort(objects.begin(), objects.end(),
-                     [](const CMatrixMapStatic *a, const CMatrixMapStatic *b) { return a->m_Z < b->m_Z; });
+    static std::vector<PCMatrixMapStatic> scratch_order;
+    MapVisibility::sort_depth(objects,scratch_order,[](const CMatrixMapStatic *o){return o->m_Z;});
     if (objects.size() > size_t(ObjectsPerScreen()))
         objects.resize(ObjectsPerScreen());
     objects_rite = int(objects.size());
@@ -794,38 +850,50 @@ void CMatrixMapStatic::SortEndGraphicTakt(int step) {
 void CMatrixMapStatic::SortEndDraw(bool (*each)(const CMatrixMapStatic &)) {
     DTRACE();
 
-    for (int i = objects_left; i < objects_rite; ++i) {
-        if (each && !each(*objects[i]))
-            continue;
-        objects[i]->Draw();
-    }
+    const bool depth=CVectorObject::m_SetupDepthOnly!=nullptr;
+    module_pass=!module_states.empty() && !CVectorObject::m_SetupReflectionStages;
+    // Keep individual transforms in the shader pack's motion history.
+    module_batch=module_pass && StandaloneSettings::current().instancing &&
+                 (depth || (!each && !g_WorldDrawHook));
+    draw_visual(objects, each);
+    flush_modules(depth);
+}
+
+namespace {
+// Rebuilt after each object's BeforeDraw has prepared its shadow resources.
+// Camera occlusion never removes a caster. Its shadow can still reach visible ground.
+std::vector<PCMatrixMapStatic> stencilCasters, projectedRobots;
 }
 
 void CMatrixMapStatic::SortEndBeforeDraw(void) {
     DTRACE();
 
+    stencilCasters.clear();
+    projectedRobots.clear();
+    const float limit=DRAW_SHADOWS_DISTANCE_SQ;
     for (int i = objects_left; i < objects_rite; ++i) {
-        objects[i]->m_RemindCore.Use(FREE_TIME_PERIOD);
-        objects[i]->BeforeDraw();
+        auto *o=objects[i];
+        o->m_RemindCore.Use(FREE_TIME_PERIOD);
+        o->BeforeDraw();
+        if (!(o->m_CamDistSq<limit)) continue;
+        // The other projected shadows are submitted by terrain groups.
+        if (o->IsRobot()) projectedRobots.push_back(o);
+        if (o->GetObjectType()!=OBJECT_TYPE_MAPOBJECT ||
+            static_cast<CMatrixMapObject *>(o)->m_ShadowStencil) stencilCasters.push_back(o);
     }
+    prepare_visual(objects);
 }
 
 void CMatrixMapStatic::SortEndDrawShadowProj(void) {
     DTRACE();
 
-    for (int i = objects_left; i < objects_rite; ++i) {
-        if (objects[i]->m_CamDistSq < DRAW_SHADOWS_DISTANCE_SQ)
-            objects[i]->DrawShadowProj();
-    }
+    for (auto *o:projectedRobots) o->DrawShadowProj();
 }
 
 void CMatrixMapStatic::SortEndDrawShadowStencil(void) {
     DTRACE();
 
-    for (int i = objects_left; i < objects_rite; ++i) {
-        if (objects[i]->m_CamDistSq < DRAW_SHADOWS_DISTANCE_SQ)
-            objects[i]->DrawShadowStencil();
-    }
+    for (auto *o:stencilCasters) o->DrawShadowStencil();
 }
 
 void CMatrixMapStatic::Sort(const D3DXMATRIX &sort) {
@@ -837,6 +905,7 @@ void CMatrixMapStatic::Sort(const D3DXMATRIX &sort) {
     }  // already sorted
     m_LastVisFrame = g_MatrixMap->GetCurrentFrame();
 
+    ++RenderStats::frame.tested;
     // check visibility with frustum...
 
     if (IsFlyer()) {

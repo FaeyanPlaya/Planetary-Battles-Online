@@ -28,6 +28,7 @@ void set_exclusive_allowed(bool allowed);
 bool exclusive_allowed();
 // Queues a change of the rendering size (applied by apply_pending together with any mode switch).
 void request_size(int width, int height);
+void request_vsync(bool enabled);
 bool handle_shortcut(UINT message, WPARAM key, LPARAM flags);
 void focus_lost();
 void confine_cursor();
@@ -44,5 +45,7 @@ struct ResetSteps {
 // device keeps the requested size for ordinary recovery.
 HRESULT reset_to(Mode target, Size size, bool resources_ready, void (*release)(), void (*restore)(),
                  const ResetSteps &steps);
+// Present the startup menus at native pixel size when only empty margins would be lost.
+HRESULT present_menu(bool (*fits)(const RECT &));
 void map_mouse(UINT message, int &x, int &y);
 } // namespace Display

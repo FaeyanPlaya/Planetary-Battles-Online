@@ -7,6 +7,10 @@
 #include "InterfaceHide.hpp"
 #include "SimLab.hpp"
 #include "ShaderRender.hpp"
+#include "StandaloneRuntime.hpp"
+#include "RenderStats.hpp"
+#include <bit>
+#include <chrono>
 #include "ShaderPacks.hpp"
 #include "Interface/CHistory.h"
 #include "BattleNotice.hpp"
@@ -223,6 +227,7 @@ CFormMatrixGame::~CFormMatrixGame() {
 }
 
 void CFormMatrixGame::Enter(void) {
+    RenderStats::active = false;
     DTRACE();
     S3D_Default();
     D3DMATERIAL9 mtrl;
@@ -264,6 +269,50 @@ void CFormMatrixGame::Enter(void) {
 void CFormMatrixGame::Leave(void) {
     DTRACE();
     Shooter::release();
+}
+
+namespace {
+// Pace presentation only. Keep the simulation clock and multiplayer ticks independent of the cap.
+void pace_frame(int fps) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point next;
+    static int previous = 0;
+    if (fps <= 0) {
+        previous = 0;
+        return;
+    }
+    const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) / fps;
+    auto now = Clock::now();
+    if (fps != previous || now >= next) {
+        previous = fps;
+        next = now + period;
+        return;
+    }
+
+    struct FrameTimer {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION is not defined by older Windows SDKs.
+        HANDLE handle = nullptr;
+        FrameTimer() {
+            using CreateTimer = HANDLE(WINAPI *)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+            const auto create = std::bit_cast<CreateTimer>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateWaitableTimerExW"));
+            if (create) handle = create(nullptr, nullptr, 0x2, TIMER_MODIFY_STATE | SYNCHRONIZE);
+        }
+        ~FrameTimer() { if (handle) CloseHandle(handle); }
+    };
+    static FrameTimer timer;
+    while (now < next) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next - now).count();
+        LARGE_INTEGER due;
+        due.QuadPart = -(ns + 99) / 100;
+        if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
+            WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
+            Sleep(1);
+        now = Clock::now();
+    }
+    // Compensate for small timer overshoots, but never catch up a missed frame.
+    next = (now - next < period / 2 ? next : now) + period;
+}
 }
 
 void CFormMatrixGame::Draw(void) {
@@ -325,6 +374,41 @@ void CFormMatrixGame::Draw(void) {
             );
     }
 
+    const bool stats = StandaloneSettings::current().render_stats;
+    if (stats && !RenderStats::active) RenderStats::cpu = RenderStats::gpu = 0;
+    if (stats && std::getenv("PBO_SHADER_TIMING")) {
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point last;
+        static std::vector<double> samples;
+        const auto now = Clock::now();
+        static int warmup;
+        if (!RenderStats::active) {
+            samples.clear();
+            warmup = 120; // exclude loading and the first shader compilations
+        }
+        if (warmup > 0) --warmup;
+        else if (last != Clock::time_point{})
+            samples.push_back(std::chrono::duration<double, std::milli>(now - last).count());
+        last = now;
+        if (samples.size() == 1000) {
+            std::sort(samples.begin(), samples.end(), std::greater<>());
+            auto fps = [&](int n) {
+                double sum = 0;
+                for (int i = 0; i < n; ++i) sum += samples[i];
+                return 1000. * n / std::max(.001, sum);
+            };
+            lgr.notice("Frame pacing: {:.2f} fps, 1% low {:.2f}, 0.1% low {:.2f}, available texture memory {} MiB")(
+                fps(1000), fps(10), fps(1), g_D3DD->GetAvailableTextureMem() >> 20);
+            lgr.notice("Frame sample: CPU {:.2f} ms, GPU {:.2f} ms, simulation {:.2f} ms, {} model draws, {} triangles, {} trimmed")(
+                RenderStats::cpu, RenderStats::gpu, RenderStats::simulation, RenderStats::frame.draws,
+                RenderStats::frame.triangles, RenderStats::frame.trimmed);
+            samples.clear();
+        }
+    }
+    RenderStats::active = stats;
+    const auto render_start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    RenderStats::simulation = RenderStats::frame.simulation;
+    RenderStats::frame = {};
     ShaderRender::timing_frame_begin();
     ShaderRender::time_begin(ShaderRender::Part::Preparation);
     g_MatrixMap->BeforeDraw();
@@ -375,6 +459,10 @@ void CFormMatrixGame::Draw(void) {
     if (m_Placing && !InterfaceHide::hidden()) DrawPlacement();
     ASSERT_DX(g_D3DD->EndScene());
     ShaderRender::timing_frame_end();
+    if (stats) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-render_start).count();
+        RenderStats::cpu = RenderStats::cpu > 0 ? .9 * RenderStats::cpu + .1 * ms : ms;
+    }
     if (m_ScreenshotPending) {
         m_ScreenshotPending = false;
         // Capture a complete frame before DISCARD presentation invalidates it.
@@ -382,6 +470,7 @@ void CFormMatrixGame::Draw(void) {
     }
     if (const auto shot = SimLab::shot_due(g_MatrixMap->GetTime())) make_screenshot(*shot);
     if (const auto random = SimLab::shader_shuffle_due(g_MatrixMap->GetTime())) shuffle_shaders(*random);
+    pace_frame(StandaloneSettings::current().max_fps);
     const HRESULT presented = g_D3DD->Present(NULL, NULL, NULL, NULL);
     Rendering::CheckPresentResult(presented);
 #ifdef BUILD_EXE
@@ -455,7 +544,12 @@ void CFormMatrixGame::Takt(int step) {
     }
 
     Shooter::frame(step);  // (before the map's takt: its trace from the cursor in the middle)
-    g_MatrixMap->Takt(step);
+    if (RenderStats::active) {
+        const auto start = std::chrono::steady_clock::now();
+        g_MatrixMap->Takt(step);
+        RenderStats::frame.simulation += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+    } else g_MatrixMap->Takt(step);
 
     CPoint mp = g_MatrixMap->m_Cursor.GetPos();
 

@@ -4,6 +4,8 @@
 // Refer to the LICENSE file included
 
 #include <new>
+#include "MapDraw.hpp"
+#include "SimProfile.hpp"
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -184,6 +186,7 @@ CMatrixMap::~CMatrixMap() {
 }
 
 void CMatrixMap::Clear(void) {
+    ClearMapDrawCache();
     DTRACE();
 
     ShaderRender::shutdown();
@@ -1513,7 +1516,7 @@ void CMatrixMap::BeforeDraw(void) {
 
     // The far view: a shadow volume asked to go down len goes len * |light.z| along a slanted light, so under a low sun
     // its open end stayed above the water plane (see DrawWaterDepth); lengthened to reach it.
-    CVOShadowStencil::s_LengthScale = Mods::switches().far_view ? 1.0f / std::max(0.2f, std::fabs(m_LightMain.z)) : 1.0f;
+    CVOShadowStencil::s_LengthScale = StandaloneSettings::current().far_view_scale > 100 ? 1.0f / std::max(0.2f, std::fabs(m_LightMain.z)) : 1.0f;
 
     m_Camera.BeforeDraw();
 
@@ -1984,7 +1987,8 @@ void CMatrixMap::DrawLandscapeSurfaces([[maybe_unused]] bool all)
     CTerSurface::DrawAll();
 }
 
-void CMatrixMap::DrawLandscape(bool all) {
+void CMatrixMap::DrawLandscape(bool all, bool shadow) {
+    int lastTexture=-1;
     DTRACE();
 
 #ifdef _DEBUG
@@ -2010,7 +2014,7 @@ void CMatrixMap::DrawLandscape(bool all) {
         md = m_Group;
         while (cnt > 0) {
             if ((*md))
-                (*md)->Draw();
+                (*md)->Draw(&lastTexture);
             md++;
             cnt--;
         }
@@ -2019,7 +2023,19 @@ void CMatrixMap::DrawLandscape(bool all) {
         cnt = m_VisibleGroupsCount;
         md = m_VisibleGroups;
         while (cnt > 0) {
-            (*md)->Draw();
+            if (shadow) {
+                const auto &lo=(*md)->GetPos0(), &hi=(*md)->GetPos1();
+                const float bottom=(*md)->GetMinZ(), top=(*md)->GetMaxZLand();
+                const D3DXVECTOR3 half{(hi.x-lo.x)*.5f,(hi.y-lo.y)*.5f,(top-bottom)*.5f};
+                // Bottom vertices can be displaced by half a unit along the terrain normal.
+                if (!ShaderRender::shadow_keeps(lo.x+half.x,lo.y+half.y,bottom+half.z,
+                                                D3DXVec3Length(&half)+1.f)) {
+                    ++md;
+                    --cnt;
+                    continue;
+                }
+            }
+            (*md)->Draw(&lastTexture);
 
             ///*
 #if DRAW_LANDSCAPE_SETKA == 1
@@ -2778,8 +2794,9 @@ void CMatrixMap::DrawSky(void) {
 }
 
 float DrawShadowsDistanceSq() {
-    const auto shadows = ModHooks::hooks().shadow_distance;  // the far view mod's
-    const float distance = Mods::switches().far_view && shadows ? shadows(float(MAX_VIEW_DISTANCE)) : 1024.0f;
+    const auto &graphics = StandaloneSettings::current();
+    const float distance = graphics.shadow_distance ? MAX_VIEW_DISTANCE * graphics.shadow_distance / 100.f :
+                           graphics.far_view_scale > 100 ? MAX_VIEW_DISTANCE * .5f : 1024.f;
     return distance * distance;
 }
 
@@ -2884,6 +2901,8 @@ void CMatrixMap::Draw(void) {
         g_D3DD->SetRenderState(D3DRS_FOGENABLE, FALSE);
     }
 
+    CheckEmbeddedVisibility(CMatrixMapStatic::objects);
+
     // A shader pack's shadow map: what casts shadows as the map light sees it, by the same drawing (no effects of
     // the weapons, no sprites of the objects' lights: those are the camera's).
     ShaderRender::time_begin(ShaderRender::Part::Shadow);
@@ -2898,7 +2917,7 @@ void CMatrixMap::Draw(void) {
             });
         }
         // Terrain overlays blend over the ground with depth writes disabled.
-        DrawLandscape();
+        DrawLandscape(false,true);
         RESETFLAG(m_Flags, MMFLAG_OBJECTS_DRAWN | MMFLAG_DISABLE_DRAW_OBJECT_LIGHTS);
         SETFLAG(m_Flags, kept);
         ShaderRender::shadow_end();
@@ -2980,7 +2999,7 @@ void CMatrixMap::Draw(void) {
 
     ShaderRender::time_begin(ShaderRender::Part::Water);  // (the pack's or the game's)
     DrawWater();
-    if (Mods::switches().far_view)
+    if (StandaloneSettings::current().far_view_scale > 100)
         DrawWaterDepth();
     ShaderRender::time_end(ShaderRender::Part::Water);
 
@@ -3216,7 +3235,21 @@ void CMatrixMap::Draw(void) {
     m_Cursor.Draw();
 }
 
+static SimProfile::Phase effect_phase(EEffectType type) {
+    switch (type) {
+        case EFFECT_POINT_LIGHT: return SimProfile::PointLights;
+        case EFFECT_SMOKE: case EFFECT_SMOKE_INTENSE: case EFFECT_SMOKESHLEIF:
+        case EFFECT_FIRE: case EFFECT_FIRE_INTENSE: case EFFECT_FIREANIM: return SimProfile::SmokeFire;
+        case EFFECT_EXPLOSION: case EFFECT_BIG_BOOM: return SimProfile::Explosions;
+        case EFFECT_WEAPON: case EFFECT_MOVING_OBJECT: case EFFECT_FIRE_PLASMA: return SimProfile::Projectiles;
+        case EFFECT_FLAME: case EFFECT_FIRESTREAM: return SimProfile::Flames;
+        case EFFECT_LANDSCAPE_SPOT: return SimProfile::Spots;
+        default: return SimProfile::MiscEffects;
+    }
+}
+
 void CMatrixMap::Takt(int step) {
+    SimProfile::Scope profile(SimProfile::UnitAnimation);
     DTRACE();
 
     float fstep = float(step);
@@ -3233,6 +3266,7 @@ void CMatrixMap::Takt(int step) {
         if (ms->GetObjectType() != OBJECT_TYPE_MAPOBJECT)
             ms->AnimationTakt(step);
     }
+    profile.set(SimProfile::MapAnimation);
     // Map objects animate too (traces hit their current frame); only some of
     // them are in the logic list, so walk every object in load order.
     for (CMatrixMapStatic *ms : m_AllObjects) {
@@ -3242,6 +3276,7 @@ void CMatrixMap::Takt(int step) {
 
     DCP();
 
+    profile.set(SimProfile::Visible);
     // Without device resources (a lost device in a shared battle, whose simulation goes on) the water
     // and the minimap are gone: the visible-only work waits for the device.
     const bool presented = !m_DeviceLost;
@@ -3249,7 +3284,9 @@ void CMatrixMap::Takt(int step) {
         // Visible-only work: presentation effects, inshore waves, skins, water, cursor.
         random::CosmeticScope cosmetic;
 
+        profile.set(SimProfile::VisibleObjects);
         CMatrixMapStatic::SortEndGraphicTakt(step);
+        profile.set(SimProfile::VisibleGroups);
 
         DCP();
 
@@ -3261,6 +3298,7 @@ void CMatrixMap::Takt(int step) {
 
         DCP();
 
+        profile.set(SimProfile::Visible);
         CSkinManager::Takt(fstep);
         DCP();
         m_Water->Takt(step);
@@ -3271,6 +3309,7 @@ void CMatrixMap::Takt(int step) {
     }
     DCP();
 
+    profile.set(SimProfile::Spawners);
     for (i = 0; i < m_EffectSpawnersCnt; ++i) {
         m_EffectSpawners[i].Takt(fstep);
     }
@@ -3279,6 +3318,7 @@ void CMatrixMap::Takt(int step) {
     DCP();
 
     // SETFLAG(m_Flags,MMFLAG_EFF_TAKT);
+    profile.set(SimProfile::Effects);
     m_EffectsInTakt = true;
     for (PCMatrixEffect e = m_EffectsFirst; e != NULL;) {
 #ifdef DEAD_PTR_SPY_ENABLE
@@ -3298,6 +3338,7 @@ void CMatrixMap::Takt(int step) {
         m_EffectsNextTakt = e->m_Next;
         DCP();
         {
+            if (profile.rec && profile.rec->detailed) profile.set(effect_phase(e->GetType()));
             random::CosmeticScopeIf cosmetic(e->IsCosmetic());
             e->Takt(fstep);
         }
@@ -3325,12 +3366,14 @@ void CMatrixMap::Takt(int step) {
 
     DCP();
 
+    profile.set(SimProfile::UnitMatrices);
     // Close the simulation step: refresh object matrices (geometric centers,
     // unit transforms) for every object. Drawing used to refresh only visible
     // objects, so logic read stale geometry for whatever the camera did not see.
     for (CMatrixMapStatic *ms = CMatrixMapStatic::GetFirstLogic(); ms; ms = ms->GetNextLogic()) {
         ms->RNeed(MR_Matrix | MR_Graph);
     }
+    profile.set(SimProfile::MapMatrices);
     // Map objects outside the logic list too (one whose animation ended left it): traces hit their
     // model, group and bounds, which were otherwise renewed only when this viewer drew them.
     for (CMatrixMapStatic *ms : m_AllObjects) {
@@ -3339,6 +3382,7 @@ void CMatrixMap::Takt(int step) {
     }
 
     DCP();
+    profile.set(SimProfile::Local);
     {
         random::CosmeticScope cosmetic;  // minimap and sound are local presentation
         if (presented) m_Minimap.Takt(fstep);
@@ -3382,6 +3426,7 @@ void CMatrixMap::Takt(int step) {
 
 bool CMatrixMap::FindObjects(const D3DXVECTOR2 &pos, float radius, float oscale, DWORD mask, CMatrixMapStatic *skip,
                              ENUM_OBJECTS2D callback, uintptr_t user) {
+    SimProfile::Scope profile(SimProfile::Search);
 #ifdef _DEBUG
     static int intercount = 0;
 
@@ -3574,6 +3619,7 @@ skip:;
 
 bool CMatrixMap::FindObjects(const D3DXVECTOR3 &pos, float radius, float oscale, DWORD mask, CMatrixMapStatic *skip,
                              ENUM_OBJECTS callback, uintptr_t user) {
+    SimProfile::Scope profile(SimProfile::Search);
 #ifdef _DEBUG
     static int intercount = 0;
 

@@ -27,7 +27,7 @@
 #include "../MatrixObject.hpp"
 #include "../MatrixRenderPipeline.hpp"
 #include "../MatrixSkinManager.hpp"
-#include "../Mods.hpp"
+#include "../StandaloneRuntime.hpp"
 #include <math.h>
 
 #define M_PI 3.14159265358979323846
@@ -442,11 +442,13 @@ void SEffectHandler::Release(void)
 }
 
 float MaxEffectDistanceSq() {
-    const float distance = 3000.0f * Mods::view_scale();
-    return distance * distance;
+    const float distance = 3000.0f * StandaloneSettings::current().view_scale();
+    const int percent = StandaloneSettings::current().effect_distance;
+    const float limit = percent ? distance * percent / 100.f : distance;
+    return limit * limit;
 }
 
-int EffectCap(int original) { return int(float(original) * Mods::view_scale() + 0.5f); }
+int EffectCap(int original) { return int(float(original) * StandaloneSettings::current().view_scale() + 0.5f); }
 
 void CMatrixEffect::CreateExplosion(const D3DXVECTOR3 &pos, const SExplosionProperties &props, bool fire) {
     // Created only near the camera, so the effect's whole lifetime is presentation.

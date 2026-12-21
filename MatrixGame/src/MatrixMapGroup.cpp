@@ -4,6 +4,9 @@
 // Refer to the LICENSE file included
 
 #include <algorithm>
+#include "Interior.hpp"
+#include "TerrainLod.hpp"
+#include "StandaloneRuntime.hpp"
 
 #include "MatrixMap.hpp"
 #include "MatrixMapGroup.hpp"
@@ -21,6 +24,38 @@ CBigIB *CMatrixMapGroup::m_BigIB_bottom;
 #ifdef _DEBUG
 int CMatrixMapGroup::m_DPCalls = 0;
 #endif
+
+// Dense map groups can straddle the screen edge. Test static subtrees first,
+// then retain the map's original order and per-object tests for all survivors.
+// Moving units always use the current group lists and their live bounds.
+namespace {
+struct GroupIndex {
+    Interior::Tree tree;
+    std::vector<unsigned char> candidates;
+    void filter(const CMatrixCamera &camera,CMatrixMapStatic **objects,size_t id=0) {
+        const auto &node=tree.nodes[id];
+        const auto &a=node.box.lo,&b=node.box.hi;
+        if (!camera.IsInFrustum(D3DXVECTOR3(float(a[0]),float(a[1]),float(a[2])),
+                                D3DXVECTOR3(float(b[0]),float(b[1]),float(b[2])))) {
+            for (size_t j=node.first;j<node.end;++j) {
+                // A prop may be repositioned within a group without rejoining it.
+                auto i=tree.leaves[j].index;
+                auto *o=objects[i];
+                const auto &p=o->GetGeoCenter(),&s=o->m_AdditionalPoint;
+                float r=o->GetRadius();
+                if (p.x-r>=a[0] && p.y-r>=a[1] && p.z-r>=a[2] &&
+                    p.x+r<=b[0] && p.y+r<=b[1] && p.z+r<=b[2] &&
+                    s.x>=a[0] && s.y>=a[1] && s.z>=a[2] && s.x<=b[0] && s.y<=b[1] && s.z<=b[2])
+                    candidates[i]=0;
+            }
+        } else if (node.right) {
+            filter(camera,objects,id+1);
+            filter(camera,objects,node.right);
+        }
+    }
+};
+std::unordered_map<CMatrixMapGroup *,GroupIndex> indices_by_group;
+}
 
 static bool FreeResources(uintptr_t user) {
     DTRACE();
@@ -58,6 +93,7 @@ CMatrixMapGroup::~CMatrixMapGroup() {
 }
 
 void CMatrixMapGroup::Clear(void) {
+    indices_by_group.erase(this);
     DTRACE();
 
     if (m_BigVB_bottom && m_VertsSource_bottom.size > 0) {
@@ -170,24 +206,29 @@ void CMatrixMapGroup::RemoveShadow(const CMatrixShadowProj *s) {
 void CMatrixMapGroup::DrawShadowProj(void) {
     DTRACE();
 
-    if (m_CamDistSq > DRAW_SHADOWS_DISTANCE_SQ)
+    if (!m_ShadowsCnt || m_CamDistSq > DRAW_SHADOWS_DISTANCE_SQ)
         return;
     D3DXMATRIX m = g_MatrixMap->GetIdentityMatrix();
 
+    CBaseTexture *bound=nullptr;
     for (int i = 0; i < m_ShadowsCnt; ++i) {
         if (m_Shadows[i]->AlreadyDraw())
             continue;
 
         m._41 = m_Shadows[i]->GetDX();
         m._42 = m_Shadows[i]->GetDY();
-        ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &m));
-
-        if (m_Shadows[i]->GetTexture() == NULL) {
+        auto *texture=m_Shadows[i]->GetTexture();
+        if (!texture) {
             if (m_RenderShadowObject == NULL)
                 m_RenderShadowObject = m_Shadows[i]->GetOwner()->GetCore(DEBUG_CALL_INFO);
         }
         else {
-            m_Shadows[i]->Render();
+            ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &m));
+            if (texture==bound) m_Shadows[i]->RenderMin();
+            else {
+                m_Shadows[i]->Render();
+                bound=texture;
+            }
         }
     }
 }
@@ -325,6 +366,24 @@ void CMatrixMapGroup::BuildBottom(int x, int y, BYTE *rawbottom) {
     m_maxz_obj = m_maxz;
     m_maxz_obj_robots = m_maxz;
 
+    // Append the distant index ranges once, before the shared GPU buffer is built.
+    for (int i=0;i<m_BottomGeometryCount;++i) {
+        auto &bg=m_BottomGeometry[i];
+        bg.farBase=bg.idxbase;
+        bg.farCount=bg.tricnt;
+#ifndef LANDSCAPE_BOTTOM_USE_NORMALES
+        if (!bg.tricnt) continue;
+        auto indices=TerrainLod::reduce(m_VertsSource_bottom.verts,vertcnt,
+                                        m_IdxsSource_bottom.inds+bg.idxbase,3*bg.tricnt);
+        size_t bytes=indices.size()*sizeof(WORD);
+        if (!bytes || bytes+m_IdxsSource_bottom.size>BIB_MAX_SIZE) continue;
+        bg.farBase=m_IdxsSource_bottom.size/sizeof(WORD);
+        bg.farCount=indices.size()/3;
+        m_IdxsSource_bottom.inds=(WORD *)HAllocEx(m_IdxsSource_bottom.inds,m_IdxsSource_bottom.size+bytes,g_MatrixHeap);
+        memcpy(m_IdxsSource_bottom.inds+bg.farBase,indices.data(),bytes);
+        m_IdxsSource_bottom.size+=bytes;
+#endif
+    }
     m_BigIB_bottom->AddSource(&m_IdxsSource_bottom);
     m_BigVB_bottom->AddSource(&m_VertsSource_bottom);
 
@@ -504,7 +563,7 @@ void CMatrixMapGroup::BeforeDraw(void)
         m_RenderShadowObject = NULL;
     }
 }
-void CMatrixMapGroup::Draw(void) {
+void CMatrixMapGroup::Draw(int *lastTexture) {
     DTRACE();
 
     int vbase = m_VertsSource_bottom.Select(m_BigVB_bottom);
@@ -517,11 +576,19 @@ void CMatrixMapGroup::Draw(void) {
     ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &m_Matrix));
 
     int type = (g_MatrixMap->m_Macrotexture == NULL) ? 0 : 1;
+    const auto &eye=g_MatrixMap->m_Camera.GetFrustumCenter();
+    const float dx=eye.x-m_Matrix._41,dy=eye.y-m_Matrix._42;
+    const int detail=StandaloneSettings::current().model_detail;
+    const float distance=GLOBAL_SCALE*(m_maxz<0 ? 32.f : 48.f)*(4-detail);
+    const bool distant=detail>0 && dx*dx+dy*dy>distance*distance;
 
     for (int i = 0; i < m_BottomGeometryCount; ++i) {
         SBottomGeometry *bg = m_BottomGeometry + i;
+        const int base=distant ? bg->farBase : bg->idxbase;
+        const int triangles=distant ? bg->farCount : bg->tricnt;
 
         if (bg->texture < 0) {
+            if (lastTexture) *lastTexture=-1;
             // ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD,&m));
 
             SetAlphaOpDisable(0);
@@ -532,7 +599,7 @@ void CMatrixMapGroup::Draw(void) {
             if (g_WorldDrawHook)
                 g_WorldDrawHook(false);
             ASSERT_DX(g_D3DD->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, vbase, bg->minvidx, bg->vertcnt,
-                                                   ibase + bg->idxbase, bg->tricnt));
+                                                   ibase + base, triangles));
             ASSERT_DX(g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF));
 
 #ifdef _DEBUG
@@ -541,13 +608,15 @@ void CMatrixMapGroup::Draw(void) {
         }
         else {
             for (int pass = 0; pass < g_Render->m_TerBotPass[type]; ++pass) {
-                g_Render->m_TerBotTex[type](bg->texture, pass);
-                g_Render->m_TerBot[type](pass);
+                const bool reuse=lastTexture && !g_WorldDrawHook && g_Render->m_TerBotPass[type]==1;
+                if (!reuse || *lastTexture!=bg->texture) g_Render->m_TerBotTex[type](bg->texture, pass);
+                if (!reuse || *lastTexture<0) g_Render->m_TerBot[type](pass);
+                if (reuse) *lastTexture=bg->texture;
                 if (g_WorldDrawHook)
                     g_WorldDrawHook(true);
 
                 ASSERT_DX(g_D3DD->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, vbase, bg->minvidx, bg->vertcnt,
-                                                       ibase + bg->idxbase, bg->tricnt));
+                                                       ibase + base, triangles));
 #ifdef _DEBUG
                 m_DPCalls++;
 #endif
@@ -648,21 +717,30 @@ CMatrixMapStatic *CMatrixMapGroup::FindObjectAny(DWORD mask, const D3DXVECTOR3 &
 }
 
 void CMatrixMapGroup::SortObjects(const D3DXMATRIX &sort) {
-    DTRACE();
-    ////////////////////////// draw group objects
-    if (m_Objects) {
-        CMatrixMapStatic **mo;
-
-        // Draw object
-        mo = m_Objects;
-
-        int cnt = m_ObjectsContained;
-
-        while ((cnt--) > 0) {
-            (*mo)->Sort(sort);
-            ++mo;
-        }
+    if (m_ObjectsContained<64 || !StandaloneSettings::current().occlusion) {
+        for (int i=0;i<m_ObjectsContained;++i) m_Objects[i]->Sort(sort);
+        return;
     }
+    auto &index=indices_by_group[this];
+    auto &tree=index.tree;
+    if (index.candidates.empty()) {
+        for (int i=0;i<m_ObjectsContained;++i) {
+            auto *o=m_Objects[i];
+            if (o->GetObjectType()!=OBJECT_TYPE_MAPOBJECT ||
+                static_cast<CMatrixMapObject *>(o)->m_BehFlag!=BEHF_STATIC) continue;
+            const auto &p=o->GetGeoCenter(),&s=o->m_AdditionalPoint;
+            const float r=o->GetRadius()+1;
+            Interior::Bounds box{{p.x-r,p.y-r,p.z-r},{p.x+r,p.y+r,p.z+r}};
+            box.add({s.x-1,s.y-1,s.z-1});
+            box.add({s.x+1,s.y+1,s.z+1});
+            tree.leaves.push_back({box,size_t(i)});
+        }
+        if (!tree.leaves.empty()) tree.build(0,tree.leaves.size());
+    }
+    index.candidates.assign(m_ObjectsContained,1);
+    if (!tree.nodes.empty()) index.filter(g_MatrixMap->m_Camera,m_Objects);
+    for (int i=0;i<m_ObjectsContained;++i)
+        if (index.candidates[i]) m_Objects[i]->Sort(sort);
 }
 
 void CMatrixMapGroup::PauseTakt([[maybe_unused]] int step)
@@ -760,6 +838,7 @@ void CMatrixMapGroup::BeforeDrawSurfaces(void) {
 }
 
 void CMatrixMapGroup::AddObject(CMatrixMapStatic *obj) {
+    indices_by_group.erase(this);
     DTRACE();
 
     if (m_Objects) {
@@ -790,6 +869,7 @@ void CMatrixMapGroup::AddObject(CMatrixMapStatic *obj) {
 }
 
 void CMatrixMapGroup::SubObject(CMatrixMapStatic *obj) {
+    indices_by_group.erase(this);
     DTRACE();
 
     int i = 0;

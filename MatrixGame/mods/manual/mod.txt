@@ -30,6 +30,6 @@ DescriptionEn=- 1-5: turn the weapon in that constructor slot off or on (off, it
 DescriptionEn=- The keys can be changed on the Keys page.
 Author=Planetary Battles Online, по PBEngine для Universe
 Kind=battle
-Default=on
+Default=off
 Dll=manual.dll
 Switches=ManualExtras

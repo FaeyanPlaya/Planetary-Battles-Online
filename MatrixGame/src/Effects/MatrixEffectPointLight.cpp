@@ -23,7 +23,7 @@ static bool UnloadDX(uintptr_t user) {
 }
 
 void *SPL_VBIB::LockVB(int vbsize) {
-    if (vbsize > m_VBSize) {
+    if (!IS_VB(m_VB) || vbsize > m_VBSize) {
         const int add = 2 * sizeof(SPointLightVertex) * sizeof(SPointLightVertexV);
         if (IS_VB(m_VB))
             DESTROY_VB(m_VB);
@@ -38,7 +38,7 @@ void *SPL_VBIB::LockVB(int vbsize) {
     return buf;
 }
 void *SPL_VBIB::LockIB(int ib_size) {
-    if (ib_size > m_IBSize) {
+    if (!IS_IB(m_IB) || ib_size > m_IBSize) {
         if (IS_IB(m_IB))
             DESTROY_IB(m_IB);
         CREATE_IBD16((ib_size + 256), m_IB);
@@ -225,7 +225,9 @@ void CMatrixEffectPointLight::BuildLand(void) {
         verts->color = 0;                          \
         verts->tu1 = v->tu1;                       \
         verts->tv1 = 0.5f;                         \
-        if (v->mp != NULL) {                       \
+        m_LandMinZ=std::min(m_LandMinZ,v->p.z); \
+        m_LandMaxZ=std::max(m_LandMaxZ,v->p.z); \
+        if (v->mp != NULL && v->lum>0) {                       \
             light.lum = v->lum;                    \
             light.mp = v->mp;                      \
             m_PointLum.push_back(light);           \
@@ -353,34 +355,7 @@ void CMatrixEffectPointLight::BuildLand(void) {
         return;
     }
 
-    int sz = (m_NumVerts) * sizeof(SPointLightVertex);
-    int szi = idxscnt * sizeof(WORD);
-
-    if (m_DX == NULL) {
-        m_DX = SPL_VBIB::GetCreate(sz, szi, POINTLIGHT_FVF);
-    }
-
-    m_NumTris = idxscnt - 2;
-
-    void *buf;
-
-    buf = m_DX->LockVB(sz);
-    if (buf == NULL) {
-        m_DX->DX_Free();
-        return;
-    }
-
-    memcpy(buf, VERTS(), sz);
-    m_DX->UnLockVB();
-
-    buf = m_DX->LockIB(szi);
-    if (buf == NULL) {
-        m_DX->DX_Free();
-        return;
-    }
-
-    memcpy(buf, IDXS(), szi);
-    m_DX->UnLockIB();
+    stage_geometry(VERTS(),m_NumVerts*sizeof(SPointLightVertex),IDXS(),idxscnt);
 
 #undef ADDVERT
 #undef TEMP_VERTS
@@ -421,7 +396,9 @@ void CMatrixEffectPointLight::BuildLandV(void) {
         verts->p = v->p;                                             \
         /*verts->color = m_Color;*/                                  \
         verts->color = (Float2Int(v->lum * 255) << 24) | 0x00FFFFFF; \
-        if (v->mp != NULL) {                                         \
+        m_LandMinZ=std::min(m_LandMinZ,v->p.z); \
+        m_LandMaxZ=std::max(m_LandMaxZ,v->p.z); \
+        if (v->mp != NULL && v->lum>0) {                                         \
             light.lum = v->lum;                                      \
             light.mp = v->mp;                                        \
             m_PointLum.push_back(light);                             \
@@ -548,51 +525,49 @@ void CMatrixEffectPointLight::BuildLandV(void) {
     if (m_NumVerts == 0) {
         return;
     }
-    m_NumTris = idxscnt - 2;
 
-    int sz = (m_NumVerts) * sizeof(SPointLightVertexV);
-    int szi = idxscnt * sizeof(WORD);
-
-    if (m_DX == NULL) {
-        m_DX = SPL_VBIB::GetCreate(sz, szi, POINTLIGHT_FVF_V);
-    }
-
-    //#ifdef _DEBUG
-    //    for (int ii=0;ii<m_NumVerts;++ii)
-    //    {
-    //
-    //        D3DXVECTOR3 p(m_RealDisp.x + VERTS()[ii].p.x, m_RealDisp.y+VERTS()[ii].p.y, VERTS()[ii].p.z);
-    //        CHelper::Create(1,0)->Line(p, D3DXVECTOR3(0,0,10) + p);
-    //
-    //
-    //    }
-    //#endif
-
-    void *buf;
-
-    buf = m_DX->LockVB(sz);
-    if (buf == NULL) {
-        m_DX->DX_Free();
-        return;
-    }
-
-    memcpy(buf, VERTS(), sz);
-    m_DX->UnLockVB();
-
-    buf = m_DX->LockIB(szi);
-    if (buf == NULL) {
-        m_DX->DX_Free();
-        return;
-    }
-
-    memcpy(buf, IDXS(), szi);
-    m_DX->UnLockIB();
+    stage_geometry(VERTS(),m_NumVerts*sizeof(SPointLightVertexV),IDXS(),idxscnt);
 
 #undef ADDVERT
 #undef TEMP_VERTS
 #undef STRIPS
 #undef VERTS
 #undef IDXS
+}
+
+// Logic can move a light many times between pictures. Keep terrain illumination
+// current at every step, but upload only the last visible mesh of the frame.
+void CMatrixEffectPointLight::stage_geometry(const void *vertices,size_t bytes,const WORD *indices,int count) {
+    m_NumTris=count-2;
+    m_Vertices.resize(bytes);
+    memcpy(m_Vertices.data(),vertices,bytes);
+    m_VerticesDirty=true;
+    if (m_Indices.size()!=size_t(count) || !std::equal(m_Indices.begin(),m_Indices.end(),indices)) {
+        m_Indices.assign(indices,indices+count);
+        m_IndicesDirty=true;
+    }
+}
+
+bool CMatrixEffectPointLight::upload_geometry() const {
+    const int vb=int(m_Vertices.size()),ib=int(m_Indices.size()*sizeof(WORD));
+    if (!m_DX) m_DX=SPL_VBIB::GetCreate(vb,ib,g_Config.m_VertexLight ? POINTLIGHT_FVF_V : POINTLIGHT_FVF);
+    const bool lost=!m_DX->DX_Ready();
+    if (lost || m_VerticesDirty) {
+        void *dest=m_DX->LockVB(vb);
+        if (!dest) return false;
+        memcpy(dest,m_Vertices.data(),vb);
+        m_DX->UnLockVB();
+        m_VerticesDirty=false;
+    }
+    if (lost || m_IndicesDirty) {
+        m_IndicesDirty=true;
+        void *dest=m_DX->LockIB(ib);
+        if (!dest) return false;
+        memcpy(dest,m_Indices.data(),ib);
+        m_DX->UnLockIB();
+        m_IndicesDirty=false;
+    }
+    return true;
 }
 
 void CMatrixEffectPointLight::UpdateData(void) {
@@ -605,7 +580,8 @@ void CMatrixEffectPointLight::UpdateData(void) {
         m_Bill->SetScale(m_Radius * POINTLIGHT_BILLSCALE);
     }
 
-    // RemoveColorData();
+    m_LandMinZ=1e30f;
+    m_LandMaxZ=-1e30f;
     if (g_Config.m_VertexLight) {
         BuildLandV();
     }
@@ -631,7 +607,7 @@ void CMatrixEffectPointLight::RemoveColorData(void)
     }
 }
 
-void CMatrixEffectPointLight::AddColorData(void)
+void CMatrixEffectPointLight::AddColorData(bool replace)
 {
     if (m_PointLum.empty())
     {
@@ -640,13 +616,16 @@ void CMatrixEffectPointLight::AddColorData(void)
 
     for (auto& item : m_PointLum)
     {
+        const int oldR=replace ? item.addlum_r : 0;
+        const int oldG=replace ? item.addlum_g : 0;
+        const int oldB=replace ? item.addlum_b : 0;
         item.addlum_r = Float2Int(item.lum * float((m_Color >> 16) & 255));
         item.addlum_g = Float2Int(item.lum * float((m_Color >> 8) & 255));
         item.addlum_b = Float2Int(item.lum * float((m_Color >> 0) & 255));
 
-        item.mp->lum_r += item.addlum_r;
-        item.mp->lum_g += item.addlum_g;
-        item.mp->lum_b += item.addlum_b;
+        item.mp->lum_r += item.addlum_r-oldR;
+        item.mp->lum_g += item.addlum_g-oldG;
+        item.mp->lum_b += item.addlum_b-oldB;
     }
 
     g_MatrixMap->MarkNeedRecalcTerainColor();
@@ -670,10 +649,15 @@ void CMatrixEffectPointLight::Draw(void) const
 
     if (m_Bill)
         m_Bill->Sort(g_MatrixMap->m_Camera.GetViewMatrix());
-    if (!m_DX)
+    if (m_NumVerts == 0)
         return;
-    if (m_NumVerts == 0 || !m_DX->DX_Ready())
-        return;
+
+    // Cull just the projected spot. Its billboard and illumination have independent coverage.
+    const float extent=m_Radius+2*GLOBAL_SCALE;
+    if (!g_MatrixMap->m_Camera.IsInFrustum(
+            D3DXVECTOR3(m_Pos.x-extent,m_Pos.y-extent,m_LandMinZ-1),
+            D3DXVECTOR3(m_Pos.x+extent,m_Pos.y+extent,m_LandMaxZ+1))) return;
+    if (!upload_geometry()) return;
 
     g_D3DD->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE));

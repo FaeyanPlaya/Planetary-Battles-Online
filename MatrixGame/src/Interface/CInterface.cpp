@@ -10,6 +10,7 @@
 
 #include "CIFaceButton.h"
 #include "GameLanguage.hpp"
+#include "RenderStats.hpp"
 #include "InterfaceHide.hpp"
 #include "CIFaceStatic.h"
 #include "CInterface.h"
@@ -5258,9 +5259,26 @@ void CIFaceList::DisableMainMenuButton(EHintButton butt, bool dim) {
 }
 
 void CIFaceList::DrawFps() const {
-    if (!StandaloneSettings::current().show_fps || !m_MenuButton || !m_MenuButton->GetVisibility()) return;
+    if ((!StandaloneSettings::current().show_fps && !RenderStats::active) || !m_MenuButton || !m_MenuButton->GetVisibility()) return;
     // Centred under the button, light on a dark outline (on the land or the sky alike).
-    const std::wstring text = std::format(L"FPS {}", g_DrawFPS);
+    std::wstring text = std::format(L"FPS {}", g_DrawFPS);
+    if (RenderStats::active) {
+        const auto &s = RenderStats::frame;
+        const bool ru = GameLanguage::russian();
+        const auto gpu = RenderStats::gpu ? std::format(L"{:.1f}", RenderStats::gpu) : L"—";
+        text += std::format(L"   CPU {:.1f}   GPU {}   {} {:.1f} {}\n", RenderStats::cpu, gpu,
+                            ru ? L"Симуляция" : L"Sim", RenderStats::simulation, ru ? L"мс" : L"ms");
+        if (ru)
+            text += std::format(L"Модели   {} вызовов   {} треуг.   −{}\n"
+                                L"В кадре  {} / {}   Скрыто  {}\n"
+                                L"Объединено  {}   GPU  {} в {} группах",
+                                s.draws, s.triangles, s.trimmed, s.visible, s.tested, s.hidden, s.merged, s.instances, s.batches);
+        else
+            text += std::format(L"Models  {} draws   {} tris   −{}\n"
+                                L"Frustum  {} / {}   Hidden  {}\n"
+                                L"Merged  {}   GPU  {} in {} batches",
+                                s.draws, s.triangles, s.trimmed, s.visible, s.tested, s.hidden, s.merged, s.instances, s.batches);
+    }
     const CIFaceElement &button = *m_MenuButton;
     const int width = std::max(int(button.m_xSize), 80);
     const int left = int(button.m_PosElInX + button.m_xSize / 2) - width / 2;
@@ -5270,7 +5288,14 @@ void CIFaceList::DrawFps() const {
         if (!font) return;
         const auto draw = [&](int dx, int dy, D3DCOLOR color) {
             RECT r{left + dx, top + dy, left + width + dx, top + 20 + dy};
-            font->DrawTextW(nullptr, text.c_str(), int(text.size()), &r, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOCLIP,
+            if (RenderStats::active) {
+                r.left = 8 + dx;
+                r.top += 28;
+                r.right = r.left + 365;
+                r.bottom += 68;
+            }
+            font->DrawTextW(nullptr, text.c_str(), int(text.size()), &r,
+                            (RenderStats::active ? DT_LEFT : DT_CENTER | DT_SINGLELINE) | DT_TOP | DT_NOCLIP,
                             color);
         };
         for (const auto &[dx, dy] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {1, 1}}) draw(dx, dy, 0xE0000000);

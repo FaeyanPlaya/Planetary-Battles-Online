@@ -331,6 +331,11 @@ bool Formations::Assign(CMatrixSideUnit &side, int group, March &march, std::vec
         else {
             wanted = Offset(anchor, !traveling && march.facing >= 0 ? march.facing : march.direction,
                             slots[i].forward, slots[i].lateral);
+            // A fast repair unit should follow the front's current position, not its lookahead.
+            if (traveling && slots[i].role == 3 && slots.front().role != 3) {
+                wanted = Offset(Cell(*robots.front()), march.direction, slots[i].forward - slots.front().forward,
+                                slots[i].lateral - slots.front().lateral);
+            }
         }
         const auto free = [&](const CPoint &cell) {
             return CanStand(*robot, cell) && std::ranges::none_of(reserved, [&](const auto &used) {

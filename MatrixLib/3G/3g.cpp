@@ -209,7 +209,9 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
 
     D3DPRESENT_PARAMETERS d3dpp{};
     d3dpp.EnableAutoDepthStencil = 0;
-    d3dpp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    d3dpp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    // Startup menus can present a centered source rectangle without resampling text.
+    d3dpp.SwapEffect = D3DSWAPEFFECT_COPY;
     Display::configure_parameters(d3dpp);
 
     // A device can be lost for a moment (the game starting again after a battle, the previous device just let go,
@@ -266,6 +268,7 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
     surf->Release();
 
     g_D3Dpp = {};
+    g_D3Dpp.SwapEffect = D3DSWAPEFFECT_COPY;
     Display::configure_parameters(g_D3Dpp);
     g_D3Dpp.EnableAutoDepthStencil = TRUE;
     g_D3Dpp.AutoDepthStencilFormat = D3DFMT_D24S8;
@@ -415,7 +418,7 @@ int L3GRun(const Loop::Platform &platform)
     // for (int i = 0; i < SMOOTH_COUNT; ++i)
     //     smooth[i] = 10;
 
-    fps_counter<100> fps;
+    fps_counter fps;
     MSG msg;
 
     auto prev_takt = platform.now(platform.context);
@@ -469,7 +472,7 @@ int L3GRun(const Loop::Platform &platform)
 #if (defined _DEBUG) && !(defined _RELDEBUG)
             CHelper::AfterDraw();
 #endif
-            fps++;
+            fps.record();
             g_DrawFPS = fps.count();
             g_AvailableTexMem = g_D3DD->GetAvailableTextureMem() / (1024 * 1024);
             continue;
@@ -503,13 +506,12 @@ int L3GRun(const Loop::Platform &platform)
 #endif
         rethrow_callback_failure();
 
-        // TODO: maybe add back FPS limit?
         g_FormCur->Draw();
         rethrow_callback_failure();
 #if (defined _DEBUG) && !(defined _RELDEBUG)
         CHelper::AfterDraw();
 #endif
-        fps++;
+        fps.record();
 
         g_DrawFPS = fps.count();
 

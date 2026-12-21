@@ -77,7 +77,7 @@ class CTerSurface : public Base::CMain {
     float m_DispX;
     float m_DispY;
     // private draw! use DrawAll. its draw all surfaces BeforeDraw was called.
-    void Draw(void);
+    void Draw(const CTerSurface *&last);
 
 public:
     static void StaticInit(void) {

@@ -92,7 +92,12 @@ struct MapRow {
 };
 
 // The map list's order, chosen by its column headers.
-enum class MapSort { Name, People };
+enum class MapSort { Name, People, NameDesc, PeopleDesc };
+constexpr bool by_people(MapSort order) { return order == MapSort::People || order == MapSort::PeopleDesc; }
+constexpr MapSort next_sort(MapSort current, MapSort column) {
+    if (column != current) return column;
+    return column == MapSort::People ? MapSort::PeopleDesc : MapSort::NameDesc;
+}
 
 // A row of the lobby's mods: a battle mod (the host's installed ones; a client's, with those the host chose that it
 // lacks), in the list's place; then, under the addresses (personal_rows), the host's switch "only built-in personal
@@ -204,8 +209,7 @@ int mods_page_moved(const Screen &screen, int delta);
 bool sides_coincide(const Screen &screen);
 int page_count(const Screen &screen);
 int page_of(int row);
-// Rows in this order: names alphabetically (case and Cyrillic Yo aside), or the people a map takes, fewest
-// first and by name among equals (maps not read yet or unreadable last).
+// Capacity ties use ascending names in either direction. Unknown capacities always come last.
 std::vector<int> map_order(const std::vector<MapRow> &maps, MapSort sort);
 int row_of(const Screen &screen, int index);  // the list row showing maps[index]; -1 none
 
@@ -218,6 +222,7 @@ struct Hit {
     int side = 0;    // -1 or +1: an arrow of this person's side
     int sort = -1;   // a list header: the order it chooses (MapSort)
     int action = 0;  // 1 the primary button (start, ready), -1 leave, 2 the mods' button
+    bool all_mods = false;
     int mod = -1;    // the mods' list: a mod's rows (index into Screen::mods)
     bool info = false;  // with mod: its "i", which opens its window
     int person = -1; // the host: a client's name (asks whether to send them away)

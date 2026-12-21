@@ -13,6 +13,8 @@ Mode mode = Mode::Windowed;
 bool active = false;
 bool in_change = false;
 bool pending = false;
+std::optional<RECT> menu_source;
+std::optional<UINT> requested_interval;
 std::optional<Mode> requested;  // Explicit target; otherwise a pending change toggles.
 std::optional<Size> requested_size;  // Rendering size to apply with the next change.
 Shortcut shortcut;
@@ -71,6 +73,8 @@ bool exclusive_allowed() { return exclusive_ok; }
 
 void shutdown() {
     active = false;
+    menu_source.reset();
+    requested_interval.reset();
     pending = false;
     requested.reset();
     requested_size.reset();
@@ -94,6 +98,15 @@ void request(Mode target, Mode fullscreen) {
     options.fullscreen = fullscreen;
     requested = target;
     pending = target != mode;
+}
+
+void request_vsync(bool enabled) {
+    if (!active) return;
+    const UINT interval = enabled ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;
+    if (interval == g_D3Dpp.PresentationInterval)
+        requested_interval.reset();
+    else
+        requested_interval = interval;
 }
 
 void request_size(int width, int height) {
@@ -127,6 +140,7 @@ void publish_size() {
 bool supports_exclusive() { return supports_exclusive(options.width, options.height); }
 
 void apply_window(Mode target) {
+    menu_source.reset();
     ChangeGuard guard;
     if (mode == Mode::Windowed && target != Mode::Windowed) {
         if (!GetWindowRect(g_Wnd, &windowed_rectangle)) ERROR_S(L"Cannot save the game window position");
@@ -175,7 +189,7 @@ void configure_parameters(D3DPRESENT_PARAMETERS &parameters) {
     parameters.BackBufferFormat = mode == Mode::Exclusive ? D3DFMT_X8R8G8B8 : D3DFMT_UNKNOWN;
     parameters.BackBufferCount = 1;
     parameters.FullScreen_RefreshRateInHz = D3DPRESENT_RATE_DEFAULT;
-    parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    if (parameters.SwapEffect != D3DSWAPEFFECT_COPY) parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
     parameters.hDeviceWindow = g_Wnd;
 }
 
@@ -217,7 +231,7 @@ void confine_cursor() {
 }
 
 bool apply_pending(bool resources_ready, void (*release)(), void (*restore)()) {
-    if (!active || (!pending && !requested_size)) return false;
+    if (!active || (!pending && !requested_size && !requested_interval)) return false;
     const HRESULT status = g_D3DD->TestCooperativeLevel();
     if (status != D3D_OK) return false; // Ordinary recovery runs before a queued change.
     const auto change = plan(mode, options.fullscreen, pending, requested, {options.width, options.height},
@@ -225,6 +239,8 @@ bool apply_pending(bool resources_ready, void (*release)(), void (*restore)()) {
     pending = false;
     requested.reset();
     requested_size.reset();
+    const auto interval = requested_interval;
+    requested_interval.reset();
     const Mode target = change.target;
     const int width = change.size.width, height = change.size.height;
     if (target == Mode::Exclusive && !supports_exclusive(width, height)) {
@@ -238,7 +254,7 @@ bool apply_pending(bool resources_ready, void (*release)(), void (*restore)()) {
     ChangeGuard guard;
     g_FormCur->SystemEvent(SYSEV_INPUT_RESET);
     ClipCursor(nullptr);
-    if (!change.reset) {
+    if (!change.reset && !interval) {
         // Present scales the unchanged back buffer to the new client area.
         // A windowed/borderless switch needs no resource release or device reset.
         apply_window(target);
@@ -249,8 +265,9 @@ bool apply_pending(bool resources_ready, void (*release)(), void (*restore)()) {
     }
     const HRESULT result = reset_to(target, change.size, resources_ready, release, restore,
         {[](Mode window) { apply_window(window); },
-         [] {
+         [interval] {
              configure_parameters(g_D3Dpp);
+             if (interval) g_D3Dpp.PresentationInterval = *interval;
              return reset_device(g_D3Dpp);
          },
          [&] {
@@ -287,12 +304,28 @@ HRESULT reset_to(Mode target, Size size, bool resources_ready, void (*release)()
     return result;
 }
 
+HRESULT present_menu(bool (*fits)(const RECT &)) {
+    menu_source.reset();
+    RECT client{};
+    if (mode == Mode::Windowed && g_D3Dpp.SwapEffect == D3DSWAPEFFECT_COPY && GetClientRect(g_Wnd, &client)) {
+        const auto source = menu_rect({options.width, options.height}, {client.right, client.bottom});
+        if (source && fits(*source)) menu_source = source;
+    }
+    return g_D3DD->Present(menu_source ? &*menu_source : nullptr, nullptr, nullptr, nullptr);
+}
+
 void map_mouse(UINT message, int &x, int &y) {
     if (!active) return;
     POINT position{x, y};
     if (message == WM_MOUSEWHEEL) ScreenToClient(g_Wnd, &position);
     RECT rect{};
     if (!GetClientRect(g_Wnd, &rect)) return;
+    if (menu_source && rect.right == menu_source->right - menu_source->left &&
+        rect.bottom == menu_source->bottom - menu_source->top) {
+        x = position.x + menu_source->left;
+        y = position.y + menu_source->top;
+        return;
+    }
     x = map_coordinate(position.x, rect.right, options.width);
     y = map_coordinate(position.y, rect.bottom, options.height);
 }

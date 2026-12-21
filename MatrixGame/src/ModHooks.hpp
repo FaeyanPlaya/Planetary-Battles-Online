@@ -29,9 +29,7 @@ struct Command;
 namespace ModHooks {
 
 struct Hooks {
-    // Дальняя прорисовка (farview, FarView): how many times farther the view, the fog, effects and objects reach,
-    // from the person's choice (FarViewScale=); how far shadows are drawn with the view reaching so far; the near clip
-    // plane of the strategy camera so high above the ground (the depth buffer's precision follows it).
+    // Reserved slots for binary compatibility with older personal mods.
     float (*view_scale)(float chosen) = nullptr;
     float (*shadow_distance)(float view_distance) = nullptr;
     float (*near_plane)(float height) = nullptr;

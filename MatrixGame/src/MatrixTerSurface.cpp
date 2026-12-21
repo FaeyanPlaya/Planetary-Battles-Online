@@ -376,13 +376,14 @@ void CTerSurface::DrawAll(void) {
     g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
     g_D3DD->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
 
+    const CTerSurface *last=nullptr;
     for (int i = m_SurfaceLeft; i < m_SurfaceRite; ++i) {
 #ifdef _DEBUG
         if (g_MatrixMap->m_VKeyDown == VK_0) {}
         else
 #endif
 
-            m_SurfacesDraw[i]->Draw();
+            m_SurfacesDraw[i]->Draw(last);
     }
 
     g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
@@ -391,7 +392,9 @@ void CTerSurface::DrawAll(void) {
     g_D3DD->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
 }
 
-void CTerSurface::Draw(void) {
+void CTerSurface::Draw(const CTerSurface *&last) {
+    // Only adjacent, single-pass surfaces with no cleanup can share material state.
+    const bool same_format=last && !((last->m_Flags^m_Flags)&SURFF_MACRO);
     //#ifdef _DEBUG
     //    if (unstable)
     //    {
@@ -405,32 +408,32 @@ void CTerSurface::Draw(void) {
         if (m_BigVBM) {
             vbase = m_VertsSourceM.Select(m_BigVBM);
             vcnt = m_VertsSourceM.size / sizeof(STerSurfVertexM);
-            SetFVFM();
+            if (!same_format) SetFVFM();
         }
     }
     else {
         if (m_BigVB) {
             vbase = m_VertsSource.Select(m_BigVB);
             vcnt = m_VertsSource.size / sizeof(STerSurfVertex);
-            SetFVF();
+            if (!same_format) SetFVF();
         }
     }
 
-    if (vbase < 0)
-        return;
+    if (vbase < 0) { last=nullptr; return; }
 
     int ibase = m_IdxsSource.Select(m_BigIB);
-    if (ibase < 0)
-        return;
+    if (ibase < 0) { last=nullptr; return; }
 
     D3DMATRIX m;
     m = g_MatrixMap->GetIdentityMatrix();
     m._41 = m_DispX;
     m._42 = m_DispY;
 
-    ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &m));
-
-    g_D3DD->SetRenderState(D3DRS_TEXTUREFACTOR, m_Color);
+    if (!last || last->m_DispX!=m_DispX || last->m_DispY!=m_DispY) {
+        ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &m));
+    }
+    if (!last || last->m_Color!=m_Color)
+        g_D3DD->SetRenderState(D3DRS_TEXTUREFACTOR, m_Color);
 
     int type = m_Flags & SURF_FLAG_MASK;
 
@@ -439,8 +442,10 @@ void CTerSurface::Draw(void) {
     // if (g_MatrixMap->m_KeyDown && g_MatrixMap->m_KeyScan == KEY_F8) {iii++;g_MatrixMap->m_KeyDown = false;}
 
     for (int pass = 0; pass < g_Render->m_TerSurfPass[type]; ++pass) {
-        g_Render->m_TerSurfTex[type](m_Tex, m_TexGloss, pass);
-        g_Render->m_TerSurf[type](pass, FLAG(m_Flags, SURFF_WRAPY));
+        const bool same=last && last->m_Flags==m_Flags;
+        if (!same || last->m_Tex!=m_Tex)
+            g_Render->m_TerSurfTex[type](m_Tex, m_TexGloss, pass);
+        if (!same) g_Render->m_TerSurf[type](pass, FLAG(m_Flags, SURFF_WRAPY));
         if (g_WorldDrawHook)
             g_WorldDrawHook(true);
 
@@ -453,4 +458,5 @@ void CTerSurface::Draw(void) {
         }
     }
     g_Render->m_TerSurfClear[type]();
+    last=(!g_WorldDrawHook && !(m_Flags&SURFF_GLOSS) && g_Render->m_TerSurfPass[type]==1) ? this : nullptr;
 }

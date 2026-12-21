@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "VectorObject.hpp"
+#include "RenderStats.hpp"
 #include "ShadowStencil.hpp"
 #include "CStorage.hpp"
 
@@ -1512,7 +1513,12 @@ void CVectorObject::Draw(int noframe, DWORD user_param, const SSkin *ds) {
     int vbase = m_Geometry.m_Vertices.Select(m_VB);
     if (vbase < 0)
         return;
-    int ibase = m_Geometry.m_Idxs.Select(m_IB);
+    auto *lod = this == lod_model && noframe == 0 ? lod_indices : nullptr;
+    int ibase = (lod ? *lod : m_Geometry.m_Idxs).Select(m_IB);
+    if (ibase < 0 && lod) {
+        lod = nullptr;
+        ibase = m_Geometry.m_Idxs.Select(m_IB);
+    }
     if (ibase < 0)
         return;
 
@@ -1556,10 +1562,24 @@ void CVectorObject::Draw(int noframe, DWORD user_param, const SSkin *ds) {
                 g_D3DD->SetRenderState(D3DRS_COLORWRITEENABLE, reflection.channels);
 
             SVOKadr *k = m_Geometry.m_Frames + noframe;
+            if (lod) {
+                const unsigned count = lod->size / (3 * sizeof(WORD));
+                g_D3DD->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, vbase, 0,
+                    m_Geometry.m_Vertices.size / sizeof(SVOVertex), ibase, count);
+                if (RenderStats::active) {
+                    ++RenderStats::frame.draws;
+                    RenderStats::frame.triangles += count * RenderStats::copies;
+                    RenderStats::frame.lod_saved += (m_Geometry.m_TrianglesCnt - count) * RenderStats::copies;
+                }
+            } else
             for (int i = 0; i < k->m_UnionCnt; ++i) {
                 SVOUnion *gr = m_Geometry.m_Unions + m_Geometry.m_UnionsIdx[i + k->m_UnionStart];
                 if (gr->m_Surface != surf)
                     continue;
+                if (RenderStats::active) {
+                    ++RenderStats::frame.draws;
+                    RenderStats::frame.triangles += gr->m_TriCnt * RenderStats::copies;
+                }
 
 #ifdef _DEBUG
 

@@ -17,6 +17,6 @@ DescriptionEn=- A missile bursts only on hitting something (the original burst i
 DescriptionEn=- For robots' and missile turrets' missiles.
 Author=Planetary Battles Online
 Kind=battle
-Default=on
+Default=off
 Dll=ballistics.dll
 Switches=MissileBallistics

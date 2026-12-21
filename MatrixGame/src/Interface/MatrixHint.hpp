@@ -128,6 +128,7 @@ public:
     const CPoint &GetCopyPos(int i) const { return m_CopyPos[i]; }
 
     void DrawNow(void);
+    static bool VisibleHintsFit(const RECT &area);
     static void DrawAll(void);
     static void ClearAll(void);
     void SetDrawScale(float scale) { m_DrawScale = scale; }
