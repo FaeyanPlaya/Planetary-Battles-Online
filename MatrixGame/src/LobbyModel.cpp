@@ -298,8 +298,9 @@ std::wstring toggle_bitmap(bool on) { return on ? L"LobbyToggleOn" : L"LobbyTogg
 std::wstring info_bitmap() { return L"LobbyInfo"; }
 
 int button_x(const Screen &s, Button button) {
-    const bool four = s.host && !s.local;
-    const int n = four ? 4 : 3, i = int(button) - (four ? 0 : 1);
+    const auto first = !s.host ? Button::Primary : s.local ? Button::Mods : Button::Password;
+    const int n = int(Button::Leave) - int(first) + 1;
+    const int i = int(button) - int(first);
     return Layout::width / 2 + (2 * i - (n - 1)) * Layout::button_step / 2 - Layout::button_width / 2;
 }
 
@@ -315,7 +316,7 @@ Hit hit(const Screen &s, int x, int y) {
         const auto on = [&](Button b) { return x >= button_x(s, b) && x < button_x(s, b) + Layout::button_width; };
         if (on(Button::Primary)) return {.action = 1};
         if (on(Button::Leave)) return {.action = -1};
-        if (on(Button::Mods)) return {.action = 2};
+        if (s.host && on(Button::Mods)) return {.action = 2};
         if (s.host && !s.local && on(Button::Password)) return {.action = 3};
         return {};
     }
@@ -363,6 +364,9 @@ Hit hit(const Screen &s, int x, int y) {
         if (y >= Layout::manual_bonus_y && y < Layout::manual_bonus_y + Layout::row_height) return {.manual = 2};
         if (!s.local && y >= Layout::dropped_y && y < Layout::dropped_y + Layout::row_height) return {.manual = 3};
         if (!s.local && y >= Layout::resync_y && y < Layout::resync_y + Layout::row_height) return {.manual = 4};
+        if (s.host && y >= Layout::rng_y(s.local) && y < Layout::damage_y(s.local)) return {.manual = 6};
+        if (s.host && y >= Layout::damage_y(s.local) && y < Layout::damage_y(s.local) + Layout::row_height)
+            return {.manual = 7};
         return {};
     }
     if (x < Layout::list_x || x >= Layout::list_x + Layout::list_width) return {};
@@ -444,6 +448,13 @@ std::wstring status(const Screen &s) {
     const MapRow *map = selected_row(s);
     const wchar_t *random_bonus = text(l, L" The shared bonus will be drawn at the start.",
                                          L" Бонус стороны будет выбран случайно при старте.");
+    if (s.map_failed && (s.host || s.preparing))
+        return text(l, L"Could not prepare the map files.", L"Не удалось подготовить файлы карты.");
+    if (s.preparing && !s.loading) {
+        if (s.host) return text(l, L"Waiting for players to verify the map...", L"Ждём проверки карты у игроков…");
+        if (s.map_progress < 0) return text(l, L"Checking map files...", L"Проверяем файлы карты…");
+        return text(l, L"Receiving map files ", L"Получаем файлы карты ") + std::to_wstring(s.map_progress) + L"%";
+    }
     if (!s.conflicts.empty() && !s.loading)
         return text(l, L"The mods ", L"Моды «") + s.conflicts[0].first + text(l, L" and ", L"» и «") +
                s.conflicts[0].second +
@@ -523,6 +534,7 @@ std::wstring status(const Screen &s) {
 }
 
 bool status_is_error(const Screen &s) {
+    if (s.map_failed && (s.host || s.preparing)) return true;
     if (!s.host) {
         // While the host's map (a map mod's: with its files) comes, the map's problem is not one yet.
         const bool coming = (!s.missing_map.empty() || s.map_differs) && !s.map_failed;
@@ -691,6 +703,18 @@ std::wstring hint_template(const Screen &s) {
                      L"Font.2Small", s.host ? selected_color() : text_color(), Layout::preview_x, Layout::resync_y, width, 0);
     }
 
+    {
+        const int width = Layout::preview_width + 12;
+        const auto color = s.host ? selected_color() : text_color();
+        const std::wstring generator = text(l, L"Random generator: ", L"Случайные числа: ");
+        const std::wstring damage = text(l, L"Status damage: ", L"Урон статусов: ");
+        result += el(s, fit(s, generator + (s.legacy_rng ? L"LegacyCRT" : L"ParkMiller"), L"Font.2Small", width),
+                     L"Font.2Small", color, Layout::preview_x, Layout::rng_y(s.local), width, 0);
+        result += el(s, fit(s, damage + (s.original_damage ? text(l, L"Original", L"Оригинал")
+                                                           : text(l, L"Corrected", L"Исправлен")), L"Font.2Small", width),
+                     L"Font.2Small", color, Layout::preview_x, Layout::damage_y(s.local), width, 0);
+    }
+
     // People, under the columns' names.
     result += el(s, text(l, L"People", L"\u0418\u0433\u0440\u043e\u043a\u0438"), L"Font.2Normal", text_color(), Layout::people_x, Layout::people_title_y,
                  Layout::side_column, 0);
@@ -847,25 +871,25 @@ std::wstring hint_template(const Screen &s) {
                                              L" S: \u0441\u0442\u043e\u0440\u043e\u043d\u0430. 1-3: \u0431\u043e\u043d\u0443\u0441. M: \u043c\u043e\u0434\u044b. Enter: \u043d\u0430\u0447\u0430\u0442\u044c. Esc: \u0432\u044b\u0439\u0442\u0438")
                     : s.host ? arrows + text(l, L" S: side. 1-3: bonus. P: password. Enter: start. Esc: leave. Click a name: send away",
                                              L" S: \u0441\u0442\u043e\u0440\u043e\u043d\u0430. 1-3: \u0431\u043e\u043d\u0443\u0441. P: \u043f\u0430\u0440\u043e\u043b\u044c. Enter: \u043d\u0430\u0447\u0430\u0442\u044c. Esc: \u0432\u044b\u0439\u0442\u0438. \u041a\u043b\u0438\u043a \u043f\u043e \u043d\u0438\u043a\u0443: \u0432\u044b\u0433\u043d\u0430\u0442\u044c")
-                             : text(l, L"S: side. 1-3: bonus. Enter: ready. Esc: leave. List headers: order",
-                                    L"S: \u0441\u0442\u043e\u0440\u043e\u043d\u0430. 1-3: \u0431\u043e\u043d\u0443\u0441. Enter: \u0433\u043e\u0442\u043e\u0432. Esc: \u0432\u044b\u0439\u0442\u0438. \u0417\u0430\u0433\u043e\u043b\u043e\u0432\u043a\u0438 \u0441\u043f\u0438\u0441\u043a\u0430: \u0441\u043e\u0440\u0442\u0438\u0440\u043e\u0432\u043a\u0430"),
+                             : arrows + text(l, L" S: side. 1-3: bonus. Enter: ready. Esc: leave.",
+                                               L" S: сторона. 1-3: бонус. Enter: готов. Esc: выйти."),
                  L"Font.2Small", legend_color(), Layout::list_x, Layout::legend_y, Layout::width - 2 * Layout::list_x, 0);
 
     std::wstring primary;
     bool enabled = true;
     if (s.host) {
         primary = text(l, L"( Start )", L"( \u041d\u0430\u0447\u0430\u0442\u044c )");
-        enabled = can_start(s);
+        enabled = !s.preparing && can_start(s);
     }
     else {
         const bool ready = s.you > 0 && s.you < people(s) && s.people[s.you].ready;
         primary = ready ? text(l, L"( Not ready )", L"( \u041d\u0435 \u0433\u043e\u0442\u043e\u0432 )") : text(l, L"( Ready )", L"( \u0413\u043e\u0442\u043e\u0432 )");
-        enabled = !s.loading && s.missing_map.empty() && !s.map_differs && offered(s, s.selected) && mods_fine(s) &&
+        enabled = !s.loading && !s.map_failed && s.missing_map.empty() && !s.map_differs && offered(s, s.selected) && mods_fine(s) &&
                   map_fine(s);
     }
     int on = 0;
     for (int i = 0; i < battle_rows(s); ++i) on += s.mods[std::size_t(i)].on ? 1 : 0;  // battle mods (not the switch)
-    result += el(s, s.mods_view ? std::wstring(text(l, L"( Maps )", L"( \u041a\u0430\u0440\u0442\u044b )"))
+    if (s.host) result += el(s, s.mods_view ? std::wstring(text(l, L"( Maps )", L"( \u041a\u0430\u0440\u0442\u044b )"))
                                 : text(l, L"( Mods: ", L"( \u041c\u043e\u0434\u044b: ") + std::to_wstring(on) + L" )",
                  L"Font.2Normal", mods_fine(s) ? selected_color() : error_color(), button_x(s, Button::Mods), Layout::buttons_y,
                  Layout::button_width, 1);

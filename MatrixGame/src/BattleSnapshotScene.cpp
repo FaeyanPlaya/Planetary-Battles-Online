@@ -360,7 +360,7 @@ std::optional<BattleSnapshot::Snapshot> CMatrixMap::CaptureBattleSnapshot(const 
     };
     if (this != g_MatrixMap) return unavailable("inactive map");
     auto roster = CaptureObjectRoster();
-    auto rng = random::capture_park_miller();
+    auto rng = random::capture_simulation();
     const auto clock = g_MatrixMap->CaptureClock();
     if (!roster) return unavailable("object roster");
     if (!rng || std::uint32_t(clock.time_ms) != boundary.time_ms) return unavailable("simulation clock or RNG");
@@ -670,8 +670,13 @@ bool CMatrixMap::RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot)
         const bool map_owned = bindings[i] != nullptr;
         if (const auto *robot = std::get_if<LiveRobot>(&objects[i]))
             bindings[i] = CMatrixRobotAI::RecreateAssembly(robot->assembly);
-        else if (const auto *assembly = std::get_if<RobotAssembly>(&objects[i]))
-            bindings[i] = CMatrixRobotAI::RecreateAssembly(*assembly);
+        else if (const auto *assembly = std::get_if<RobotAssembly>(&objects[i])) {
+            auto *robot = CMatrixRobotAI::RecreateAssembly(*assembly);
+            // Queued robots have no navigation cell until deployment. Using the
+            // factory's cell early changes the AI's region and place assignments.
+            if (robot) robot->m_MapX = robot->m_MapY = 0;
+            bindings[i] = robot;
+        }
         else if (const auto *cannon = std::get_if<CannonState>(&objects[i]))
             bindings[i] = CMatrixCannon::RecreateDeployedCannon(*cannon);
         else if (const auto *pending = std::get_if<QueuedCannon>(&objects[i]))
@@ -707,6 +712,14 @@ bool CMatrixMap::RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot)
     for (auto *object : replace_aircraft) StaticDelete(object);
     for (auto *object : replace) StaticDelete(object);
     for (auto *building : buildings) StaticDelete(building);
+    // Production belongs to the owner at the snapshot boundary. A captured
+    // factory can already be building turrets for its new side.
+    for (const auto &queue : roster->production) {
+        const auto slot = queue.building_slot;
+        const auto *state = std::get_if<BuildingState>(&objects[slot]);
+        if (!state || !bindings[slot]->IsBuilding()) return false;
+        bindings[slot]->AsBuilding()->m_Side = state->side;
+    }
     for (std::size_t i = 0; i < roster->map_object_count; ++i) {
         if (!staged[i]) continue;
         AddObject(staged[i].get(), false);
@@ -792,5 +805,5 @@ bool CMatrixMap::RestoreBattleSnapshot(const BattleSnapshot::Snapshot &snapshot)
         INITFLAG(group.m_Flags, GRPFLAG_HASBASE, state.has_base);
     }
     RestoreEffectSpawners(*spawners);
-    return restore_projectiles(*effects) && random::restore_park_miller(snapshot.rng);
+    return restore_projectiles(*effects) && random::restore_simulation(snapshot.rng);
 }

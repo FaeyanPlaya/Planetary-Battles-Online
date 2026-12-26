@@ -145,7 +145,7 @@ public:
                       CPoint **other_path_list,  // Список указателей на другие пути
                       int *other_path_cnt,  // Список кол-во элементов в других путях
                       CPoint *other_des,    // Список конечных точек в других путях
-                      bool test);
+                      bool test, bool allow_direct = false);
 
     void SetZoneAccess(int *list, int cnt, bool value);
     int FindPathInZone(int nsh, int zstart, int zend, const CMatrixRoadRoute *route, int routeno, int *path, bool test);

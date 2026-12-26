@@ -344,6 +344,45 @@ void show(const std::wstring &path, SettingsModel::Resolution box) {
     lgr.warning("Cannot show the map preview {}")(utils::from_wstring(path));
 }
 
+std::string thumbnail() {
+    if (!preview || dimensions.width <= 0 || dimensions.height <= 0) return {};
+    const auto size = MapModel::preview_size(dimensions.width, dimensions.height, {192, 192});
+    if (size.width <= 0 || size.height <= 0) return {};
+    std::string rgb{char(size.width), char(size.height)};
+    rgb.reserve(2 + size.width * size.height * 3);
+    for (int y = 0; y < size.height; ++y) {
+        const auto *row = preview->Data() + (y * dimensions.height / size.height) * preview->Pitch();
+        for (int x = 0; x < size.width; ++x)
+            rgb.append(reinterpret_cast<const char *>(row + (x * dimensions.width / size.width) * 4), 3);
+    }
+    return rgb;
+}
+
+void show_thumbnail(const std::string &pixels, SettingsModel::Resolution box) {
+    if (pixels.size() < 2) return release();
+    const int w = uint8_t(pixels[0]), h = uint8_t(pixels[1]);
+    if (!w || !h || w > 192 || h > 192 || pixels.size() != 2u + w * h * 3u) return release();
+    static std::string last;
+    if (preview && shown_path.empty() && box.width == shown_box.width && box.height == shown_box.height && last == pixels)
+        return;
+    release();
+    last = pixels;
+    shown_box = box;
+    dimensions = MapModel::preview_size(w, h, box);
+    if (dimensions.width <= 0 || dimensions.height <= 0) return;
+    preview = std::make_unique<CBitmap>();
+    preview->CreateRGBA(dimensions.width, dimensions.height);
+    for (int y = 0; y < dimensions.height; ++y) {
+        auto *row = preview->Data() + y * preview->Pitch();
+        for (int x = 0; x < dimensions.width; ++x) {
+            const int pos = (y * h / dimensions.height) * w + x * w / dimensions.width;
+            std::memcpy(row + x * 4, pixels.data() + 2 + pos * 3, 3);
+            row[x * 4 + 3] = 255;
+        }
+    }
+    CMatrixHint::SetRuntimeBitmap(MapModel::preview_bitmap, preview.get());
+}
+
 SettingsModel::Resolution size() { return dimensions; }
 
 void release() {

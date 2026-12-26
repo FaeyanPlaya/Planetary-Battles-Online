@@ -42,6 +42,8 @@ struct Layout {
     static constexpr int manual_bonus_y = manual_y + row_height;
     static constexpr int dropped_y = manual_bonus_y + row_height;
     static constexpr int resync_y = dropped_y + row_height;
+    static constexpr int rng_y(bool local) { return local ? dropped_y : resync_y + row_height; }
+    static constexpr int damage_y(bool local) { return rng_y(local) + row_height; }
     static constexpr int people_x = 640;
     static constexpr int people_width = 390;
     static constexpr int people_title_y = header_y;
@@ -144,6 +146,7 @@ struct Screen {
     int selected = -1;         // the lobby's map in `maps`; -1 none
     std::wstring missing_map;  // a client's: the host's map that this PC does not have
     bool map_differs = false;  // a client's: this PC's file of the host's map is another one
+    bool preparing = false;
     int map_progress = -1;     // a client's: percent of the host's map file received while it comes (MapShare)
     bool map_failed = false;   // a client's: the host's map file could not be received
     MapProblem map_problem{};  // the map's map mod or files, on this PC
@@ -162,6 +165,8 @@ struct Screen {
     int kick_asked = -1;       // the host's: the person whose row asks whether to send them away
     int delay = 0;             // Lobby::State::delay: ms, 0 auto
     int auto_delay = 0;        // Lobby::State::auto_delay: ms, 0 measuring
+    bool legacy_rng = false;
+    bool original_damage = false;
     bool dropped_ai = true;    // Lobby::State::dropped_ai
     bool auto_resync = true;   // Lobby::State::auto_resync
     bool delay_follows = true;  // Lobby::State::delay_follows
@@ -241,7 +246,7 @@ std::wstring status(const Screen &screen);
 bool status_is_error(const Screen &screen);
 std::wstring hint_template(const Screen &screen);
 // The bottom buttons: the network host's password (only theirs), the mods (the maps while they show), the primary
-// action, leaving. Where one starts: button_step apart, centred in the window (four or three of them).
+// action, leaving. Where one starts: button_step apart, centred in the window (two, three or four of them).
 enum class Button { Password, Mods, Primary, Leave };
 int button_x(const Screen &screen, Button button);
 

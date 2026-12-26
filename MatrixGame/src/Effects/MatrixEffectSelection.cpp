@@ -4,6 +4,9 @@
 // Refer to the LICENSE file included
 
 #include <new>
+#if defined(__i386__) && defined(__GNUC__)
+#include <xmmintrin.h>
+#endif
 
 #include "MatrixEffect.hpp"
 #include "../MatrixMap.hpp"
@@ -82,6 +85,40 @@ void CMatrixEffectSelection::Draw(void) const
             m_Points[i].m_Blur[j].Sort(g_MatrixMap->m_Camera.GetViewMatrix());
 }
 
+#if defined(__i386__) && defined(__GNUC__)
+// Only batch neighbours. The next dot must see the previous dot's updated position.
+__attribute__((target("sse2")))
+static int accumulateNeighbours(const SSelPoint *points, int count, int i, D3DXVECTOR3 &dir) {
+    const auto &p = points[i].m_Pos[0];
+    int j = 0;
+    for (; j + 4 <= count; j += 4) {
+        const auto &a = points[j].m_Pos[0];
+        const auto &b = points[j + 1].m_Pos[0];
+        const auto &c = points[j + 2].m_Pos[0];
+        const auto &d = points[j + 3].m_Pos[0];
+        const auto x = _mm_sub_ps(_mm_set1_ps(p.x), _mm_setr_ps(a.x, b.x, c.x, d.x));
+        const auto y = _mm_sub_ps(_mm_set1_ps(p.y), _mm_setr_ps(a.y, b.y, c.y, d.y));
+        const auto z = _mm_sub_ps(_mm_set1_ps(p.z), _mm_setr_ps(a.z, b.z, c.z, d.z));
+        const auto xy = _mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y));
+        const auto length = _mm_sqrt_ps(_mm_add_ps(xy, _mm_mul_ps(z, z)));
+        // Zero-length vectors (including self) contribute nothing.
+        const auto zero = _mm_cmpeq_ps(length, _mm_setzero_ps());
+        const auto one = _mm_set1_ps(1.0f);
+        const auto inv = _mm_div_ps(_mm_andnot_ps(zero, one), _mm_or_ps(length, _mm_and_ps(zero, one)));
+        float dx[4], dy[4], dz[4];
+        _mm_storeu_ps(dx, _mm_mul_ps(x, inv));
+        _mm_storeu_ps(dy, _mm_mul_ps(y, inv));
+        _mm_storeu_ps(dz, _mm_mul_ps(z, inv));
+        for (int k = 0; k < 4; ++k) {
+            dir.x += dx[k];
+            dir.y += dy[k];
+            dir.z += dz[k];
+        }
+    }
+    return j;
+}
+#endif
+
 void CMatrixEffectSelection::Takt(float step) {
     DTRACE();
 
@@ -98,7 +135,12 @@ void CMatrixEffectSelection::Takt(float step) {
 
     for (int i = 0; i < m_SelCnt; ++i) {
         D3DXVECTOR3 dir(0, 0, 0);
-        for (int j = 0; j < m_SelCnt; ++j) {
+        int j = 0;
+#if defined(__i386__) && defined(__GNUC__)
+        static const bool sse2 = IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE);
+        if (sse2) j = accumulateNeighbours(m_Points, m_SelCnt, i, dir);
+#endif
+        for (; j < m_SelCnt; ++j) {
             if (i == j)
                 continue;
             D3DXVECTOR3 dir0;

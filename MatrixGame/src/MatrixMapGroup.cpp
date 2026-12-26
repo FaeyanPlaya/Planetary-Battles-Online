@@ -6,6 +6,9 @@
 #include <algorithm>
 #include "Interior.hpp"
 #include "TerrainLod.hpp"
+#include "TerrainSmoothing.hpp"
+#include <map>
+#include <tuple>
 #include "StandaloneRuntime.hpp"
 
 #include "MatrixMap.hpp"
@@ -316,7 +319,7 @@ void CMatrixMapGroup::BuildBottom(int x, int y, BYTE *rawbottom) {
     m_VertsSource_bottom.size = vertcnt * sizeof(SMatrixMapVertexBottom);
     m_VertsSource_bottom.verts = (SMatrixMapVertexBottom *)HAlloc(m_VertsSource_bottom.size, g_MatrixHeap);
 
-    static const double ts_inv = 1.0 / double(TEX_BOTTOM_SIZE * g_MatrixMap->m_TexUnionDim);
+    const double ts_inv = 1.0 / double(TEX_BOTTOM_SIZE * g_MatrixMap->m_TexUnionDim);
 
     for (int i = 0; i < vertcnt; ++i) {
         SCompileBottomVert *v = (SCompileBottomVert *)rawbottom;
@@ -365,6 +368,52 @@ void CMatrixMapGroup::BuildBottom(int x, int y, BYTE *rawbottom) {
 
     m_maxz_obj = m_maxz;
     m_maxz_obj_robots = m_maxz;
+
+    if (g_MatrixMap->m_TerrainFixes && vertcnt > 0) {
+        // A welded corner may need different UVs on each side. Only split
+        // the render vertex, keeping the grid, triangle count and lighting.
+        auto &source = m_VertsSource_bottom;
+        std::map<std::tuple<WORD,int,int>, WORD> copies;
+        std::vector<SMatrixMapVertexBottom> extra;
+        const int atlas = TEX_BOTTOM_SIZE * g_MatrixMap->m_TexUnionDim;
+        for (int i = 0; i < m_BottomGeometryCount; ++i) {
+            auto &bg = m_BottomGeometry[i];
+            if (bg.texture < 0 || !bg.tricnt) continue;
+            auto *indices = m_IdxsSource_bottom.inds + bg.idxbase;
+            int first = bg.minvidx, last = first + bg.vertcnt - 1;
+            for (int j = 0; j < 3 * bg.tricnt; j += 3) {
+                int u[3], v[3];
+                for (int k = 0; k < 3; ++k) {
+                    const auto &uv = source.verts[indices[j+k]].tc[0];
+                    u[k] = int(std::lround(uv.u * atlas));
+                    v[k] = int(std::lround(uv.v * atlas));
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const int a = (k+1)%3, b = (k+2)%3;
+                    const int x = TerrainSmoothing::inset(u[k],u[a],u[b],TEX_BOTTOM_SIZE);
+                    const int y = TerrainSmoothing::inset(v[k],v[a],v[b],TEX_BOTTOM_SIZE);
+                    if (x == u[k] && y == v[k]) continue;
+                    auto &idx = indices[j+k];
+                    if (vertcnt + extra.size() >= 65536) continue;
+                    const auto [it, added] = copies.emplace(std::make_tuple(idx,x,y), WORD(vertcnt + extra.size()));
+                    if (added) {
+                        extra.push_back(source.verts[idx]);
+                        extra.back().tc[0].u = float(x * ts_inv);
+                        extra.back().tc[0].v = float(y * ts_inv);
+                    }
+                    idx = it->second;
+                    last = std::max(last, int(idx));
+                }
+            }
+            bg.vertcnt = last - first + 1;
+        }
+        if (!extra.empty()) {
+            vertcnt += int(extra.size());
+            source.size = vertcnt * sizeof(SMatrixMapVertexBottom);
+            source.verts = (SMatrixMapVertexBottom *)HAllocEx(source.verts, source.size, g_MatrixHeap);
+            memcpy(source.verts + vertcnt - extra.size(), extra.data(), extra.size() * sizeof(SMatrixMapVertexBottom));
+        }
+    }
 
     // Append the distant index ranges once, before the shared GPU buffer is built.
     for (int i=0;i<m_BottomGeometryCount;++i) {
@@ -541,9 +590,27 @@ void CMatrixMapGroup::InitInshoreWaves(int n, const float *xx, const float *yy, 
     }
 }
 
+void CMatrixMapGroup::UpdateTerrainSmoothing() {
+    const auto &settings = StandaloneSettings::current();
+    const unsigned mode = unsigned(settings.smooth_normals) | (unsigned(settings.smooth_lighting) << 1);
+    if (m_TerrainSmoothing == mode || !m_VertsSource_bottom.size) return;
+    auto &map = *g_MatrixMap;
+    const auto count = m_VertsSource_bottom.size / sizeof(SMatrixMapVertexBottom);
+    for (size_t i = 0; i < count; ++i) {
+        auto &v = m_VertsSource_bottom.verts[i].ivd;
+        // BuildBottom lowers some points by at most half a world unit.
+        const int x = std::clamp(int(std::lround((v.v.x + m_Matrix._41) / GLOBAL_SCALE)), 0, int(map.m_Size.x));
+        const int y = std::clamp(int(std::lround((v.v.y + m_Matrix._42) / GLOBAL_SCALE)), 0, int(map.m_Size.y));
+        v.defcol = TerrainSmoothing::color(map, x, y, settings.smooth_normals, settings.smooth_lighting);
+    }
+    m_VertsSource_bottom.Invalidate(m_BigVB_bottom);
+    m_TerrainSmoothing = mode;
+}
+
 void CMatrixMapGroup::BeforeDraw(void)
 {
     m_RemindCore.Use(FREE_TIME_PERIOD);
+    UpdateTerrainSmoothing();
     DX_Prepare();
 
     for (int i = 0; i < m_BottomGeometryCount; ++i) {
@@ -563,7 +630,7 @@ void CMatrixMapGroup::BeforeDraw(void)
         m_RenderShadowObject = NULL;
     }
 }
-void CMatrixMapGroup::Draw(int *lastTexture) {
+void CMatrixMapGroup::Draw(int *lastTexture, bool depthOnly) {
     DTRACE();
 
     int vbase = m_VertsSource_bottom.Select(m_BigVB_bottom);
@@ -587,6 +654,26 @@ void CMatrixMapGroup::Draw(int *lastTexture) {
         const int base=distant ? bg->farBase : bg->idxbase;
         const int triangles=distant ? bg->farCount : bg->tricnt;
 
+        // Depth has no material boundaries. Distant LOD can leave gaps in the index buffer.
+        if (depthOnly) {
+            if (!triangles) continue;
+            int count=triangles, low=bg->minvidx, high=low+bg->vertcnt;
+            while (i+1<m_BottomGeometryCount) {
+                const auto &next=m_BottomGeometry[i+1];
+                const int more=distant ? next.farCount : next.tricnt;
+                if (!more || (distant ? next.farBase : next.idxbase)!=base+3*count ||
+                    UINT(count+more)>g_D3DDCaps.MaxPrimitiveCount) break;
+                low=std::min(low,next.minvidx);
+                high=std::max(high,next.minvidx+next.vertcnt);
+                count+=more;
+                ++i;
+            }
+            ASSERT_DX(g_D3DD->DrawIndexedPrimitive(D3DPT_TRIANGLELIST,vbase,low,high-low,ibase+base,count));
+#ifdef _DEBUG
+            ++m_DPCalls;
+#endif
+            continue;
+        }
         if (bg->texture < 0) {
             if (lastTexture) *lastTexture=-1;
             // ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD,&m));

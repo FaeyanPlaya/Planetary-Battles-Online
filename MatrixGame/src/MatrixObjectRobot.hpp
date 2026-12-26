@@ -231,10 +231,9 @@ public:
     ERobotState m_CurrState;
 
     float m_FallingSpeed;
-    union {
-        CMatrixFlyer *m_CargoFlyer;
-        float m_KeelWaterCount;
-    };
+    // A carried robot can die before landing resets the wake accumulator.
+    CMatrixFlyer *m_CargoFlyer = nullptr;
+    float m_KeelWaterCount = 0.0f;
 
     int m_MiniMapFlashTime;
 

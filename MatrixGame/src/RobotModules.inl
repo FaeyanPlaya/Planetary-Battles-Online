@@ -70,6 +70,7 @@ void flush_modules(bool depth) {
     for (int i=0;i<4;++i)
         g_D3DD->SetSamplerState(i,D3DSAMP_MIPMAPLODBIAS,std::bit_cast<DWORD>(g_MatrixMap->m_BiasRobots));
     static std::vector<D3DXMATRIX> transforms;
+    bool constants_ready=false;
     for (auto *entry:module_order) {
         auto &[model,skin,frame,lod,paint,invert]=entry->first;
         auto &group=entry->second;
@@ -90,12 +91,15 @@ void flush_modules(bool depth) {
             }
         }
         if (!transforms.empty() && ShaderRender::begin_instances(transforms.data(),transforms.size(),
-                                                                depth,false,!depth,group.material)) {
+                                                                depth,false,!depth,group.material,0,0,constants_ready)) {
             group.graph->DrawFrame(frame,texture);
             ShaderRender::end_instances();
+            // The camera, fog and light are constant within this colour pass.
+            constants_ready=!depth;
             RenderStats::frame.instances+=copies.size();
             ++RenderStats::frame.batches;
         } else {
+            constants_ready=false;
             for (auto &copy:copies) {
                 g_D3DD->SetRenderState(D3DRS_TEXTUREFACTOR,copy.tint);
                 g_D3DD->SetTransform(D3DTS_WORLD,&copy.world);
@@ -130,10 +134,14 @@ bool DrawRobotModule(CVectorObjectAnim *graph, const D3DXMATRIX &world, unsigned
         CVectorObject::lod_indices=nullptr;
         return true;
     }
-    // The depth-only path samples no team paint. Keep the first skin for fallback.
+    // Match DrawFrame's surface override. Only side shaders sample team paint.
+    using ShaderRender::InstanceMaterial;
     const bool depth=CVectorObject::m_SetupDepthOnly!=nullptr;
-    auto node=module_groups.try_emplace(ModuleKey{graph->VO(),depth ? nullptr : graph->GetSkin(),graph->GetVOFrame(),
-                                                  state.indices,depth ? 0u : texture,invert}).first;
+    const bool painted=state.material==InstanceMaterial::Side || state.material==InstanceMaterial::SideGloss;
+    const auto *skin=graph->VO()->RenderGeometry().m_Surfaces[0].skin;
+    if (!skin) skin=graph->GetSkin();
+    auto node=module_groups.try_emplace(ModuleKey{graph->VO(),depth ? nullptr : skin,graph->GetVOFrame(),
+                                                  state.indices,!depth && painted ? texture : 0u,invert}).first;
     auto &group=node->second;
     if (group.copies.empty()) {
         module_order.push_back(&*node);

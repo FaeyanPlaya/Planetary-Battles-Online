@@ -8,6 +8,7 @@
 #include <cstring>
 #include <float.h>
 #include "SimProfile.hpp"
+#include "TickProgress.hpp"
 #include <algorithm>
 #include <filesystem>
 
@@ -63,7 +64,6 @@ CMatrixRobot::CMatrixRobot() : CMatrixMapStatic(), m_Animation(ANIMATION_OFF), m
 
     m_Speed = 0;
     m_RotSpeed = 0;
-    m_KeelWaterCount = 0;
     m_FallingSpeed = 0;
 
     m_defHitPoint = 0;
@@ -244,6 +244,10 @@ void CMatrixRobot::UnitInsert(int beforeunit, ERobotUnitType type, ERobotUnitKin
             m_ChassisData.u1.s1.m_LStream = CMatrixEffect::CreateFireStream(D3DXVECTOR3(0, 0, 0), D3DXVECTOR3(10, 0, 0));
             m_ChassisData.u1.s1.m_RStream = CMatrixEffect::CreateFireStream(D3DXVECTOR3(0, 0, 0), D3DXVECTOR3(10, 0, 0));
             m_ChassisData.u1.s1.m_StreamLen = 10;
+        }
+        else if (kind == RUK_CHASSIS_HOVERCRAFT) {
+            // The previous chassis may have stored stream pointers in this union.
+            m_ChassisData.u1.s2.m_DustCount = 0;
         }
         else if (kind == RUK_CHASSIS_TRACK || kind == RUK_CHASSIS_WHEEL) {
             m_ChassisData.u1.s3.m_LastSolePos = D3DXVECTOR3(0, 0, 0);
@@ -450,6 +454,23 @@ struct RobotTransformCache {
         bool valid;
     };
     Entry entries[1024]{};
+    struct Chassis {
+        D3DXMATRIX world, inverse;
+        unsigned mode;
+        bool valid;
+    };
+    Chassis chassis[256]{};
+
+    void updateChassis(D3DXMATRIX &inverse, const D3DXMATRIX &world, unsigned mode) {
+        const auto key = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&world));
+        auto &slot = chassis[(key * 2654435761u) >> 24];
+        if (slot.valid && slot.mode == mode && std::memcmp(&slot.world, &world, sizeof(world)) == 0) {
+            inverse = slot.inverse;
+            return;
+        }
+        if (D3DXMatrixInverse(&inverse, nullptr, &world))
+            slot = {world, inverse, mode, true};
+    }
 
     void update(D3DXMATRIX &world, D3DXMATRIX &inverse, const D3DXMATRIX &local,
                 const D3DXMATRIX &parent, bool mirrored, unsigned mode) {
@@ -656,7 +677,9 @@ void CMatrixRobot::RNeed(dword need) {
         //    m_Matrix._43 += float(r * sin(a));
         //}
 
-        D3DXMatrixInverse(&m_Core->m_IMatrix, NULL, &m_Core->m_Matrix);
+        const auto transformMode = _controlfp(0, 0);
+        auto &transformsCache = robotTransforms;
+        transformsCache.updateChassis(m_Core->m_IMatrix, m_Core->m_Matrix, transformMode);
         DCP();
 
         // int cntweaponset=0;
@@ -682,7 +705,6 @@ void CMatrixRobot::RNeed(dword need) {
             m_Unit[0].u1.s1.m_IMatrix = m_Core->m_IMatrix;
         }
 
-        const auto transformMode = _controlfp(0, 0);
         bool robot_has_repair_weapon = false;
 
         for (int i = 1; i < m_UnitCnt; i++) {
@@ -695,7 +717,7 @@ void CMatrixRobot::RNeed(dword need) {
                 }
 
                 tm = m_Unit[narmor].m_Graph->GetMatrixById(m_Unit[i].u1.s1.m_LinkMatrix);
-                robotTransforms.update(m_Unit[i].m_Matrix, m_Unit[i].u1.s1.m_IMatrix, *tm,
+                transformsCache.update(m_Unit[i].m_Matrix, m_Unit[i].u1.s1.m_IMatrix, *tm,
                                        m_Unit[narmor].m_Matrix, m_Unit[i].u1.s1.m_Invert, transformMode);
             }
             else if (m_Unit[i].m_Type == MRT_ARMOR) {
@@ -733,7 +755,7 @@ void CMatrixRobot::RNeed(dword need) {
                 D3DXMatrixRotationZ(&m, m_Unit[i].u1.s1.m_Angle);
             calc:
                 *(D3DXVECTOR3 *)&m._41 = p;
-                robotTransforms.update(m_Unit[i].m_Matrix, m_Unit[i].u1.s1.m_IMatrix, m,
+                transformsCache.update(m_Unit[i].m_Matrix, m_Unit[i].u1.s1.m_IMatrix, m,
                                        m_Core->m_Matrix, false, transformMode);
 
                 ASSERT(m_Unit[i].m_Graph);
@@ -991,11 +1013,10 @@ void CMatrixRobot::DoAnimation(int cms) {
                 if (k > 3)
                     k = 3;
                 bool changed = false;
-                while (g_MatrixMap->GetTime() > Float2Int(m_Unit[i].u1.s1.m_NextAnimTime)) {
+                TickProgress::advance(m_Unit[i].u1.s1.m_NextAnimTime, g_MatrixMap->GetTime(), true, [&] {
                     changed = true;
-                    float add = k * (float)m_Unit[i].m_Graph->NextFrame();
-                    m_Unit[i].u1.s1.m_NextAnimTime += std::max(add, 0.1f);
-                }
+                    return std::max(k * float(m_Unit[i].m_Graph->NextFrame()), 0.1f);
+                });
                 if (changed) {
                     if (m_ShadowType == SHADOW_STENCIL)
                         RChange(MR_ShadowStencil);
@@ -1027,11 +1048,10 @@ void CMatrixRobot::DoAnimation(int cms) {
                 if (k > 3)
                     k = 3;
                 bool changed = false;
-                while (g_MatrixMap->GetTime() > Float2Int(m_Unit[i].u1.s1.m_NextAnimTime)) {
+                TickProgress::advance(m_Unit[i].u1.s1.m_NextAnimTime, g_MatrixMap->GetTime(), true, [&] {
                     changed = true;
-                    float add = k * (float)m_Unit[i].m_Graph->NextFrame();
-                    m_Unit[i].u1.s1.m_NextAnimTime += std::max(add, 0.1f);
-                }
+                    return std::max(k * float(m_Unit[i].m_Graph->NextFrame()), 0.1f);
+                });
                 if (changed) {
                     if (m_ShadowType == SHADOW_STENCIL)
                         RChange(MR_ShadowStencil);
@@ -1079,7 +1099,7 @@ void CMatrixRobot::Takt(int cms) {
     DTRACE();
 
     if (m_CurrState != ROBOT_CARRYING && m_CurrState != ROBOT_FALLING && m_CurrState != ROBOT_IN_SPAWN &&
-        m_CurrState != ROBOT_BASE_CAPTURE) {
+        m_CurrState != ROBOT_BASE_CAPTURE && m_CurrState != ROBOT_DIP) {
         if (FLAG(m_ObjectState, ROBOT_FLAG_ONWATER)) {
             m_KeelWaterCount += m_Speed * KEELWATER_SPAWN_FACTOR * cms;
         }
@@ -1087,18 +1107,16 @@ void CMatrixRobot::Takt(int cms) {
             m_ChassisData.u1.s2.m_DustCount += (m_Speed + 1) * DUST_SPAWN_FACTOR * cms;
         }
 
-        while (m_KeelWaterCount > 1.0) {
+        TickProgress::particles(m_KeelWaterCount, [&] {
             CMatrixEffect::CreateBillboard(NULL, D3DXVECTOR3(m_PosX, m_PosY, WATER_LEVEL), 5, 40, 0xFFFFFFFF,
                                            0x00FFFFFF, 3000, 0, TEXTURE_PATH_KEELWATER, m_Forward);
-            m_KeelWaterCount -= 1.0f;
-        }
+        });
         if (m_Unit[0].u1.s1.m_Kind == RUK_CHASSIS_HOVERCRAFT) {
-            while (m_ChassisData.u1.s2.m_DustCount > 1.0) {
+            TickProgress::particles(m_ChassisData.u1.s2.m_DustCount, [&] {
                 D3DXVECTOR2 spd(m_Velocity.x, m_Velocity.y);
                 spd *= 1.0f / LOGIC_TAKT_PERIOD;  // world units per millisecond
                 CMatrixEffect::CreateDust(NULL, *(D3DXVECTOR2 *)&GetGeoCenter(), spd, 500);
-                m_ChassisData.u1.s2.m_DustCount -= 1.0f;
-            }
+            });
         }
     }
 
@@ -1529,6 +1547,7 @@ bool CMatrixRobot::Carry(CMatrixFlyer *cargo, bool quick_connect) {
     }
     if (cargo == NULL) {
         // if (m_CurrState == ROBOT_MUST_DIE) return true;
+        m_CargoFlyer = nullptr;
         m_CurrState = ROBOT_FALLING;
         m_Velocity = D3DXVECTOR3(0, 0, 0);
         m_FallingSpeed = 0;
@@ -1718,7 +1737,8 @@ bool CMatrixRobot::RestoreSnapshotPose(const BattleSnapshot::RobotPose &pose) {
                                    g_MatrixMap->GetTime() - pose.bounds_time >= 100)))
         return false;
     const bool linked = FLAG(pose.flags, ROBOT_FLAG_LINKED);
-    if (linked && (m_Unit[0].u1.s1.m_Kind != RUK_CHASSIS_PNEUMATIC || !m_Pneumaic || pose.linked_frame >= g_fcnt))
+    if (linked && (m_Unit[0].u1.s1.m_Kind != RUK_CHASSIS_PNEUMATIC || !m_Pneumaic ||
+                   pose.linked_frame < 0 || pose.linked_frame >= g_fcnt))
         return false;
     for (int i = 0; i < m_UnitCnt; ++i) {
         const auto &a = pose.units[i].animation;
@@ -1769,11 +1789,12 @@ void CMatrixRobot::LinkPneumatic(void) {
         vof_add = g_fcnt;
     }
 
-    if (m_ChassisData.u1.s4.m_LinkPrevFrame == vof)
-        goto correction;
-
-    // bool newlink = false;
-    while (m_ChassisData.u1.s4.m_LinkPrevFrame != vof) {
+    const int distance = TickProgress::frame_distance(m_ChassisData.u1.s4.m_LinkPrevFrame, vof, g_fcnt);
+    if (!m_Pneumaic || distance < 0) {
+        RESETFLAG(m_ObjectState, ROBOT_FLAG_LINKED);
+        return;
+    }
+    for (int remaining = distance; remaining > 0; --remaining) {
         if (m_Pneumaic[m_ChassisData.u1.s4.m_LinkPrevFrame + vof_add].newlink) {
             D3DXVec2TransformCoord(&m_ChassisData.u1.s4.m_LinkPos,
                                    &m_Pneumaic[m_ChassisData.u1.s4.m_LinkPrevFrame + vof_add].other_foot, &m_Core->m_Matrix);
@@ -1790,8 +1811,6 @@ void CMatrixRobot::LinkPneumatic(void) {
         if (m_ChassisData.u1.s4.m_LinkPrevFrame >= g_fcnt)
             m_ChassisData.u1.s4.m_LinkPrevFrame = 0;
     }
-
-correction:
 
     if (m_CurrState != ROBOT_CARRYING && !FLAG(m_ObjectState, ROBOT_FLAG_COLLISION)) {
         D3DXMATRIX m;
@@ -1835,6 +1854,11 @@ void CMatrixRobot::FirstLinkPneumatic(void) {
     if (!m_Unit[0].m_Graph->IsAnim(ANIMATION_NAME_MOVE) && !m_Unit[0].m_Graph->IsAnim(ANIMATION_NAME_MOVE_BACK))
         return;
 
+    const int frame = m_Unit[0].m_Graph->GetFrame();
+    if (!m_Pneumaic || frame < 0 || frame >= g_fcnt) {
+        RESETFLAG(m_ObjectState, ROBOT_FLAG_LINKED);
+        return;
+    }
     SETFLAG(m_ObjectState, ROBOT_FLAG_LINKED);
 
     D3DXMATRIX m;
@@ -1864,22 +1888,22 @@ void CMatrixRobot::FirstLinkPneumatic(void) {
     m._43 = Z_From_Pos();
     m._44 = 1;
 
-    int vof = m_Unit[0].m_Graph->GetFrame();
-    int vof_add = 0;
-
-    if (FLAG(m_ObjectState, ROBOT_FLAG_MOVING_BACK)) {
-        // reverse linking
-        vof_add = g_fcnt;
-    }
-
-    D3DXVec2TransformCoord(&m_ChassisData.u1.s4.m_LinkPos, &m_Pneumaic[vof + vof_add].foot, &m);
-    m_ChassisData.u1.s4.m_LinkPrevFrame = vof;
+    const int offset = FLAG(m_ObjectState, ROBOT_FLAG_MOVING_BACK) ? g_fcnt : 0;
+    D3DXVec2TransformCoord(&m_ChassisData.u1.s4.m_LinkPos, &m_Pneumaic[frame + offset].foot, &m);
+    m_ChassisData.u1.s4.m_LinkPrevFrame = frame;
 }
 
 void CMatrixRobot::BuildPneumaticData(CVectorObject *vo) {
+    DestroyPneumaticData();
     int moveanim = vo->GetAnimByName(ANIMATION_NAME_MOVE);
+    const int back = vo->GetAnimByName(ANIMATION_NAME_MOVE_BACK);
+    if (moveanim < 0 || back < 0) return;
+    // Both halves of the foot table use the same stride.
     g_fcnt = vo->GetAnimFramesCount(moveanim);
+    if (g_fcnt <= 0 || vo->GetAnimFramesCount(back) != g_fcnt ||
+        std::size_t(g_fcnt) > SIZE_MAX / (2 * sizeof(SPneumaticData))) return;
 
+    if (!vo->GetMatrixById(0, 2) || !vo->GetMatrixById(0, 3)) return;
     m_Pneumaic = (SPneumaticData *)HAlloc(sizeof(SPneumaticData) * g_fcnt * 2, g_MatrixHeap);
 
     {
@@ -1968,7 +1992,7 @@ void CMatrixRobot::BuildPneumaticData(CVectorObject *vo) {
         float maxl = 100;
         float maxr = 100;
 
-        moveanim = vo->GetAnimByName(ANIMATION_NAME_MOVE_BACK);
+        moveanim = back;
 
         for (int i = 0; i < g_fcnt; ++i) {
             int frame = vo->GetAnimFrameIndex(moveanim, i);

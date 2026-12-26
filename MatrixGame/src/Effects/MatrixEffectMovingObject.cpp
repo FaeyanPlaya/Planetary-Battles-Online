@@ -6,6 +6,7 @@
 #include "MatrixEffect.hpp"
 #include "../BattleSnapshotProjectiles.hpp"
 #include "../MatrixMap.hpp"
+#include "../ShaderRender.hpp"
 #include "../MatrixRenderPipeline.hpp"
 #include <math.h>
 #include <memory>
@@ -938,7 +939,7 @@ bool BuoySetupStages([[maybe_unused]] DWORD user_param, int) {
 
     // g_D3DD->SetRenderState(D3DRS_DESTBLEND,  D3DBLEND_ONE  );
 
-    ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+    ShaderRender::bind_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0));
 
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2));
@@ -976,5 +977,6 @@ void CMatrixEffectBuoy::Draw(void) const
     // ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ZWRITEENABLE,	TRUE));
 
     // g_D3DD->SetRenderState(D3DRS_DESTBLEND,  D3DBLEND_INVSRCALPHA  );
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
 }

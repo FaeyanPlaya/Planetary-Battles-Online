@@ -28,7 +28,7 @@ constexpr std::array keys{L"RandomGenerator", L"ResolutionWidth", L"ResolutionHe
                           L"ZeroXTrace",      L"MusicVolume",      L"Mods",             L"PersonalMods",
                           L"DrawDistance",    L"SavedDesigns",     L"Theme",            L"Language",
                           L"ShowFps",         L"ShowPilotNames",
-                          L"RenderStats", L"StaticBatch", L"Instancing", L"Occlusion", L"MaxFps", L"VSync", L"ShadowDistance", L"EffectDistance", L"TrimHidden", L"ModelDetail", L"SceneThreads"};
+                          L"RenderStats", L"StaticBatch", L"Instancing", L"Occlusion", L"MaxFps", L"VSync", L"ShadowDistance", L"EffectDistance", L"TrimHidden", L"ModelDetail", L"SceneThreads", L"TerrainFixes", L"SmoothNormals", L"SmoothLighting", L"SimpleWater"};
 
 std::optional<std::wstring> single(const Base::CBlockPar &options, const wchar_t *key) {
     if (options.ParCount(key) != 1) return std::nullopt;
@@ -160,6 +160,10 @@ std::wstring value_text(const Values &values, std::wstring_view key) {
     if (key == L"MaxFps") return values.max_fps ? std::to_wstring(values.max_fps) : L"Off";
     if (key == L"ShowFps") return on_off(values.show_fps);
     if (key == L"RenderStats") return on_off(values.render_stats);
+    if (key == L"TerrainFixes") return on_off(values.terrain_fixes);
+    if (key == L"SmoothNormals") return on_off(values.smooth_normals);
+    if (key == L"SmoothLighting") return on_off(values.smooth_lighting);
+    if (key == L"SimpleWater") return on_off(values.simple_water);
     if (key == L"SceneThreads") return on_off(values.scene_threads);
     if (key == L"StaticBatch") return on_off(values.static_batch);
     if (key == L"Instancing") return on_off(values.instancing);
@@ -374,6 +378,16 @@ Selection resolve(const Base::CBlockPar &options) {
     }, selection);
     read(options, L"ShowFps", values.show_fps, boolean, selection);
     read(options, L"RenderStats", values.render_stats, boolean, selection);
+    // Combined-only saves inherit both switches. Explicit values always win.
+    const bool combined = options.ParCount(L"TerrainFixes") != 0;
+    if (combined) {
+        read(options, L"TerrainFixes", values.terrain_fixes, boolean, selection);
+        values.smooth_normals = values.smooth_lighting = values.terrain_fixes;
+    }
+    read(options, L"SmoothNormals", values.smooth_normals, boolean, selection);
+    read(options, L"SmoothLighting", values.smooth_lighting, boolean, selection);
+    if (!combined) values.terrain_fixes = values.smooth_normals || values.smooth_lighting;
+    read(options, L"SimpleWater", values.simple_water, boolean, selection);
     read(options, L"SceneThreads", values.scene_threads, boolean, selection);
     read(options, L"StaticBatch", values.static_batch, boolean, selection);
     read(options, L"Instancing", values.instancing, boolean, selection);

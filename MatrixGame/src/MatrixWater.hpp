@@ -71,6 +71,12 @@ class CMatrixWater : public CMain {
     float r[WATER_SIZE * WATER_SIZE];
     int f[WATER_SIZE * WATER_SIZE];
 
+    SMatrixMapWaterVertex m_tile[(WATER_SIZE + 1) * (WATER_SIZE + 1)];
+    bool m_blockDirty = true;
+    IDirect3DTexture9 *m_shore = nullptr;
+    bool m_simple = false;
+    bool m_maskFailed = false;
+    bool BuildShoreMask();
     int m_angle;
     int m_next_time;
 
@@ -95,6 +101,10 @@ public:
 
     void BeforeDraw(void);
     void Draw(const D3DXMATRIX &m);
+    void SetSimple(bool enabled);
+    void InvalidateShoreMask();
+    IDirect3DTexture9 *PlaneMask() const { return m_simple ? m_shore : nullptr; }
+    void DrawPlane(const D3DXMATRIX &m);
     // A block's corner in m (the tile's scale); its streams set by BlockStreams, the tiles' again by TileStreams.
     void DrawBlock(const D3DXMATRIX &m);
     void BlockStreams();

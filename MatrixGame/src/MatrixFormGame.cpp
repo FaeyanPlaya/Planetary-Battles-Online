@@ -406,12 +406,13 @@ void CFormMatrixGame::Draw(void) {
         }
     }
     RenderStats::active = stats;
-    const auto render_start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto render_start = std::chrono::steady_clock::now();
     RenderStats::simulation = RenderStats::frame.simulation;
     RenderStats::frame = {};
     ShaderRender::timing_frame_begin();
     ShaderRender::time_begin(ShaderRender::Part::Preparation);
     g_MatrixMap->BeforeDraw();
+    const auto prepared = std::chrono::steady_clock::now();
     ShaderRender::time_end(ShaderRender::Part::Preparation);
     ShaderRender::begin_frame();  // a shader pack's: the 3D into its texture (the clear below clears that)
 
@@ -442,9 +443,6 @@ void CFormMatrixGame::Draw(void) {
                                     D3DCOLOR_XRGB(255, 0, 255), 0.0f, 0));
     }
 
-    // The panel renders its text into a texture, which requires its own Direct3D scene.
-    if (!InterfaceHide::hidden())
-        g_MatrixMap->m_Console.UpdateFormationTemplates();
     ASSERT_DX(g_D3DD->BeginScene());
 #ifdef _DEBUG
     if (!FLAG(g_Flags, GFLAG_EXTRAFREERES)) {
@@ -459,6 +457,7 @@ void CFormMatrixGame::Draw(void) {
     if (m_Placing && !InterfaceHide::hidden()) DrawPlacement();
     ASSERT_DX(g_D3DD->EndScene());
     ShaderRender::timing_frame_end();
+    const auto rendered = std::chrono::steady_clock::now();
     if (stats) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-render_start).count();
         RenderStats::cpu = RenderStats::cpu > 0 ? .9 * RenderStats::cpu + .1 * ms : ms;
@@ -470,9 +469,18 @@ void CFormMatrixGame::Draw(void) {
     }
     if (const auto shot = SimLab::shot_due(g_MatrixMap->GetTime())) make_screenshot(*shot);
     if (const auto random = SimLab::shader_shuffle_due(g_MatrixMap->GetTime())) shuffle_shaders(*random);
+    const auto before_pace = std::chrono::steady_clock::now();
     pace_frame(StandaloneSettings::current().max_fps);
+    const auto before_present = std::chrono::steady_clock::now();
     const HRESULT presented = g_D3DD->Present(NULL, NULL, NULL, NULL);
     Rendering::CheckPresentResult(presented);
+    const auto end_draw = std::chrono::steady_clock::now();
+    if (end_draw - render_start >= std::chrono::milliseconds(150)) {
+        const auto ms = [](auto d) { return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+        lgr.warning("Slow draw tick={} prepare_ms={} render_ms={} capture_ms={} pace_ms={} present_ms={}")(
+            ms(end_draw.time_since_epoch()), ms(prepared - render_start), ms(rendered - prepared),
+            ms(before_pace - rendered), ms(before_present - before_pace), ms(end_draw - before_present));
+    }
 #ifdef BUILD_EXE
     if (BattleLoading::presented(presented)) lgr.notice("Battle loading: first frame presented");
 #endif
@@ -749,7 +757,13 @@ Commands::Command CFormMatrixGame::PlacementOrder() {
         end.x = m_GroundX + m_FrontX * length;
         end.y = m_GroundY + m_FrontY * length;
     }
-    return Formations::Drag(*g_MatrixMap->GetPlayerSide(), m_GroundX, m_GroundY, end.x, end.y, m_Append);
+    auto order = Formations::Drag(*g_MatrixMap->GetPlayerSide(), m_GroundX, m_GroundY, end.x, end.y, m_Append);
+    const bool alt = Input::isVKeyPressed(VK_MENU) || Input::isVKeyPressed(VK_LMENU) || Input::isVKeyPressed(VK_RMENU);
+    if (!m_ShiftAtPress && Input::isShiftPressed())
+        order.params[0] = Formations::ByChassis;
+    else if (alt)
+        order.params[0] = Formations::ByRole;
+    return order;
 }
 
 void CFormMatrixGame::DrawPlacement() {
@@ -775,7 +789,12 @@ void CFormMatrixGame::DrawPlacement() {
     };
     constexpr float pitch = GLOBAL_SCALE_MOVE * (ROBOT_MOVECELLS_PER_SIZE + 1);
     const float half = pitch * order.params[2] * .5f;
-    const float depth = pitch * .5f * std::ceil(float(robots.size()) / order.params[2]);
+    float depth = pitch * .5f * std::ceil(float(robots.size()) / order.params[2]);
+    for (const auto &place : places) {
+        const float x = (place.x + ROBOT_MOVECELLS_PER_SIZE / 2) * GLOBAL_SCALE_MOVE - order.x;
+        const float y = (place.y + ROBOT_MOVECELLS_PER_SIZE / 2) * GLOBAL_SCALE_MOVE - order.y;
+        depth = std::max(depth, std::abs(x * dy - y * dx) + pitch * .5f);
+    }
     for (int sign : {-1, 1}) {
         mark(-half, sign * depth); mark(half, sign * depth);
         mark(sign * half, -depth); mark(sign * half, depth);
@@ -824,10 +843,6 @@ void CFormMatrixGame::MouseKey(ButtonStatus status, int key, int x, int y) {
         Input::onKeyUp(key);
     }
 
-    if (status == B_DOWN && key == VK_LBUTTON && g_MatrixMap->m_Console.FormationClick(x, y)) {
-        m_Placing = false;
-        return;
-    }
     if (m_Placing && status == B_UP && key == VK_RBUTTON) {
         m_Placing = false;
         auto *side = g_MatrixMap->GetPlayerSide();
@@ -1046,7 +1061,8 @@ void CFormMatrixGame::MouseKey(ButtonStatus status, int key, int x, int y) {
                 m_StartY = y;
                 m_GroundX = g_MatrixMap->m_TraceStopPos.x;
                 m_GroundY = g_MatrixMap->m_TraceStopPos.y;
-                m_Append = Mods::switches().order_queue && Input::isShiftPressed();
+                m_ShiftAtPress = Input::isShiftPressed();
+                m_Append = Mods::switches().order_queue && m_ShiftAtPress;
                 m_Placing = true;
                 return;
             }
@@ -1276,16 +1292,6 @@ void CFormMatrixGame::Keyboard(bool down, uint8_t vk)
         }
         if (g_MatrixMap->IsSpectating())
             return;  // watching without control: no unit or building keys
-
-        if (Mods::switches().formations && vk == KeyBindings::mod_key("formations.Templates") &&
-            !ps->IsArcadeMode() && !FLAG(g_MatrixMap->m_Flags, MMFLAG_DIALOG_MODE)) {
-            g_IFaceList->ResetOrderingMode();
-            m_Placing = false;
-            g_MatrixMap->m_Console.OpenFormationTemplates();
-            if (SimLab::active())
-                SimLab::note("formation templates opened");
-            return;
-        }
 
         if (ps->IsRobotMode()) {
             CMatrixRobotAI *robot = ps->GetArcadedObject()->AsRobot();

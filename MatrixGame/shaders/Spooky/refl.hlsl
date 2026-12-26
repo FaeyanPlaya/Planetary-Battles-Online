@@ -186,26 +186,8 @@ float4 PlanarWater(float3 p, float3 r, float water) {
 }
 #endif
 
-float4 WaterRefl(float2 uv) {
+float4 WaterScene(float3 p, float3 r, float water, float strength) {
     if (REFLECT <= 0) return 0;
-    uv = ScenePixel(uv);
-    float3 dir = normalize(WorldPos(uv, 1) - CameraPos.xyz);
-    float d = SceneDepth(uv);
-    float water = WaterAt(dir);
-    // The water there: the depth holds the bottom under it, or its own surface with the waves (2.6 up and down: the
-    // far view and a world pass draw it into the depth); anything higher stands above the water.
-    if (water > 1e8) return 0;
-    float3 p = CameraPos.xyz + dir * water;
-    // Only where the game's water shows (not a road or a base's floor over land under it), as strong as it is there
-    // (barely over a shallow flood, where it is nearly clear).
-    float wet = WaterSeen(uv);
-    if (d < 1) wet *= 1.0 - smoothstep(GroundZ + 2.6, GroundZ + 4.0, WorldPos(uv, d).z);
-    if (wet <= 0) return 0;
-    // The waves bend it a little.
-    float2 w = float2(sin(p.x * 0.09 + Time.y * 1.3), sin(p.y * 0.11 + Time.y * 1.1)) * 0.02;
-    float3 r = reflect(dir, normalize(float3(w, 1)));
-    float fresnel = lerp(0.35, 1.0, pow(1.0 - abs(dir.z), 3.0));
-    float strength = fresnel * wet * REFLECT * (1.0 - smoothstep(FogRange.z * 0.45, FogRange.z * 0.93, water));
     // Along the reflected ray in steps that grow (near: fine, far: the whole island in reach) until it goes behind
     // what the screen shows; then halved 6 times to where it does.
     // From over the waves' crests (2.6 over the water; the depth may hold the water's own surface with its waves, and
@@ -265,6 +247,42 @@ float4 WaterRefl(float2 uv) {
 #endif
 }
 
+float4 WaterRefl(float2 uv) {
+    if (REFLECT <= 0 && !SKYREFL) return 0;
+    uv = ScenePixel(uv);
+    float3 dir = normalize(WorldPos(uv, 1) - CameraPos.xyz);
+    float d = SceneDepth(uv);
+    float water = WaterAt(dir);
+    // The water there: the depth holds the bottom under it, or its own surface with the waves (2.6 up and down: the
+    // far view and a world pass draw it into the depth); anything higher stands above the water.
+    if (water > 1e8) return 0;
+    float3 p = CameraPos.xyz + dir * water;
+    // Only where the game's water shows (not a road or a base's floor over land under it), as strong as it is there
+    // (barely over a shallow flood, where it is nearly clear).
+    float wet = WaterSeen(uv);
+    if (d < 1) wet *= 1.0 - smoothstep(GroundZ + 2.6, GroundZ + 4.0, WorldPos(uv, d).z);
+    if (wet <= 0) return 0;
+    // Two wind directions share a periodic slope field. Filter short ripples out first at grazing angles.
+    float2 q = p.xy / 1450.0;
+    float lod = max(0.0, log2(water * ScreenSize.w * 0.18 / max(-dir.z, 0.01)));
+    float2 swell = tex2Dlod(WaveSlope, float4(q + Time.y * float2(0.006, -0.014), 0, lod)).rg - 0.5;
+    float2 uv2 = float2(dot(q, float2(2.4, 1.8)), dot(q, float2(-1.8, 2.4)));
+    float2 ripple = tex2Dlod(WaveSlope, float4(uv2 - Time.y * float2(0.012, 0.032), 0, lod + 1.58)).rg - 0.5;
+    float2 w = swell * 0.088 + float2(dot(ripple, float2(0.8, -0.6)), dot(ripple, float2(0.6, 0.8))) * 0.055;
+    float3 r = reflect(dir, normalize(float3(w * WAVESTRENGTH, 1)));
+    float fresnel = lerp(0.35, 1.0, pow(1.0 - abs(dir.z), 3.0));
+    float strength = fresnel * wet * (1.0 - smoothstep(FogRange.z * 0.45, FogRange.z * 0.93, water));
+    float4 scene = WaterScene(p, r, water, strength * REFLECT);
+#if SKYREFL
+    // Fill only the uncovered part of the reflected view. Preserve additive lightning.
+    float covered = saturate(scene.a / max(strength * REFLECT, 0.0001));
+    // Distant waves are subpixel. Keep the horizon stable and soften the ripples on clouds.
+    float3 skyRay = lerp(float3(dir.xy, -dir.z), r, 0.64 * smoothstep(0.035, 0.25, -dir.z));
+    float weight = strength * (1.0 - covered) * smoothstep(0.0, 0.055, -dir.z);
+    scene += float4(lerp(Haze(), SkyNight(ReflectionSky(skyRay)), saturate(skyRay.z * 5.0)), 1) * weight;
+#endif
+    return scene;
+}
 #if LABPBR
 #if REFLSYSTEM == Mirrored
 float4 MirrorFloor(float3 p) {

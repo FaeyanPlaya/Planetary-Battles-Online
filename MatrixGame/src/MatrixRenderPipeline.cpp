@@ -5,6 +5,7 @@
 
 #include "MatrixRenderPipeline.hpp"
 #include "MatrixMap.hpp"
+#include "ShaderRender.hpp"
 #include "MatrixObject.hpp"
 
 #define REND_TYPE0       0
@@ -1191,6 +1192,7 @@ static void TerBotClear_sux(void) {
 //###############################################################################################################
 
 static void TerSurfClearGloss(void) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA));
@@ -1200,7 +1202,7 @@ static void TerSurfClearGloss(void) {
 
 static void TerSurfTexGloss(CTextureManaged *tex, CTextureManaged *gloss, [[maybe_unused]] int pass) {
     ASSERT_DX(g_D3DD->SetTexture(0, gloss->Tex()));
-    ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+    ShaderRender::bind_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTexture(2, tex->Tex()));
 }
 
@@ -1285,6 +1287,7 @@ static void TerSurfGlossW([[maybe_unused]] int pass, bool wrapy) {
 // gloss macro 4
 
 static void TerSurfClearGlossM(void) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA));
@@ -1295,7 +1298,7 @@ static void TerSurfClearGlossM(void) {
 
 static void TerSurfTexGlossM(CTextureManaged *tex, CTextureManaged *gloss, [[maybe_unused]] int pass) {
     ASSERT_DX(g_D3DD->SetTexture(0, gloss->Tex()));
-    ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+    ShaderRender::bind_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTexture(2, tex->Tex()));
     ASSERT_DX(g_D3DD->SetTexture(3, g_MatrixMap->m_Macrotexture->Tex()));
 }
@@ -1396,6 +1399,7 @@ static void TerSurfGlossMW([[maybe_unused]] int pass, bool wrapy) {
 // gloss 2
 
 static void TerSurfClearGloss2(void) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA));
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
@@ -1407,7 +1411,7 @@ static void TerSurfTexGloss2(CTextureManaged *tex, CTextureManaged *gloss, int p
     }
     else {
         ASSERT_DX(g_D3DD->SetTexture(0, gloss->Tex()));
-        ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+        ShaderRender::bind_gloss_reflection();
     }
 }
 
@@ -1492,6 +1496,7 @@ static void TerSurfGloss2(int pass, bool wrapy) {
 // gloss macro 2
 
 static void TerSurfClearGloss2M(void) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA));
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE));
@@ -1503,7 +1508,7 @@ static void TerSurfTexGloss2M(CTextureManaged *tex, CTextureManaged *gloss, int 
     }
     else {
         ASSERT_DX(g_D3DD->SetTexture(0, gloss->Tex()));
-        ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+        ShaderRender::bind_gloss_reflection();
     }
 }
 

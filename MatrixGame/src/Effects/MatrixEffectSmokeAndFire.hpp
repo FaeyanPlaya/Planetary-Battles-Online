@@ -40,7 +40,7 @@ class CMatrixEffectSmoke : public CMatrixEffect {
     SSmokePuff *m_Puffs;
     int m_PuffCnt;
 
-    D3DXVECTOR3 m_Pos, m_Mins, m_Maxs;
+    D3DXVECTOR3 m_Pos;
 
     float m_TTL;
     float m_PuffTTL;
@@ -79,7 +79,7 @@ class CMatrixEffectFire : public CMatrixEffect {
     SFirePuff *m_Puffs;
     int m_PuffCnt;
 
-    D3DXVECTOR3 m_Pos, m_Mins, m_Maxs;
+    D3DXVECTOR3 m_Pos;
 
     float m_TTL;
     float m_PuffTTL;

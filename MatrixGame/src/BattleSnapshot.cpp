@@ -28,7 +28,7 @@ namespace BattleSnapshot {
 namespace {
 
 constexpr std::string_view magic = "PBOS";
-constexpr std::uint32_t version = 2;
+constexpr std::uint32_t version = 3;
 constexpr std::uint32_t max_identity_field = 128;
 constexpr auto last_section = static_cast<std::uint32_t>(SectionKind::formations);
 constexpr auto int_max = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
@@ -128,8 +128,10 @@ bool valid_boundary(Boundary boundary) {
 }
 
 bool valid_state(const Snapshot &snapshot) {
-    return valid_boundary(snapshot.boundary) && snapshot.rng.value > 0 &&
-           snapshot.rng.value < random::park_miller_modulus && snapshot.next_sim_id <= int_max;
+    const auto &rng = snapshot.rng;
+    return valid_boundary(snapshot.boundary) && snapshot.next_sim_id <= int_max &&
+           (rng.mode == random::Mode::LegacyCRT ||
+            (rng.mode == random::Mode::ParkMiller && rng.value > 0 && rng.value < random::park_miller_modulus));
 }
 
 // Keep the fixed fields in the same order in both directions. The variable
@@ -1880,6 +1882,7 @@ std::optional<std::string> encode(const Snapshot &snapshot) {
     for (const auto value : {boundary.turn, boundary.time_ms, boundary.turn_ms, boundary.step_ms, snapshot.rng.value})
         write_int(out, value, 4);
     write_int(out, snapshot.rng.draws, 8);
+    write_int(out, static_cast<std::uint32_t>(snapshot.rng.mode), 4);
     write_int(out, snapshot.next_sim_id, 4);
     write_int(out, snapshot.sections.size(), 4);
 
@@ -1907,7 +1910,7 @@ std::optional<Snapshot> decode(std::string_view bytes, const Identity &expected)
     for (const auto *field : {&expected.battle, &expected.build, &expected.data, &expected.map}) {
         if (field->empty() || *field != in.sized(max_identity_field)) return std::nullopt;
     }
-    Snapshot snapshot{expected, {in.u32(), in.u32(), in.u32(), in.u32()}, {in.u32(), in.integer(8)}, in.u32(), {}};
+    Snapshot snapshot{expected, {in.u32(), in.u32(), in.u32(), in.u32()}, {in.u32(), in.integer(8), static_cast<random::Mode>(in.u32())}, in.u32(), {}};
     const auto count = in.u32();
     if (!valid_state(snapshot) || count == 0 || count > last_section) return std::nullopt;
 

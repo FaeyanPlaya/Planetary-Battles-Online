@@ -21,7 +21,7 @@ private:
     float m_LastWorldX, m_LastWorldY;
     int m_Action;
     bool m_ScreenshotPending = false;
-    bool m_Placing = false, m_Append = false;
+    bool m_Placing = false, m_Append = false, m_ShiftAtPress = false;
     int m_StartX = 0, m_StartY = 0;
     float m_GroundX = 0, m_GroundY = 0;
     bool m_Landscape = false, m_Dragged = false, m_FacingLocked = false;

@@ -306,6 +306,7 @@ void CMatrixMapObject::ApplyAnimState(int anims) {
             if (m_BreakHitPoint == 0) {
                 m_BreakHitPoint = 2000000000;
             }
+            m_BreakHitPointMax = m_BreakHitPoint;
             break;
         }
     }
@@ -1314,7 +1315,7 @@ static int SpawnSide() {
 
 static bool FindSpawnEnemy(const D3DXVECTOR3&, CMatrixMapStatic *ms, uintptr_t user) {
     auto &search = *reinterpret_cast<SpawnSearch *>(user);
-    if (!ms->IsLiveRobot() || ms->GetSide() == search.side || !g_MatrixMap->IsHumanSide(ms->GetSide()))
+    if (!ms->IsLiveRobot() || ms->GetSide() <= 0 || ms->GetSide() == search.side)
         return true;
     search.target = ms->AsRobot();
     return false;

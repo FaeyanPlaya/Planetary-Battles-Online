@@ -7,6 +7,7 @@
 
 #include "MatrixEffect.hpp"
 #include "../MatrixMap.hpp"
+#include "../TickProgress.hpp"
 #include <math.h>
 
 #include "MatrixEffectSmokeAndFire.hpp"
@@ -35,8 +36,6 @@ CMatrixEffectSmoke::CMatrixEffectSmoke(const D3DXVECTOR3 &pos, float ttl, float 
     m_NextSpawnTime = 0;
 
     m_Pos = pos;
-    m_Mins = pos;
-    m_Maxs = pos;
 
     m_Puffs = (SSmokePuff *)HAlloc(sizeof(SSmokePuff) * MAX_PUFF_COUNT, m_Heap);
 }
@@ -58,16 +57,23 @@ void CMatrixEffectSmoke::Release(void) {
     HDelete(CMatrixEffectSmoke, this, m_Heap);
 }
 
+// Render bounds are consumed only here. Several simulation ticks can precede a draw.
+template<class Puff>
+static bool puffsVisible(const Puff *puffs, int count) {
+    if (!count) return false;
+    D3DXVECTOR3 mins = puffs[0].m_Puff.m_Pos, maxs = mins;
+    for (int i = 0; i < count; ++i)
+        AddSphereToBox(mins, maxs, puffs[i].m_Puff.m_Pos, puffs[i].m_Puff.GetScale());
+    return g_MatrixMap->m_Camera.IsInFrustum(mins, maxs);
+}
+
 void CMatrixEffectSmoke::BeforeDraw(void) {}
 
 void CMatrixEffectSmoke::Draw(void) const
 {
     DTRACE();
 
-    if (!(g_MatrixMap->m_Camera.IsInFrustum(m_Mins, m_Maxs)))
-        return;
-
-    // CHelper::Create(1,0)->BoundBox(m_Mins, m_Maxs);
+    if (!puffsVisible(m_Puffs, m_PuffCnt)) return;
 
     int i;
 
@@ -91,9 +97,11 @@ void CMatrixEffectSmoke::Takt(float step) {
 
     m_Time += step;
     m_TTL -= step;
-    while ((m_Time > m_NextSpawnTime) && m_TTL > 0) {
-        SpawnPuff();
-        m_NextSpawnTime += m_Spawn;
+    if (m_TTL > 0) {
+        TickProgress::advance(m_NextSpawnTime, m_Time, false, [&] {
+            SpawnPuff();
+            return m_Spawn;
+        });
     }
 
     if ((m_PuffCnt == 0) && (m_TTL < 0)) {
@@ -116,24 +124,12 @@ void CMatrixEffectSmoke::Takt(float step) {
             continue;
         }
 
-        ++i;
-    }
-
-    i = 0;
-    while (i < m_PuffCnt) {
         float life = m_Puffs[i].m_PuffTTL / m_PuffTTL;
 
         m_Puffs[i].m_Puff.m_Pos.z += dtime * m_Speed * (5 + (m_Puffs[i].m_Puff.m_Pos.z - m_Puffs[i].m_PuffOrig.z));
         // if (m_Puff[i].m_Pos.z > m_MaxZ) m_MaxZ = m_Puff[i].m_Pos.z;
         m_Puffs[i].m_Puff.SetScale(LERPFLOAT(life, PUFF_SCALE2, PUFF_SCALE1));
-        if (i == 0) m_Mins = m_Maxs = m_Puffs[i].m_Puff.m_Pos;
-        AddSphereToBox(m_Mins, m_Maxs, m_Puffs[i].m_Puff.m_Pos, m_Puffs[i].m_Puff.GetScale());
         ++i;
-    }
-
-    if (m_PuffCnt == 0) {
-        m_Mins = m_Pos;
-        m_Maxs = m_Pos;
     }
 }
 
@@ -184,8 +180,6 @@ CMatrixEffectFire::CMatrixEffectFire(const D3DXVECTOR3 &pos, float ttl, float pu
     m_NextSpawnTime = 0;
 
     m_Pos = pos;
-    m_Mins = pos;
-    m_Maxs = pos;
 
     m_Puffs = (SFirePuff *)HAlloc(sizeof(SFirePuff) * MAX_PUFF_COUNT, m_Heap);
 }
@@ -212,10 +206,7 @@ void CMatrixEffectFire::BeforeDraw(void) {}
 void CMatrixEffectFire::Draw(void) const {
     DTRACE();
 
-    if (!(g_MatrixMap->m_Camera.IsInFrustum(m_Mins, m_Maxs)))
-        return;
-
-    // CHelper::Create(1,0)->BoundBox(m_Mins, m_Maxs);
+    if (!puffsVisible(m_Puffs, m_PuffCnt)) return;
 
     int i;
 
@@ -269,9 +260,11 @@ void CMatrixEffectFire::Takt(float step) {
 
     m_Time += step;
     m_TTL -= step;
-    while ((m_Time > m_NextSpawnTime) && m_TTL > 0) {
-        SpawnPuff();
-        m_NextSpawnTime += m_Spawn;
+    if (m_TTL > 0) {
+        TickProgress::advance(m_NextSpawnTime, m_Time, false, [&] {
+            SpawnPuff();
+            return m_Spawn;
+        });
     }
 
     if ((m_PuffCnt == 0) && (m_TTL < 0)) {
@@ -329,14 +322,7 @@ void CMatrixEffectFire::Takt(float step) {
         m_Puffs[i].m_Puff.m_Pos.x += m_Puffs[i].m_PuffDir.x;
         m_Puffs[i].m_Puff.m_Pos.y += m_Puffs[i].m_PuffDir.y;
 
-        if (i == 0) m_Mins = m_Maxs = m_Puffs[i].m_Puff.m_Pos;
-        AddSphereToBox(m_Mins, m_Maxs, m_Puffs[i].m_Puff.m_Pos, m_Puffs[i].m_Puff.GetScale());
         ++i;
-    }
-
-    if (m_PuffCnt == 0) {
-        m_Mins = m_Pos;
-        m_Maxs = m_Pos;
     }
 }
 

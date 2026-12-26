@@ -1,4 +1,4 @@
-#include "random.hpp"
+#include "random_snapshot.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +17,9 @@ namespace {
 std::minstd_rand0 generator;
 random::Mode active_mode = random::Mode::ParkMiller;
 std::uint64_t raw_draw_count = 0;
+// Mirror Windows CRT without changing rand()/srand() interoperation.
+std::uint32_t crt_state = 1;
+bool crt_tracked = false;
 
 // Cosmetic stream: never shared between peers; seeding a battle restarts it from that seed too, so
 // a battle repeated on one PC also looks the same (camera, effects), while peers that show other
@@ -53,6 +56,8 @@ void seed(unsigned int val, Mode selected_mode)
     simulation_thread = std::this_thread::get_id();
     if (active_mode == Mode::LegacyCRT) {
         std::srand(val);
+        crt_state = val;
+        crt_tracked = true;
     } else {
         generator.seed(val);
     }
@@ -89,6 +94,27 @@ bool restore_park_miller(ParkMillerState state)
         state.value == 0 || state.value >= park_miller_modulus)
         return false;
     generator.seed(state.value);
+    raw_draw_count = state.draws;
+    return true;
+}
+
+std::optional<SimulationState> capture_simulation()
+{
+    if (active_mode == Mode::LegacyCRT && crt_tracked && !cosmetic() &&
+        simulation_thread == std::this_thread::get_id())
+        return SimulationState{crt_state, raw_draw_count, active_mode};
+    if (auto pm = capture_park_miller()) return SimulationState{pm->value, pm->draws};
+    return std::nullopt;
+}
+
+bool restore_simulation(SimulationState state)
+{
+    if (state.mode != active_mode || cosmetic() || simulation_thread != std::this_thread::get_id())
+        return false;
+    if (state.mode == Mode::ParkMiller) return restore_park_miller({state.value, state.draws});
+    std::srand(state.value);
+    crt_state = state.value;
+    crt_tracked = true;
     raw_draw_count = state.draws;
     return true;
 }
@@ -150,7 +176,11 @@ int Rnd()
     }
     ++raw_draw_count;
     if (draw_observer) draw_observer(raw_draw_count);
-    return active_mode == Mode::LegacyCRT ? std::rand() : static_cast<int>(generator() - 1);
+    if (active_mode != Mode::LegacyCRT) return static_cast<int>(generator() - 1);
+    const int value = std::rand();
+    crt_state = crt_state * 214013u + 2531011u;
+    if (value != int((crt_state >> 16) & 0x7fffu)) crt_tracked = false;
+    return value;
 }
 
 double RndFloat()

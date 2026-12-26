@@ -1307,6 +1307,26 @@ void CMatrixMapLogic::SetWeightFromTo(int size, int x1, int y1, int x2, int y2) 
     }
 }
 
+// m_Stop and the reservation weights already include the chassis footprint.
+// Use the same supercover for direct paths and smoothing to avoid cutting corners.
+static bool ClearLocalSegment(CMatrixMapLogic &map, int nsh, int size, int x, int y,
+                              int end_x, int end_y, int max_weight) {
+    const auto clear = [&](int cx, int cy) {
+        return map.IsAbsenceWall(nsh, size, cx, cy) && map.MoveGet(cx, cy)->m_Weight <= max_weight;
+    };
+    const int nx = std::abs(end_x - x), ny = std::abs(end_y - y);
+    const int sx = end_x > x ? 1 : -1, sy = end_y > y ? 1 : -1;
+    int error = ny - nx;
+    while (x != end_x || y != end_y) {
+        if (!error && (!clear(x + sx, y) || !clear(x, y + sy))) return false;
+        const int step = error;
+        if (step <= 0) { x += sx; error += 2 * ny; }
+        if (step >= 0) { y += sy; error -= 2 * nx; }
+        if (!clear(x, y)) return false;
+    }
+    return true;
+}
+
 int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Начальная точка
                                    int *zonepath, int zonepathcnt,  // Список зон через которые нужной найти путь
                                    int dx, int dy,   // Точка назначения
@@ -1316,7 +1336,7 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
                                    CPoint **other_path_list,  // Список указателей на другие пути
                                    int *other_path_cnt,  // Список кол-во элементов в других путях
                                    CPoint *other_des,  // Список конечных точек в других путях
-                                   [[maybe_unused]] bool test) {
+                                   [[maybe_unused]] bool test, bool allow_direct) {
     SimProfile::Scope profile(SimProfile::LocalPath);
     SMatrixMapMove *smm2, *smm;
     int i, u, x, y, sme, cnt, next, level, findok, findbest;
@@ -1360,38 +1380,34 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
         }
     }
 
-    for (i = 0; i < other_cnt; i++) {
-        // Робот идет по маршруту 10%-60%
-        /*        CPoint * pl=other_path_list[i];
-                for(u=1;u<other_path_cnt[i];u++,pl++) {
-                    SetWeightFromTo(other_size[i],pl->x,pl->y,(pl+1)->x,(pl+1)->y);
-                }*/
-        // Куда робот становится 200%
-        int sx = std::max(0, other_des[i].x - (other_size[i] - 1));
-        int sy = std::max(0, other_des[i].y - (other_size[i] - 1));
-        int ex = std::min(m_SizeMove.x, other_des[i].x + other_size[i]);
-        int ey = std::min(m_SizeMove.y, other_des[i].y + other_size[i]);
-        constexpr int weight = 200;
-        smm = MoveGet(sx, sy);
-        for (y = sy; y < ey; y++, smm += m_SizeMove.x - (ey - sy)) {
-            for (x = sx; x < ex; x++, smm++) {
-                if (smm->m_Weight < weight)
-                    smm->m_Weight = weight;
-            }
+    const bool local = Mods::switches().local_navigation;
+    const auto mark = [&](const CPoint &center, int radius, int weight) {
+        const int left = std::max(local ? int(re.left) : 0, center.x - radius);
+        const int top = std::max(local ? int(re.top) : 0, center.y - radius);
+        const int right = std::min(local ? int(re.right) : m_SizeMove.x, center.x + radius + 1);
+        const int bottom = std::min(local ? int(re.bottom) : m_SizeMove.y, center.y + radius + 1);
+        if (left >= right || top >= bottom) return;
+        for (int row = top; row < bottom; ++row) {
+            auto *cell = MoveGet(left, row);
+            for (int col = left; col < right; ++col, ++cell)
+                cell->m_Weight = std::max(cell->m_Weight, weight);
         }
-        // Где робот стоит 30%
-        if (other_path_cnt[i] > 0) {
-            int sx = std::max(0, other_path_list[i]->x - (other_size[i] - 1));
-            int sy = std::max(0, other_path_list[i]->y - (other_size[i] - 1));
-            int ex = std::min(m_SizeMove.x, other_path_list[i]->x + other_size[i]);
-            int ey = std::min(m_SizeMove.y, other_path_list[i]->y + other_size[i]);
-            smm = MoveGet(sx, sy);
-            for (y = sy; y < ey; y++, smm += m_SizeMove.x - (ey - sy)) {
-                for (x = sx; x < ex; x++, smm++) {
-                    if (smm->m_Weight < 30)
-                        smm->m_Weight = 30;
-                }
-            }
+    };
+    for (i = 0; i < other_cnt; ++i) {
+        const bool moving = other_path_cnt[i] > 0;
+        // A moving robot's future parking spot is only a preference.
+        mark(other_des[i], other_size[i] - 1, local && moving ? 12 : 200);
+        if (moving) mark(*other_path_list[i], other_size[i] - 1, local ? 8 : 30);
+    }
+
+    // Only skip the flood on the final leg. Check both cells at exact corners.
+    if (local && allow_direct && zonepathcnt <= 7 && (dx != mx || dy != my) &&
+        dx >= re.left && dx < re.right && dy >= re.top && dy < re.bottom &&
+        mx < re.right && my < re.bottom && IsAbsenceWall(nsh, size, mx, my)) {
+        if (ClearLocalSegment(*this, nsh, size, mx, my, dx, dy, 5)) {
+            path[0] = CPoint(mx, my);
+            path[1] = CPoint(dx, dy);
+            return 2;
         }
     }
 
@@ -1527,6 +1543,8 @@ int CMatrixMapLogic::FindLocalPath(int nsh, int size, int mx, int my,  // Нач
             level++;
             if (findok) {
                 findok++;
+                // Remaining walks have at least 'level' steps at cost >= 5.
+                if (local && MoveGet(tpfind.x, tpfind.y)->m_Find <= 5 * level) break;
                 if (findok > 16)
                     break;
             }
@@ -2095,6 +2113,8 @@ int OptimizeMovePath_Delete(int cnt, CPoint *path, int from, int to) {
 }
 
 bool CMatrixMapLogic::CanOptimize(int nsh, int size, int x1, int y1, int x2, int y2) {
+    if (Mods::switches().local_navigation)
+        return ClearLocalSegment(*this, nsh, size, x1, y1, x2, y2, 39);
     DTRACE();
 
 
@@ -2263,6 +2283,7 @@ int CMatrixMapLogic::OptimizeMovePathSimple(int nsh, int size, int cnt, CPoint *
     while (from <= (cnt - 2)) {
         for (to = from + 2; to < cnt; to++) {
             if (!CanOptimize(nsh, size, path[from].x, path[from].y, path[to].x, path[to].y)) {
+                if (Mods::switches().local_navigation) break;
                 if ((POW2(path[to - 1].x - path[to].x) + POW2(path[to - 1].y - path[to].y)) >= POW2(4)) {
                     break;
                 }

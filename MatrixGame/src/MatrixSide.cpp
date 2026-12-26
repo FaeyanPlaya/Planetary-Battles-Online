@@ -625,8 +625,6 @@ void CMatrixSideUnit::LogicTakt(int ms) {
     }
     DCP();
     CalcMaxSpeed();
-    if (Mods::switches().formations && g_MatrixMap->IsHumanControlled(m_Id))
-        m_Formations.AdjustPace(*this);
     DCP();
 
     CMatrixMapStatic *object = CMatrixMapStatic::GetFirstLogic();
@@ -2955,6 +2953,9 @@ void CMatrixSideUnit::CalcMaxSpeed() {
     }
 
     for (i = 0; i < MAX_LOGIC_GROUP; i++) {
+        if (Mods::switches().formations && g_MatrixMap->IsHumanControlled(m_Id) && m_Formations.Active(i) &&
+            (m_PlayerGroup[i].Order() == mpo_MoveTo || m_PlayerGroup[i].Order() == mpo_Patrol))
+            continue;
         if (g_MatrixMap->IsHumanSide(m_Id) && m_PlayerGroup[i].m_RobotCnt <= 0)
             continue;
         else if (!g_MatrixMap->IsHumanSide(m_Id) && m_LogicGroup[i].RobotsCnt() <= 0)
@@ -6439,7 +6440,6 @@ void CMatrixSideUnit::AssignPlace(CMatrixRobotAI *robot, int region) {
 }
 
 void CMatrixSideUnit::AssignPlace(int group, int region) {
-    float f;
     CPoint tp, tp2;
     int i, u, t;
     CMatrixMapStatic *obj;
@@ -6478,31 +6478,30 @@ void CMatrixSideUnit::AssignPlace(int group, int region) {
     SortRobotList(rl, rlcnt);
 
     // Рассчитываем вектор на врага
-    D3DXVECTOR2 venemy;
     int cr = rl[0]->GetRegion();
-    int r = FindNearRegionWithUTR(cr, NULL, 0, 4 + 32 + 64);
-    if (r >= 0 && r != rl[0]->GetRegion()) {
+    const bool valid_region = cr >= 0 && cr < g_MatrixMap->m_RN.m_RegionCnt;
+    int r = valid_region ? FindNearRegionWithUTR(cr, NULL, 0, 4 + 32 + 64) : -1;
+    // A newly deployed team has no previous region (-1). Never use that sentinel
+    // as an array index when assigning positions.
+    const int team = m_LogicGroup[group].m_Team;
+    const int previous = team >= 0 && team < m_TeamCnt ? m_Team[team].m_RegionMassPrev : -1;
+    if (r >= 0 && r != cr) {
         tp = g_MatrixMap->m_RN.m_Region[r].m_Center;
         tp2 = g_MatrixMap->m_RN.m_Region[cr].m_Center;
     }
-    else if (m_LogicGroup[group].m_Team >= 0 && m_Team[m_LogicGroup[group].m_Team].m_RegionMassPrev != r) {
+    else if (valid_region && previous >= 0 && previous < g_MatrixMap->m_RN.m_RegionCnt && previous != cr) {
         tp = g_MatrixMap->m_RN.m_Region[cr].m_Center;
-        tp2 = g_MatrixMap->m_RN.m_Region[m_Team[m_LogicGroup[group].m_Team].m_RegionMassPrev].m_Center;
+        tp2 = g_MatrixMap->m_RN.m_Region[previous].m_Center;
     }
     else {
         tp = CPoint(0, 0);
         tp2 = CPoint(1, 1);
     }
-    venemy.x = float(tp.x - tp2.x);
-    venemy.y = float(tp.y - tp2.y);
-    f = 1.0f / sqrt(POW2(venemy.x) + POW2(venemy.y));
-    venemy.x *= f;
-    venemy.y *= f;
-
-    D3DXVECTOR2 vcenter;
-    tp = g_MatrixMap->m_RN.m_Region[region].m_Center;
-    vcenter.x = float(tp.x);
-    vcenter.y = float(tp.y);
+    // Only the order matters. Normalizing the direction and subtracting the
+    // region center in floats can break ties between equally advanced cells.
+    const std::int64_t dx = tp == tp2 ? -1 : std::int64_t(tp.x) - tp2.x;
+    const std::int64_t dy = tp == tp2 ? -1 : std::int64_t(tp.y) - tp2.y;
+    const auto projection = [dx, dy](const CPoint &p) { return dx * p.x + dy * p.y; };
 
     // Создаем список пустых мест
     int listcnt = 0;
@@ -6515,10 +6514,10 @@ void CMatrixSideUnit::AssignPlace(int group, int region) {
     }
     for (i = 0; i < listcnt - 1; i++) {  // Сортеруем по дальности
         place = g_MatrixMap->m_RN.m_Place + m_PlaceList[i];
-        float pr1 = venemy.x * (place->m_Pos.x - vcenter.x) + venemy.y * (place->m_Pos.y - vcenter.y);
+        auto pr1 = projection(place->m_Pos);
         for (u = i + 1; u < listcnt; u++) {
             place = g_MatrixMap->m_RN.m_Place + m_PlaceList[u];
-            float pr2 = venemy.x * (place->m_Pos.x - vcenter.x) + venemy.y * (place->m_Pos.y - vcenter.y);
+            const auto pr2 = projection(place->m_Pos);
             if (pr2 > pr1) {
                 int temp = m_PlaceList[u];
                 m_PlaceList[u] = m_PlaceList[i];
@@ -6551,10 +6550,10 @@ void CMatrixSideUnit::AssignPlace(int group, int region) {
 
             for (i = 0; i < listcnt - 1; i++) {  // Сортеруем по дальности
                 place = g_MatrixMap->m_RN.m_Place + m_PlaceList[i];
-                float pr1 = venemy.x * (place->m_Pos.x - vcenter.x) + venemy.y * (place->m_Pos.y - vcenter.y);
+                auto pr1 = projection(place->m_Pos);
                 for (u = i + 1; u < listcnt; u++) {
                     place = g_MatrixMap->m_RN.m_Place + m_PlaceList[u];
-                    float pr2 = venemy.x * (place->m_Pos.x - vcenter.x) + venemy.y * (place->m_Pos.y - vcenter.y);
+                    const auto pr2 = projection(place->m_Pos);
                     if (pr2 > pr1) {
                         int temp = m_PlaceList[u];
                         m_PlaceList[u] = m_PlaceList[i];
@@ -7342,6 +7341,12 @@ public:
         const auto p = GetWorldPos(target);
         goal = CPoint(Float2Int(p.x / GLOBAL_SCALE_MOVE) - 2, Float2Int(p.y / GLOBAL_SCALE_MOVE) - 2);
         if (capturer) entry = GetMapPos(capturer);
+        if (mode == Approach::Capture && target->IsBase()) {
+            // Reserve the actual lift approach even when the squad arrives from the side.
+            const auto &matrix = target->GetMatrix();
+            occupied.emplace_back(goal.x + Float2Int(matrix._21 * 100 / GLOBAL_SCALE_MOVE),
+                                  goal.y + Float2Int(matrix._22 * 100 / GLOBAL_SCALE_MOVE));
+        }
         for (auto *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic()) {
             if (obj == target || obj == capturer) continue;
             if (obj->IsLiveRobot()) {
@@ -8009,6 +8014,11 @@ void CMatrixSideUnit::TaktPL(int onlygroup) {
                     robot = (CMatrixRobotAI *)obj;
                     if (robot->HaveBomb()) {
                         t++;
+                        // Keep the order alive until the transport has actually dropped the robot.
+                        if (robot->m_CurrState == ROBOT_CARRYING || robot->m_CurrState == ROBOT_FALLING) {
+                            obj = obj->GetNextLogic();
+                            continue;
+                        }
                         if (robot->PLIsInPlace()) {
                             robot->BigBoom();
                             t--;

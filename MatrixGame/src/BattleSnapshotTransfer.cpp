@@ -122,7 +122,7 @@ RejoinResult RejoinReceiver::consume(std::string &line, Lockstep::Session &sessi
             return RejoinResult::invalid;
         const auto checked = map.CaptureBattleSnapshot(snapshot.identity, boundary);
         if (!checked || checked->next_sim_id != snapshot.next_sim_id || checked->rng.value != snapshot.rng.value ||
-            checked->rng.draws != snapshot.rng.draws ||
+            checked->rng.mode != snapshot.rng.mode || checked->rng.draws != snapshot.rng.draws ||
             !std::ranges::equal(checked->sections, snapshot.sections, [](const auto &a, const auto &b) {
                 return a.kind == b.kind && a.bytes == b.bytes;
             }))

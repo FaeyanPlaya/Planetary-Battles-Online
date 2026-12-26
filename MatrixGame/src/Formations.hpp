@@ -15,6 +15,7 @@ class CMatrixRobotAI;
 
 class Formations {
 public:
+    enum Rows { Mixed, ByRole, ByChassis };
     enum class Action { Remember, Reset, Apply, Line, Column, Wedge, Free, Hold };
 
     void Execute(CMatrixSideUnit &side, const Commands::Command &command);
@@ -25,7 +26,8 @@ public:
     static Commands::Command Drag(CMatrixSideUnit &side, float x, float y, float end_x, float end_y, bool append);
     bool BeginMove(CMatrixSideUnit &side, int group, const CPoint &goal, const Commands::Command *order);
     void Update(CMatrixSideUnit &side);
-    void AdjustPace(CMatrixSideUnit &side) const;
+    void FaceFront(const CMatrixSideUnit &side, CMatrixRobotAI &robot) const;
+    bool Active(int group) const { return m_Marches.contains(group); }
     bool IsAtFinalLeg(int group) const;
 
     bool Empty() const { return m_Layouts.empty() && m_Marches.empty() && m_Free.empty(); }
@@ -53,15 +55,12 @@ private:
     std::vector<Layout> m_Layouts;
     std::map<int, March> m_Marches;
     std::set<int> m_Free;
-    bool FreeMarch(const std::vector<CMatrixRobotAI *> &robots) const;
-
-    static void MarchRanks(std::vector<Slot> &slots);
     static int Role(CMatrixRobotAI &robot);
     static std::vector<Slot> Capture(std::span<CMatrixRobotAI *const> robots);
     static int Pack(const Slot &slot);
     static std::optional<Slot> Unpack(int value);
     static std::vector<CMatrixRobotAI *> GroupRobots(CMatrixSideUnit &side, int group);
-    std::vector<Slot> Slots(std::vector<CMatrixRobotAI *> &robots, int width = 0) const;
+    std::vector<Slot> Slots(std::vector<CMatrixRobotAI *> &robots, int width = 0, int rows = Mixed) const;
     bool Assign(CMatrixSideUnit &side, int group, March &march, std::vector<CMatrixRobotAI *> &robots,
-                const std::vector<Slot> &slots, const CPoint &anchor, bool column, bool traveling, std::vector<CPoint> *preview = nullptr) const;
+                const std::vector<Slot> &slots, const CPoint &anchor, bool column, std::vector<CPoint> *preview = nullptr) const;
 };

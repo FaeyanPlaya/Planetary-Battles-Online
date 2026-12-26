@@ -504,13 +504,22 @@ static bool FindCaptureMe(
     return true;
 }
 
+static bool OnFactoryPad(CMatrixRobotAI &robot, const D3DXVECTOR2 &center) {
+    if (robot.m_CurrState != ROBOT_SUCCESSFULLY_BUILD) return false;
+    const float x = robot.m_PosX - center.x, y = robot.m_PosY - center.y;
+    if (std::abs(x) < capture_center_tolerance && std::abs(y) < capture_center_tolerance) return true;
+    if (!Mods::switches().formations || x*x + y*y >= CAPTURE_RADIUS * CAPTURE_RADIUS ||
+        robot.GetCaptureFactory() || !robot.PLIsInPlace()) return false;
+    const auto *side = g_MatrixMap->GetSideById(robot.GetSide());
+    return side && side->FormationState().Active(robot.GetGroupLogic());
+}
+
 static bool FindRobotForCaptureAny(const D3DXVECTOR2 &center, CMatrixMapStatic *ms, uintptr_t user) {
     DTRACE();
 
     SFindRobotForCaptureAny *data = (SFindRobotForCaptureAny *)user;
     auto *robot = ms->AsRobot();
-    if (data->centered && (std::abs(robot->m_PosX - center.x) >= capture_center_tolerance ||
-                           std::abs(robot->m_PosY - center.y) >= capture_center_tolerance))
+    if (data->centered && !OnFactoryPad(*robot, center))
         return true;
 
     auto tmp = center - *(D3DXVECTOR2 *)&ms->GetGeoCenter();
@@ -544,20 +553,37 @@ void CMatrixBuilding::LogicTakt(int cms) {
         if (m_CaptureMeNextTime < g_MatrixMap->GetTime() && m_Capturer == NULL && !(IsBase() && m_TurretsHave > 0)) {
             m_CaptureMeNextTime = g_MatrixMap->GetTime() + 1002;
 
-            CMatrixMapStatic *r = CMatrixMapStatic::GetFirstLogic();
-            for (; r; r = r->GetNextLogic()) {
-                if (r->IsRobot())
-                    r->AsRobot()->UnMarkCaptureInformed();
-            }
+            if (Commands::deferred()) {
+                // AddCaptureCandidate draws a random timeout. Animated bounds and spatial group
+                // insertion order can differ between viewers and after restoring a snapshot.
+                // Use chassis positions and the replicated logic list for the entire scan.
+                constexpr float reach = DISTANCE_CAPTURE_ME + COLLIDE_BOT_R;
+                for (auto *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic()) {
+                    if (!obj->IsRobot()) continue;
+                    auto *robot = obj->AsRobot();
+                    robot->UnMarkCaptureInformed();
+                    const float dx = robot->m_PosX - m_Pos.x, dy = robot->m_PosY - m_Pos.y;
+                    if (robot->GetSide() != m_Side && obj->IsLiveRobot() && robot->m_CurrState != ROBOT_CARRYING &&
+                        dx * dx + dy * dy < reach * reach)
+                        robot->AddCaptureCandidate(this);
+                    if (!robot->IsCaptureInformed()) robot->RemoveCaptureCandidate(this);
+                }
+            } else {
+                CMatrixMapStatic *r = CMatrixMapStatic::GetFirstLogic();
+                for (; r; r = r->GetNextLogic()) {
+                    if (r->IsRobot())
+                        r->AsRobot()->UnMarkCaptureInformed();
+                }
 
-            g_MatrixMap->FindObjects(m_Pos, DISTANCE_CAPTURE_ME, 1, TRACE_ROBOT, m_Capturer, FindCaptureMe,
-                                     (uintptr_t)this);
+                g_MatrixMap->FindObjects(m_Pos, DISTANCE_CAPTURE_ME, 1, TRACE_ROBOT, m_Capturer, FindCaptureMe,
+                                         (uintptr_t)this);
 
-            // should not be captured...
-            r = CMatrixMapStatic::GetFirstLogic();
-            for (; r; r = r->GetNextLogic()) {
-                if (r->IsRobot() && !r->AsRobot()->IsCaptureInformed()) {
-                    r->AsRobot()->RemoveCaptureCandidate(this);
+                // should not be captured...
+                r = CMatrixMapStatic::GetFirstLogic();
+                for (; r; r = r->GetNextLogic()) {
+                    if (r->IsRobot() && !r->AsRobot()->IsCaptureInformed()) {
+                        r->AsRobot()->RemoveCaptureCandidate(this);
+                    }
                 }
             }
         }
@@ -734,6 +760,7 @@ void CMatrixBuilding::LogicTakt(int cms) {
             m_GGraph = NULL;
 
             CMatrixMapObject *mo = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
+            if (IsBase() && g_MatrixMap->m_Water) g_MatrixMap->m_Water->InvalidateShoreMask();
             mo->InitAsBaseRuins(m_Pos, m_Angle, m_Kind, false);
             if (m_Kind != BUILDING_BASE) {
                 auto *overlay = g_MatrixMap->StaticAdd<CMatrixMapObject>(false);
@@ -1210,8 +1237,7 @@ void CMatrixBuilding::SetNeutral(void) {
 
 ECaptureStatus CMatrixBuilding::Capture(CMatrixRobotAI *by) {
     if (Mods::switches().factory_ring && !IsBase() &&
-        (!by || std::abs(by->m_PosX - m_Pos.x) >= capture_center_tolerance ||
-         std::abs(by->m_PosY - m_Pos.y) >= capture_center_tolerance))
+        (!by || !OnFactoryPad(*by, m_Pos)))
         return CAPTURE_TOOFAR;
 
     if (m_InCaptureTime <= 0) {

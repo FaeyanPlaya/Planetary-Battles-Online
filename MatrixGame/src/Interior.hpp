@@ -166,31 +166,55 @@ inline uint64_t hash(const void *data,size_t bytes,uint64_t h=146959810393466560
 
 // Store face numbers only, never pointers, raw vertex buffers or executable data.
 struct Cache {
-    static constexpr unsigned limit=32768, maxFaces=8192, version=0x50424f02;
+    static constexpr unsigned limit=32768, maxFaces=8192, legacy=0x50424f02, version=0x50424f03;
+    // Most pairs have no hidden faces. Keep their keys together on disk and in memory.
+    std::vector<uint64_t> emptyKeys;
+    size_t size() const { return pairs.size()+emptyKeys.size(); }
+    bool knownEmpty(uint64_t key) const {
+        return std::binary_search(emptyKeys.begin(),emptyKeys.end(),key);
+    }
     std::unordered_map<uint64_t,Mask> pairs;
     std::filesystem::path path;
     unsigned loaded=0, bytes=0;
     bool dirty=false;
     void open(const std::filesystem::path &file) {
         pairs.clear();
+        emptyKeys.clear();
         loaded=bytes=0;
         dirty=false;
         path=file;
         std::ifstream in(path,std::ios::binary);
         auto read=[&](auto &x){return bool(in.read(reinterpret_cast<char*>(&x),sizeof(x)));};
         unsigned tag=0;
-        if (!read(tag) || tag!=version) return;
-        while(pairs.size()<limit && bytes<8*1024*1024) {
+        if (!read(tag) || (tag!=version && tag!=legacy)) return;
+        if (tag==version) {
+            unsigned count;
+            uint64_t sum;
+            if (!read(count) || count>limit || !read(sum)) return;
+            std::vector<uint64_t> keys(count);
+            const size_t length=count*sizeof(uint64_t);
+            if (count && !in.read(reinterpret_cast<char*>(keys.data()),length)) return;
+            if (hash(keys.data(),length,version)!=sum || !std::is_sorted(keys.begin(),keys.end())) return;
+            emptyKeys.swap(keys);
+            bytes=20*count; // Keep the original logical cache budget.
+        }
+        while(size()<limit && bytes<8*1024*1024) {
             uint64_t key,sum;
             unsigned n;
             if (!read(key) || !read(n) || n>maxFaces || !read(sum)) break;
+            if (tag==version && !n) break;
             Mask m(n);
             if (n && !in.read(reinterpret_cast<char*>(m.data()),n*2)) break;
             if (hash(m.data(),n*2,key)!=sum || !std::is_sorted(m.begin(),m.end())) break;
-            pairs.emplace(key,std::move(m));
+            if (m.empty()) emptyKeys.push_back(key);
+            else pairs.emplace(key,std::move(m));
             bytes+=20+n*2;
         }
-        loaded=pairs.size();
+        if (tag==legacy && !emptyKeys.empty()) {
+            std::sort(emptyKeys.begin(),emptyKeys.end());
+            dirty=true; // Migrate on normal map teardown, outside the draw loop.
+        }
+        loaded=size();
     }
     void save() {
         if (!dirty || path.empty()) return;
@@ -203,7 +227,15 @@ struct Cache {
         if (!out) return;
         auto write=[&](auto x){out.write(reinterpret_cast<const char*>(&x),sizeof(x));};
         write(version);
+        auto keys=emptyKeys;
+        for (const auto &[key,m]:pairs) if (m.empty()) keys.push_back(key);
+        std::sort(keys.begin(),keys.end());
+        const size_t length=keys.size()*sizeof(uint64_t);
+        write(unsigned(keys.size()));
+        write(hash(keys.data(),length,version));
+        if (length) out.write(reinterpret_cast<const char*>(keys.data()),length);
         for (auto &[key,m]:pairs) {
+            if (m.empty()) continue;
             write(key); write(unsigned(m.size())); write(hash(m.data(),m.size()*2,key));
             if (!m.empty()) out.write(reinterpret_cast<const char*>(m.data()),m.size()*2);
         }

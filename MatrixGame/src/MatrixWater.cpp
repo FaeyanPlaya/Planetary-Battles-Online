@@ -5,11 +5,12 @@
 
 #include "MatrixWater.hpp"
 #include "MatrixMap.hpp"
+#include "MatrixObjectBuilding.hpp"
 #include <math.h>
 
 #include <random.hpp>
 
-#include <array>
+#include <algorithm>
 
 namespace {
 // The block's strips (as the tile's, BLOCK times as many vertices a side).
@@ -217,6 +218,8 @@ CMatrixWater::~CMatrixWater() {
 
 void CMatrixWater::Clear() {
     DTRACE();
+    InvalidateShoreMask();
+    m_simple = m_maskFailed = false;
     if (IS_VB(m_VB)) {
         DESTROY_VB(m_VB);
     }
@@ -302,6 +305,132 @@ void CMatrixWater::Init() {
     FillVB(0);
 }
 
+// Combine the original depth fades at their native resolution. The one-texel
+// rim clamps to opaque open sea, including beyond the edges of the map.
+bool CMatrixWater::BuildShoreMask() {
+    auto &map = *g_MatrixMap;
+    constexpr int n = WATER_ALPHA_SIZE;
+    const int width = map.m_GroupSize.x * n + 2, height = map.m_GroupSize.y * n + 2;
+    if (width <= 2 || height <= 2 || width > int(g_D3DDCaps.MaxTextureWidth) ||
+        height > int(g_D3DDCaps.MaxTextureHeight)) return false;
+    IDirect3DTexture9 *atlas = nullptr;
+    if (FAILED(g_D3DD->CreateTexture(width, height, 1, 0, D3DFMT_A8, D3DPOOL_MANAGED, &atlas, nullptr)))
+        return false;
+    D3DLOCKED_RECT dst;
+    if (FAILED(atlas->LockRect(0, &dst, nullptr, 0))) {
+        atlas->Release();
+        return false;
+    }
+    auto *pixels = static_cast<byte *>(dst.pBits);
+    for (int y = 0; y < height; ++y) std::fill_n(pixels + y * dst.Pitch, width, byte(255));
+    bool ok = true;
+    for (int y = 0; ok && y < map.m_GroupSize.y; ++y) {
+        for (int x = 0; x < map.m_GroupSize.x; ++x) {
+            auto *group = map.GetGroupByIndex(x, y);
+            if (!group) continue; // Missing groups are open sea.
+            if (!group->HasWater()) {
+                // The normal renderer skips dry tiles entirely. Keep their openings
+                // dry even after a base lift has been replaced by static ruins.
+                for (int j = 0; j < n; ++j)
+                    std::fill_n(pixels + (1 + y * n + j) * dst.Pitch + 1 + x * n, n, byte(0));
+                continue;
+            }
+            auto *mask = group->GetWaterAlpha()->Tex();
+            D3DSURFACE_DESC desc;
+            D3DLOCKED_RECT src;
+            if (!mask || FAILED(mask->GetLevelDesc(0, &desc)) || desc.Width != n || desc.Height != n ||
+                FAILED(mask->LockRect(0, &src, nullptr, D3DLOCK_READONLY))) {
+                ok = false;
+                break;
+            }
+            // BuildWater stores alpha in the last byte of each supported format.
+            const int stride = desc.Format == D3DFMT_A8 ? 1 : desc.Format == D3DFMT_A8R8G8B8 ? 4 : 2;
+            for (int j = 0; j < n; ++j) {
+                const auto *from = static_cast<const byte *>(src.pBits) + j * src.Pitch;
+                auto *to = pixels + (1 + y * n + j) * dst.Pitch + 1 + x * n;
+                for (int i = 0; i < n; ++i) to[i] = from[(i + 1) * stride - 1];
+            }
+            mask->UnlockRect(0);
+            // Mixed coastal tiles can also contain a base shaft. Its map cells
+            // have neither land nor water, independently of the building's lifetime.
+            for (int cy = 0; cy < MAP_GROUP_SIZE; ++cy) {
+                for (int cx = 0; cx < MAP_GROUP_SIZE; ++cx) {
+                    const auto *cell = map.UnitGetTest(x * MAP_GROUP_SIZE + cx, y * MAP_GROUP_SIZE + cy);
+                    if (!cell || cell->IsLand() || cell->IsWater() || cell->IsBridge()) continue;
+                    const int left = cx * n / MAP_GROUP_SIZE;
+                    const int right = ((cx + 1) * n + MAP_GROUP_SIZE - 1) / MAP_GROUP_SIZE;
+                    const int bottom = ((cy + 1) * n + MAP_GROUP_SIZE - 1) / MAP_GROUP_SIZE;
+                    for (int j = cy * n / MAP_GROUP_SIZE; j < bottom; ++j)
+                        std::fill_n(pixels + (1 + y * n + j) * dst.Pitch + 1 + x * n + left, right - left, byte(0));
+                }
+            }
+        }
+    }
+    // Also cover any overhang of the moving lift beyond the map opening.
+    constexpr float step = float(MAP_GROUP_SIZE * GLOBAL_SCALE) / n;
+    for (auto *obj = CMatrixMapStatic::GetFirstLogic(); ok && obj; obj = obj->GetNextLogic()) {
+        if (!obj->IsBuilding() || !obj->IsBase()) continue;
+        auto *base = obj->AsBuilding();
+        const float top = base->m_BuildZ - 3.f + 2.7f; // GetFloorZ at full extension
+        if (WATER_LEVEL >= top || WATER_LEVEL <= top + BASE_FLOOR_Z || !base->m_GGraph) continue;
+        auto *lift = base->m_GGraph->GetByIdNE(1);
+        if (!lift || !lift->m_Obj || !lift->m_Obj->VO()) continue;
+        D3DXVECTOR3 lo, hi;
+        lift->m_Obj->GetBound(lo, hi);
+        // Base rotations are quarter turns. Include a half texel for linear filtering.
+        const auto &m = base->GetMatrix();
+        D3DXVECTOR3 a, b;
+        D3DXVec3TransformCoord(&a, &lo, &m);
+        D3DXVec3TransformCoord(&b, &hi, &m);
+        const int x0 = std::max(1, 1 + int(floorf(std::min(a.x, b.x) / step)));
+        const int x1 = std::min(width - 1, 1 + int(ceilf(std::max(a.x, b.x) / step)));
+        const int y0 = std::max(1, 1 + int(floorf(std::min(a.y, b.y) / step)));
+        const int y1 = std::min(height - 1, 1 + int(ceilf(std::max(a.y, b.y) / step)));
+        if (x1 > x0)
+            for (int j = y0; j < y1; ++j) std::fill_n(pixels + j * dst.Pitch + x0, x1 - x0, byte(0));
+    }
+    if (FAILED(atlas->UnlockRect(0)) || !ok) {
+        atlas->Release();
+        return false;
+    }
+    m_shore = atlas;
+    return true;
+}
+
+void CMatrixWater::InvalidateShoreMask() {
+    if (m_shore) m_shore->Release();
+    m_shore = nullptr;
+}
+
+void CMatrixWater::SetSimple(bool enabled) {
+    if (enabled && !m_shore && !m_maskFailed) m_maskFailed = !BuildShoreMask();
+    const bool active = enabled && m_shore;
+    if (m_simple && !active) FillVB(0);
+    m_simple = active;
+}
+
+void CMatrixWater::DrawPlane(const D3DXMATRIX &m) {
+    const auto &map = *g_MatrixMap;
+    const auto &proj = map.m_Camera.GetProjMatrix();
+    // Cover the far corners even on ultrawide displays. Keep UVs anchored
+    // to the world grid, one original texture repeat per map group.
+    const float radius = MAX_VIEW_DISTANCE * (1.f + fabsf(1.f / proj._11) + fabsf(1.f / proj._22));
+    const float tile = float(MAP_GROUP_SIZE * GLOBAL_SCALE);
+    const float extent = ceilf(radius / tile) + std::max(map.m_GroupSize.x, map.m_GroupSize.y);
+    const float cx = 0.5f * map.m_GroupSize.x, cy = 0.5f * map.m_GroupSize.y;
+    const auto corner = [&](float x, float y) {
+        return SMatrixMapWaterVertex{{x * WATER_SIZE, y * WATER_SIZE, 0}, {0, 0, map.m_WaterNormalLen},
+            (1.f + x * WATER_ALPHA_SIZE) / (2 + map.m_GroupSize.x * WATER_ALPHA_SIZE),
+            (1.f + y * WATER_ALPHA_SIZE) / (2 + map.m_GroupSize.y * WATER_ALPHA_SIZE),
+            float(x * WATER_SIZE * WATER_TEXTURE_SCALE), float(y * WATER_SIZE * WATER_TEXTURE_SCALE)};
+    };
+    const SMatrixMapWaterVertex plane[] = {corner(cx - extent, cy + extent), corner(cx - extent, cy - extent),
+                                          corner(cx + extent, cy + extent), corner(cx + extent, cy - extent)};
+    ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD, &m));
+    if (g_WorldDrawHook) g_WorldDrawHook(true);
+    ASSERT_DX(g_D3DD->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, plane, sizeof(plane[0])));
+}
+
 void CMatrixWater::BeforeDraw(void) {
     if (SInshorewave::m_Tex)
         SInshorewave::m_Tex->Preload();
@@ -342,6 +471,24 @@ void CMatrixWater::DrawBlock(const D3DXMATRIX &m) {
 }
 
 void CMatrixWater::BlockStreams() {
+    // Expand only the latest wave sample, once across all passes that draw open sea.
+    if (m_blockDirty && IS_VB(m_BlockVB)) {
+        constexpr int n = WATER_SIZE * BLOCK;
+        SMatrixMapWaterVertex *block;
+        LOCK_VB_DYNAMIC(m_BlockVB, &block);
+        for (int j = 0; j <= n; ++j) {
+            for (int i = 0; i <= n; ++i) {
+                SMatrixMapWaterVertex v = m_tile[(j % WATER_SIZE) * (WATER_SIZE + 1) + (i % WATER_SIZE)];
+                v.v.x = float(i);
+                v.v.y = float(j);
+                v.tu = v.au = float(i) / float(WATER_SIZE);
+                v.tv = v.av = float(j) / float(WATER_SIZE);
+                block[j * (n + 1) + i] = v;
+            }
+        }
+        UNLOCK_VB(m_BlockVB);
+        m_blockDirty = false;
+    }
     ASSERT_DX(g_D3DD->SetStreamSource(0, GET_VB(m_BlockVB), 0, sizeof(SMatrixMapWaterVertex)));
     ASSERT_DX(g_D3DD->SetIndices(GET_IB(m_BlockIB)));
 }
@@ -365,7 +512,8 @@ void CMatrixWater::Takt(int)
     if (skip)
         return;
 
-    FillVB(k);
+    if (m_simple) m_angle += k;
+    else FillVB(k);
 }
 
 void CMatrixWater::FillVB(int k) {
@@ -383,8 +531,8 @@ void CMatrixWater::FillVB(int k) {
 
     int j;
 
-    SMatrixMapWaterVertex *vbuf;
-    LOCK_VB_DYNAMIC(m_VB, &vbuf);
+    // Neighbour reads for normals belong in CPU memory, outside the write-only buffer.
+    auto *vbuf = m_tile;
     // memcpy(pbuf,vbuf,pole*sizeof(SMatrixMapWaterVertex));
 
     float _1watersize = 1.0f / (WATER_SIZE);
@@ -461,27 +609,9 @@ void CMatrixWater::FillVB(int k) {
         }
     }
 
-    // The block: each vertex the tile's at the same place in its tile (a tile's last row and column are its
-    // first again), its place and its textures' places going on over the block (the texture repeats once a tile).
-    if (IS_VB(m_BlockVB)) {
-        constexpr int n = WATER_SIZE * BLOCK;
-        // (the tile's vertices read once: the buffer is the card's, slow to read)
-        std::array<SMatrixMapWaterVertex, (WATER_SIZE + 1) * (WATER_SIZE + 1)> tile;
-        std::copy(vbuf, vbuf + tile.size(), tile.begin());
-        SMatrixMapWaterVertex *block;
-        LOCK_VB_DYNAMIC(m_BlockVB, &block);
-        for (int j = 0; j <= n; ++j) {
-            for (int i = 0; i <= n; ++i) {
-                SMatrixMapWaterVertex v = tile[(j % WATER_SIZE) * (WATER_SIZE + 1) + (i % WATER_SIZE)];
-                v.v.x = float(i);
-                v.v.y = float(j);
-                v.tu = v.au = float(i) / float(WATER_SIZE);
-                v.tv = v.av = float(j) / float(WATER_SIZE);
-                block[j * (n + 1) + i] = v;
-            }
-        }
-        UNLOCK_VB(m_BlockVB);
-    }
-
+    SMatrixMapWaterVertex *dest;
+    LOCK_VB_DYNAMIC(m_VB, &dest);
+    std::copy_n(m_tile, pole, dest);
+    m_blockDirty = true;
     UNLOCK_VB(m_VB);
 }

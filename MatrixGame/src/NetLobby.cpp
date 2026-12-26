@@ -103,6 +103,8 @@ bool Host::poll() {
                 m_State.people.back().personal = hello->personal;
                 m_Clients.push_back(std::move(m_Pending[i].link));
                 m_Pings.push_back({});
+                m_Verified.push_back(false);
+                if (!m_Preview.empty()) m_Clients.back()->send_line(m_Preview);
                 m_Sending.push_back(std::nullopt);
                 m_Events.push_back(std::format("person {} joined", people()));
                 measure_again();
@@ -141,6 +143,9 @@ bool Host::poll() {
             }
             else if (line.starts_with("pong ")) {
                 if (pong(i, std::string_view(line).substr(5), std::chrono::steady_clock::now())) changed = true;
+            }
+            else if (line.starts_with("mapok ")) {
+                if (preparing() && line.substr(6) == m_State.map_hash && !m_Sending[i]) m_Verified[i] = true;
             }
             else if (line.starts_with("mapget ")) {
                 give_map(i, std::string_view(line).substr(7));
@@ -214,6 +219,7 @@ bool Host::send_map(std::size_t client) {
 }
 
 void Host::stop_sending(const std::string &old_hash) {
+    std::fill(m_Verified.begin(), m_Verified.end(), false);
     m_MapFile.reset();
     m_MapUnreadable = false;
     for (std::size_t i = 0; i < m_Sending.size(); ++i) {
@@ -284,6 +290,7 @@ void Host::settle_auto_delay() {
 
 void Host::drop(std::size_t client) {
     m_Clients.erase(m_Clients.begin() + std::ptrdiff_t(client));
+    m_Verified.erase(m_Verified.begin() + std::ptrdiff_t(client));
     m_Pings.erase(m_Pings.begin() + std::ptrdiff_t(client));
     m_Sending.erase(m_Sending.begin() + std::ptrdiff_t(client));
     m_State.people.erase(m_State.people.begin() + std::ptrdiff_t(client) + 1);
@@ -321,6 +328,7 @@ void Host::set_map(const std::wstring &map, unsigned sides, const std::string &m
         return;
     }
     stop_sending(m_State.map_hash);
+    m_Preview.clear();
     m_State.map = map;
     m_State.map_hash = map_hash;
     m_State.map_pack = map_pack;
@@ -333,9 +341,36 @@ void Host::set_map(const std::wstring &map, unsigned sides, const std::string &m
 
 void Host::set_map_sides(unsigned sides) {
     if (sides == m_MapSides) return;
+    m_Preview.clear();
     m_MapSides = sides;
     drop_invalid_choices();
     publish();
+}
+
+void Host::preview(std::string name, std::string pixels) {
+    if (!m_MapSides || has_preview()) return;
+    m_Preview = std::format("preview {} {} {}", m_MapSides, MapShare::to_base64(name), MapShare::to_base64(pixels));
+    for (auto &link : m_Clients) link->send_line(m_Preview);
+}
+
+bool Host::prepare_map(const std::string &pack) {
+    // Hash and send the very same bundle. A cached hash can refer to older loose files.
+    auto bytes = MapShare::read(m_State.map);
+    if (!bytes || bytes->empty()) return false;
+    stop_sending(m_State.map_hash);
+    m_State.map_hash = MapShare::fingerprint(*bytes);
+    m_State.map_pack = pack;
+    m_MapFile = std::make_shared<const std::string>(std::move(*bytes));
+    publish();
+    return true;
+}
+
+bool Host::map_ready() const {
+    return preparing() && std::all_of(m_Verified.begin(), m_Verified.end(), [](bool ok) { return ok; });
+}
+
+void Host::cancel_map() {
+    if (preparing()) set_map(m_State.map, m_MapSides);
 }
 
 void Host::set_player_limit(int people) {
@@ -375,6 +410,13 @@ void Host::set_manual(bool control, bool bonus) {
     if (control == m_State.manual_control && bonus == m_State.manual_bonus) return;
     m_State.manual_control = control;
     m_State.manual_bonus = bonus;
+    publish();
+}
+
+void Host::set_simulation(bool legacy_rng, bool original_damage) {
+    if (m_State.legacy_rng == legacy_rng && m_State.original_damage == original_damage) return;
+    m_State.legacy_rng = legacy_rng;
+    m_State.original_damage = original_damage;
     publish();
 }
 
@@ -430,6 +472,8 @@ std::vector<std::unique_ptr<NetLink::Connection>> Host::start() {
     }
     m_Listener.reset();
     m_Pending.clear();
+    m_Preview.clear();
+    m_Verified.clear();
     m_Pings.clear();
     m_Sending.clear();
     m_MapFile.reset();
@@ -442,6 +486,8 @@ void Host::close() {
         link->flush(500);
     }
     m_Clients.clear();
+    m_Preview.clear();
+    m_Verified.clear();
     m_Pings.clear();
     m_Sending.clear();
     m_MapFile.reset();
@@ -467,6 +513,9 @@ void Client::connect(const std::string &address, int port, BattleChoice::Bonus b
     m_Phase = Phase::Connecting;
     m_Failure = Failure::None;
     m_State = {};
+    m_Sides = 0;
+    m_Caption.clear();
+    m_Thumbnail.clear();
     m_You = 0;
     m_Rules.reset();
     m_Start.reset();
@@ -506,7 +555,12 @@ bool Client::poll() {
     // After the start line the rest is the battle's: it stays in the connection for NetBattle.
     while (m_Phase != Phase::Started && m_Phase != Phase::Failed && m_Link->next_line(line)) {
         if (auto received = Lobby::from_line(line)) {
-            const bool new_map = received->state.map_hash != m_State.map_hash;
+            const bool new_map = received->state.map_hash != m_State.map_hash || received->state.map != m_State.map;
+            if (!m_State.map.empty() && received->state.map != m_State.map) {
+                m_Sides = 0;
+                m_Caption.clear();
+                m_Thumbnail.clear();
+            }
             m_State = std::move(received->state);
             m_You = received->you;
             // The host chose another map: what came of the last one asked for is not handed over (it would be checked
@@ -514,6 +568,21 @@ bool Client::poll() {
             // host comes back to it: asked again).
             if (new_map) forget_map();
             if (m_Phase == Phase::Connecting) m_Phase = Phase::InLobby;
+            changed = true;
+        }
+        else if (line.starts_with("preview ") && line.size() <= 150000) {
+            const auto a = line.find(' ', 8);
+            if (a == std::string::npos) continue;
+            const auto b = line.find(' ', a + 1);
+            if (b == std::string::npos || b - a > 2049) continue;
+            unsigned sides = 0;
+            const auto parsed = std::from_chars(line.data() + 8, line.data() + a, sides);
+            auto caption = MapShare::from_base64(line.substr(a + 1, b - a - 1));
+            auto pixels = MapShare::from_base64(line.substr(b + 1));
+            if (parsed.ptr != line.data() + a || sides == 0 || (sides & ~30u) || !caption || !pixels) continue;
+            m_Sides = sides;
+            m_Caption = std::move(*caption);
+            m_Thumbnail = std::move(*pixels);
             changed = true;
         }
         else if (line.starts_with("refused")) {
@@ -644,7 +713,14 @@ int Client::map_progress() const {
 
 std::optional<std::string> Client::take_map() { return std::exchange(m_MapDone, std::nullopt); }
 
+void Client::confirm_map() {
+    if (!m_Link || m_Confirmed || m_State.map_hash.empty()) return;
+    m_Link->send_line("mapok " + m_State.map_hash);
+    m_Confirmed = true;
+}
+
 void Client::forget_map() {
+    m_Confirmed = false;
     m_MapWanted.clear();
     m_MapBytes.clear();
     m_MapSize = 0;

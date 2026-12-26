@@ -2,6 +2,7 @@
 // post.hlsl puts it on the screen).
 #include "common.hlsl"
 #include "surface.hlsl"
+#include "bloom.hlsl"
 
 // Up to 0.65 as it is, then softly on: bright fire does not burn out white.
 float3 Curve(float3 x) {
@@ -14,8 +15,8 @@ float3 Curve(float3 x) {
 // reflection blurred (5 reads up to 8 pixels apart; a smooth one's as sharp as the screen).
 float4 SurfaceSeen(float2 uv, float4 surface) {
     float2 px = SceneSize.zw * (1.0 + Rough(surface) * 24.0);
-    float4 seen = tex2D(SRefl, uv) * 0.4 + (tex2D(SRefl, uv + float2(px.x, 0)) + tex2D(SRefl, uv - float2(px.x, 0)) +
-                                           tex2D(SRefl, uv + float2(0, px.y)) + tex2D(SRefl, uv - float2(0, px.y))) * 0.15;
+    float4 seen = tex2D(PrevTex, uv) * 0.4 + (tex2D(PrevTex, uv + float2(px.x, 0)) + tex2D(PrevTex, uv - float2(px.x, 0)) +
+                                           tex2D(PrevTex, uv + float2(0, px.y)) + tex2D(PrevTex, uv - float2(0, px.y))) * 0.15;
 #if REFLSYSTEM == Mirrored
     // At a stationary viewpoint, cover a sudden hole with the previous raw capture for one frame.
     // The fallback itself never becomes history.
@@ -40,8 +41,6 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     float3 col = min(max(lit.rgb, 0), 64.0);
     float4 refl = tex2D(Refl, uv);  // (the water's reflections of the land)
 #if LABPBR
-    // A smooth surface of a resource pack's _s: what its ray met on the screen (srefl.hlsl), the night's haze where it
-    // went off it; by Fresnel (a metal's in its own colour), the clearer the smoother.
     float4 surface = tex2D(WorldS, uv);
     float coverage = SpecularCoverage(uv);
     if (surface.r >= 0.45 && SURFREFL > 0 && SceneDepth(uv) < 1 && coverage > 0) {
@@ -50,20 +49,21 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         float3 f0 = Reflectance(surface, tex2D(SolidTex, uv).rgb);
         float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(n, v)), 5.0);
         float4 met = SurfaceSeen(uv, surface);
-        // The haze tint includes scattered light. The sky behind it is the metal's ambient reflection.
-        float reflective = max(Metal(surface), saturate(surface.g * 2.0 - 1.0));
-        float3 sky = lerp(Haze(), Night(SkyHorizon.rgb) * 0.65, reflective * saturate(NIGHT * 1.25));
-        float3 seen = sky * (1.0 - saturate(met.a)) + met.rgb;
+        // Scene RGB is premultiplied. A miss leaves the material intact unless the sky fills it.
+        float amount = saturate(met.a);
+#if SKYREFL
+        float skyWeight = (1.0 - amount) * smoothstep(0.0, 0.05, reflect(-v, n).z);
+        met.rgb += SkyNight(ReflectionSky(reflect(-v, n))) * skyWeight;
+        amount += skyWeight;
+#endif
         // (what it reflects takes the place of as much of its own light: a metal's mostly)
         float clear = saturate((surface.r - 0.45) * 2.5) * SURFREFL * coverage * (1.0 - saturate(lit.a));
-        col = col * (1.0 - Luma(fresnel) * clear) + seen * fresnel * clear;
+        col = col * (1.0 - Luma(fresnel) * clear * amount) + met.rgb * fresnel * clear;
         refl = 0;
     }
 #endif
     col = col * (1.0 - saturate(refl.a)) + refl.rgb;
-    float2 px = SceneSize.zw * 8.0;
-    float3 wide = (tex2D(Wide, uv + float2(-px.x, -px.y)).rgb + tex2D(Wide, uv + float2(px.x, -px.y)).rgb +
-                   tex2D(Wide, uv + float2(-px.x, px.y)).rgb + tex2D(Wide, uv + px).rgb) * 0.25;
+    float3 wide = BloomAt(Wide, uv, 0.0625);
     // The halo: around what glows, not over it again (a big shot near the camera, its own glow on it, burnt out
     // white): less what glows right here, as glow.hlsl takes it.
     float4 scene = tex2D(SceneTex, uv);
@@ -71,7 +71,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     float3 fx = scene.rgb - tex2D(SolidTex, uv).rgb * (1.0 - opacity);
     float3 glowSource = max(fx - opacity * 0.25, 0);
     float3 hot = glowSource * saturate(Luma(glowSource) * 4.0 - 0.2);
-    col += max(tex2D(GlowB, uv).rgb * 0.9 + wide * 0.7 - hot * 1.6, 0) * GLOW;
+    col += max(BloomAt(GlowB, uv, 0.25) * 0.9 + wide * 0.7 - hot * 1.6, 0) * GLOW;
     // What a resource pack's maps make glow: as bright in the night as by day.
     col += tex2D(WorldG, uv).rgb * PACKGLOW;
 #if SHAFTS

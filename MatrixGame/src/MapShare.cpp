@@ -72,8 +72,10 @@ std::optional<std::string> from_base64(std::string_view text) {
 }
 
 std::optional<std::string> read(const std::wstring &map) {
-    if (MapPacks::of_map(MapPacks::installed(), map)) {
-        auto bundle = MapPacks::bundle(map);
+    if (auto hash = used_hash(map)) return file_bytes(stored(*hash));
+    const auto files = MapPacks::bundle_files(map);
+    if (!files.empty() || MapPacks::of_map(MapPacks::installed(), map)) {
+        auto bundle = MapPacks::bundle(map, files);
         if (bundle && bundle->size() > max_size) return std::nullopt;
         return bundle;
     }
@@ -125,7 +127,7 @@ bool use(const std::wstring &map, const std::string &hash) {
     const auto bytes = file_bytes(file);
     if (!bytes || fingerprint(*bytes) != hash) return false;
     if (MapPacks::is_bundle(*bytes)) {
-        // A map mod's map: its files in NetMaps\<hash>, the map at its place in the pack.
+        // All bundles place the map in DATA\Maps under NetMaps\<hash>.
         const std::filesystem::path unpacked = std::wstring(folder) + L"\\" + std::wstring(hash.begin(), hash.end());
         std::error_code error;
         if (!std::filesystem::is_directory(unpacked, error)) {

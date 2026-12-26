@@ -879,6 +879,8 @@ void CMatrixEffect::CreateLightening(SEffectHandler *eh, const D3DXVECTOR3 &pos0
 
 void CMatrixEffect::CreateShorted(const D3DXVECTOR3 &pos0, const D3DXVECTOR3 &pos1, float ttl, DWORD color) {
     DTRACE();
+    // The damage timer belongs to the unit. The arc only draws the discharge.
+    random::CosmeticScope cosmetic;
     CMatrixEffectShorted *e = HNew(m_Heap) CMatrixEffectShorted(pos0, pos1, ttl, color);
     e->SetPos(pos0, pos1);
     g_MatrixMap->AddEffect(e);

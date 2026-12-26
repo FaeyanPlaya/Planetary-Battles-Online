@@ -7,8 +7,8 @@
 
 // A lobby's host gives its map file to a client that does not have it, or has another file under the same
 // name. The client keeps the copy in NetMaps beside the EXE, named by its fingerprint, and reads it under the
-// host's name (CFile::Redirect) until the lobby or battle is over; its own map files are never touched. A map mod's
-// map goes as a bundle with the mod's files it takes (MapPacks::bundle), unpacked into NetMaps\<hash>.
+// host's name (CFile::Redirect) until the lobby or battle is over; its own map files are never touched.
+// Maps with loose dependencies travel as bundles (MapPacks::bundle), unpacked into NetMaps\<hash>.
 namespace MapShare {
 
 inline constexpr const wchar_t *folder = L"NetMaps";

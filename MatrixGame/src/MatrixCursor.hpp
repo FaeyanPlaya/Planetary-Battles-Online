@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixMap.hpp"
+#include <cstdint>
 
 #define CURSOR_VISIBLE     1
 #define CURSOR_REVERSEANIM 2
@@ -20,7 +21,7 @@ class CMatrixCursor : public CMain {
     int m_FramesCnt;
     int m_FrameInc;
     int m_Frame;
-    int m_NextCursorTime;
+    std::int64_t m_NextCursorTime;
     int m_CursorTimePeriod;
     int m_CursorInTexLine;
     float m_TexSizeXInversed, m_TexSizeYInversed;
@@ -34,7 +35,7 @@ class CMatrixCursor : public CMain {
     static void HideSystemCursor();
     CPoint PictureMiddle(const CBitmap &bm);
 
-    int m_Time;
+    std::int64_t m_Time;
 
 public:
     CMatrixCursor(void) {

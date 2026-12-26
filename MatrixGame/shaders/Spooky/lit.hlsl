@@ -1,6 +1,7 @@
 // Spooky: the night, the lights, the fog and the haze far away.
 #include "common.hlsl"
 #include "surface.hlsl"
+#include "bloom.hlsl"
 
 // Half's lights and shade here: of its 4 nearest, those about as far away as this pixel.
 float4 HalfAt(float2 uv, float z) {
@@ -16,21 +17,7 @@ float4 HalfAt(float2 uv, float z) {
     return sum / weight;
 }
 
-// Smoothed 1/16 glow (4 reads half its pixel apart).
-float3 WideAt(float2 uv) {
-    float2 px = SceneSize.zw * 8.0;
-    return (tex2D(Wide, uv + float2(-px.x, -px.y)).rgb + tex2D(Wide, uv + float2(px.x, -px.y)).rgb +
-            tex2D(Wide, uv + float2(-px.x, px.y)).rgb + tex2D(Wide, uv + px).rgb) * 0.25;
-}
-
 float4 main(float2 uv : TEXCOORD0) : COLOR {
-#if GEOMETRY
-    // Only the map's own things sway (trees, bushes): not the land and what lies on it (decals), a robot, a building,
-    // a turret or a flyer, however green (the world pass says what each pixel is).
-    if (floor(tex2Dlod(WorldM, float4(ScenePixel(uv), 0, 0)).r / 256.0) == 2.0) uv = Wave(uv);
-#else
-    uv = Wave(uv);
-#endif
     float3 scene = tex2D(SceneTex, uv).rgb;
     float3 solid = tex2D(SolidTex, uv).rgb;
     float3 fx = scene - solid;  // what the effects added (smoke: below 0 too)
@@ -84,7 +71,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
         float3 moon = Night(bare) * h.a * moonRelief;
         // The lights and what glows on the screen near it.
         h.rgb *= lightRelief;
-        float3 glow = tex2D(GlowB, uv).rgb * 0.6 + WideAt(uv) * 0.9;
+        float3 glow = BloomAt(GlowB, uv, 0.25) * 0.6 + BloomAt(Wide, uv, 0.0625) * 0.9;
         // Not under the glowing thing itself: a shot near the camera is far above the ground behind it, and drawn
         // over its own light it burnt out white.
         float3 own = max(fx, 0);

@@ -66,15 +66,6 @@ CPoint Center(std::span<CMatrixRobotAI *const> robots) {
     return CPoint(sum.x / int(robots.size()), sum.y / int(robots.size()));
 }
 
-// On a reversal, trailing slots relative to the leader can lie behind the
-// entire squad. Keep the actual destinations until the front rank catches up.
-// Near the goal the moving anchor would also overshoot the parking slots.
-bool DeployDirectly(CPoint leader, CPoint center, CPoint goal, int direction) {
-    const auto [x, y] = directions[direction];
-    return (leader.x - center.x) * x + (leader.y - center.y) * y < 0 ||
-           center.Dist2(goal) <= spacing * spacing * 4;
-}
-
 bool Overlap(const CPoint &a, const CPoint &b) {
     return std::abs(a.x - b.x) < ROBOT_MOVECELLS_PER_SIZE && std::abs(a.y - b.y) < ROBOT_MOVECELLS_PER_SIZE;
 }
@@ -221,7 +212,7 @@ std::vector<CMatrixRobotAI *> Formations::GroupRobots(CMatrixSideUnit &side, int
     return robots;
 }
 
-std::vector<Formations::Slot> Formations::Slots(std::vector<CMatrixRobotAI *> &robots, int width) const {
+std::vector<Formations::Slot> Formations::Slots(std::vector<CMatrixRobotAI *> &robots, int width, int rows) const {
     for (const auto &layout : m_Layouts) {
         if (width || !std::ranges::all_of(robots, [&](const auto *robot) { return layout.contains(robot->GetSimId()); }))
             continue;
@@ -238,23 +229,41 @@ std::vector<Formations::Slot> Formations::Slots(std::vector<CMatrixRobotAI *> &r
             slots.push_back(layout.at(robot->GetSimId()));
         return slots;
     }
-    std::ranges::sort(robots, [](auto *a, auto *b) {
+    const auto chassis = [](auto *r) { return r->m_Unit[0].u1.s1.m_Kind; };
+    // Compare whole chassis classes even if equipment modifies an individual's speed.
+    std::map<int, float> speeds;
+    if (rows == ByChassis)
+        for (auto *r : robots)
+            speeds[chassis(r)] = std::max(speeds[chassis(r)], r->GetMaxSpeed());
+    std::ranges::sort(robots, [&](auto *a, auto *b) {
         const int one = Role(*a), two = Role(*b);
         if (one != two) return one < two;
+        if (rows == ByChassis && chassis(a) != chassis(b)) {
+            const float sa = speeds.at(chassis(a)), sb = speeds.at(chassis(b));
+            return sa != sb ? sa > sb : chassis(a) < chassis(b);
+        }
         if (a->GetMaxSpeed() != b->GetMaxSpeed()) return a->GetMaxSpeed() > b->GetMaxSpeed();
         return a->GetSimId() < b->GetSimId();
     });
     std::vector<Slot> slots;
-    int row = 0;
+    int row = 0, frontage = 0;
     for (std::size_t i = 0; i < robots.size();) {
         const int role = Role(*robots[i]);
         auto end = i + 1;
-        while (end < robots.size() && int(end - i) < (width ? width : 3) && (width || Role(*robots[end]) == role))
+        while (end < robots.size() && int(end - i) < (width ? width : 3) &&
+               ((width && rows == Mixed) || Role(*robots[end]) == role) &&
+               (rows != ByChassis || chassis(robots[end]) == chassis(robots[i])))
             ++end;
         const int lanes = int(end - i);
+        frontage = std::max(frontage, lanes);
+        // Keep mixed ranks intact. A dedicated repair rank spans the widest occupied rank.
+        const int halfSpan = (frontage - 1) * spacing / 2;
+        const bool spread = role == 3 && lanes > 1 && lanes < frontage;
         for (int lane = 0; lane < lanes; ++lane) {
             const bool faster = robots[i + lane]->GetMaxSpeed() > robots[end - 1]->GetMaxSpeed();
-            const int lateral = (2 * lane - lanes + 1) * spacing / 2;
+            const int lateral = spread
+                ? (lane * 2 * halfSpan + (lanes - 1) / 2) / (lanes - 1) - halfSpan
+                : (2 * lane - lanes + 1) * spacing / 2;
             const bool stagger = !width && robots[i]->GetMaxSpeed() > robots[end - 1]->GetMaxSpeed();
             slots.push_back({-row * spacing + (stagger && faster ? 2 : 0),
                              stagger ? -lateral : lateral, Role(*robots[i + lane])});
@@ -267,22 +276,8 @@ std::vector<Formations::Slot> Formations::Slots(std::vector<CMatrixRobotAI *> &r
     return slots;
 }
 
-// A wide line or wedge can put several roles abreast at the destination.
-// Keep successive roles behind each other until the squad deploys.
-void Formations::MarchRanks(std::vector<Slot> &slots) {
-    int shift = 0;
-    for (std::size_t i = 1; i < slots.size(); ++i) {
-        if (slots[i].role != slots[i - 1].role)
-            shift = std::max(shift, slots[i].forward - slots[i - 1].forward + spacing);
-        slots[i].forward -= shift;
-    }
-    int sum = 0;
-    for (const auto &slot : slots) sum += slot.forward;
-    for (auto &slot : slots) slot.forward -= sum / int(slots.size());
-}
-
 bool Formations::Assign(CMatrixSideUnit &side, int group, March &march, std::vector<CMatrixRobotAI *> &robots,
-                         const std::vector<Slot> &slots, const CPoint &anchor, bool column, bool traveling, std::vector<CPoint> *preview) const {
+                         const std::vector<Slot> &slots, const CPoint &anchor, bool column, std::vector<CPoint> *preview) const {
     std::vector<CPoint> places;
     std::vector<CPoint> reserved;
     for (auto *object = CMatrixMapStatic::GetFirstLogic(); object; object = object->GetNextLogic()) {
@@ -303,40 +298,11 @@ bool Formations::Assign(CMatrixSideUnit &side, int group, March &march, std::vec
     for (std::size_t i = 0; i < robots.size(); ++i) {
         auto *robot = robots[i];
         CPoint wanted;
-        if (traveling && i == 0) {
-            // The first robot keeps its route to the destination while the rest file in behind it.
-            if (!robot->GetMoveToCoords(wanted))
-                wanted = march.goal;
-        }
-        else if (column && traveling) {
-            int remaining = int(i) * spacing;
-            wanted = anchor;
-            for (auto point = march.trail.rbegin(); point != march.trail.rend(); ++point) {
-                const int length = std::max(std::abs(wanted.x - point->x), std::abs(wanted.y - point->y));
-                if (length > remaining) {
-                    wanted = CPoint(wanted.x + (point->x - wanted.x) * remaining / length,
-                                    wanted.y + (point->y - wanted.y) * remaining / length);
-                    remaining = 0;
-                    break;
-                }
-                wanted = *point;
-                remaining -= length;
-            }
-            if (remaining > 0)
-                wanted = Offset(wanted, march.direction, -remaining, 0);
-        }
-        else if (column) {
+        if (column)
             wanted = Offset(anchor, march.direction, (int(robots.size() / 2) - int(i)) * spacing, 0);
-        }
-        else {
-            wanted = Offset(anchor, !traveling && march.facing >= 0 ? march.facing : march.direction,
+        else
+            wanted = Offset(anchor, march.facing >= 0 ? march.facing : march.direction,
                             slots[i].forward, slots[i].lateral);
-            // A fast repair unit should follow the front's current position, not its lookahead.
-            if (traveling && slots[i].role == 3 && slots.front().role != 3) {
-                wanted = Offset(Cell(*robots.front()), march.direction, slots[i].forward - slots.front().forward,
-                                slots[i].lateral - slots.front().lateral);
-            }
-        }
         const auto free = [&](const CPoint &cell) {
             return CanStand(*robot, cell) && std::ranges::none_of(reserved, [&](const auto &used) {
                 return Overlap(cell, used);
@@ -356,7 +322,7 @@ bool Formations::Assign(CMatrixSideUnit &side, int group, March &march, std::vec
         // Keep the remaining slots even when one robot needs a small detour.
         // Final positions (including the preview) stay within one slot of the requested front.
         if (!chosen) {
-            const int limit = traveling ? spacing * 2 : spacing;
+            const int limit = spacing;
             for (int radius = 3; !chosen && radius <= limit; ++radius) {
                 for (int offset = -radius; offset <= radius; ++offset) {
                     for (const auto cell : {CPoint(wanted.x + offset, wanted.y - radius),
@@ -383,7 +349,7 @@ bool Formations::Assign(CMatrixSideUnit &side, int group, March &march, std::vec
     }
     for (std::size_t i = 0; i < robots.size(); ++i) {
         auto *robot = robots[i];
-        if (robot->IsDisableManual() || (traveling && i == 0))
+        if (robot->IsDisableManual())
             continue;
         if (robot->FindOrderLikeThat(ROT_MOVE_RETURN)) {
             for (int j = 0; j < robot->m_OrdersInPool; ++j) {
@@ -400,7 +366,7 @@ bool Formations::Assign(CMatrixSideUnit &side, int group, March &march, std::vec
         robot->GetEnv()->m_PlaceAdd = places[i];
     }
     march.column = column;
-    march.final_leg = !traveling;
+    march.final_leg = true;
     return true;
 }
 
@@ -437,11 +403,11 @@ std::vector<CPoint> Formations::Preview(CMatrixSideUnit &side, std::vector<CMatr
     }
     March march{};
     march.direction = Placed(&order) ? order.params[3] : Heading(goal.x - center.x, goal.y - center.y);
-    const auto slots = Slots(robots, Placed(&order) ? order.params[2] : 0);
+    const auto slots = Slots(robots, Placed(&order) ? order.params[2] : 0, Placed(&order) ? order.params[0] : Mixed);
     std::vector<CPoint> result;
     if (Mods::switches().formations && robots.size() >= 2 && order.type == Commands::Type::Move &&
-        (Assign(side, -1, march, robots, slots, goal, false, false, &result) ||
-         (!Placed(&order) && Assign(side, -1, march, robots, slots, goal, true, false, &result))))
+        (Assign(side, -1, march, robots, slots, goal, false, &result) ||
+         (!Placed(&order) && Assign(side, -1, march, robots, slots, goal, true, &result))))
         return result;
     if (Placed(&order)) return {};
     if (order.type != Commands::Type::Move) {
@@ -484,11 +450,10 @@ bool Formations::BeginMove(CMatrixSideUnit &side, int group, const CPoint &goal,
     const auto center = Center(robots);
     const int heading = Heading(float(goal.x - center.x), float(goal.y - center.y));
     March march{goal, heading, heading, 0, 0, false, true, {}};
-    const auto slots = Slots(robots, Placed(order) ? order->params[2] : 0);
+    const auto slots = Slots(robots, Placed(order) ? order->params[2] : 0, Placed(order) ? order->params[0] : Mixed);
     march.facing = Placed(order) ? order->params[3] : heading;
-    const bool assigned = Assign(side, group, march, robots, slots, goal, false, false) ||
-                          Assign(side, group, march, robots, slots, goal, true, false);
-    // Keep pacing and the route even when the last few cells require normal parking.
+    const bool assigned = Assign(side, group, march, robots, slots, goal, false) ||
+                          Assign(side, group, march, robots, slots, goal, true);
     if (Placed(order)) {
         Commands::Command remember;
         remember.params = {int(Action::Apply)};
@@ -502,10 +467,6 @@ bool Formations::BeginMove(CMatrixSideUnit &side, int group, const CPoint &goal,
     return assigned;
 }
 
-bool Formations::FreeMarch(const std::vector<CMatrixRobotAI *> &robots) const {
-    return !m_Free.empty() && std::ranges::all_of(robots, [&](auto *r) { return m_Free.contains(r->GetSimId()); });
-}
-
 void Formations::Update(CMatrixSideUnit &side) {
     std::erase_if(m_Free, [&](int id) {
         auto *o = Commands::find(id);
@@ -517,133 +478,21 @@ void Formations::Update(CMatrixSideUnit &side) {
             return !object || !object->IsLiveRobot() || object->GetSide() != side.m_Id;
         });
     std::erase_if(m_Layouts, [](const auto &layout) { return layout.empty(); });
-    for (auto it = m_Marches.begin(); it != m_Marches.end();) {
-        const auto group = it->first;
-        auto &march = it->second;
-        auto robots = GroupRobots(side, group);
-        const auto &orders = side.m_PlayerGroup[group];
-        // Patrol chooses fresh end slots on each reversal. Combat owns positions during contact.
-        if (orders.Order() == mpo_Patrol && !orders.IsWar() && robots.size() >= 2) {
-            ++it;
-            continue;
-        }
-        if (robots.size() < 2 || orders.Order() != mpo_MoveTo ||
-            (march.final_leg && std::ranges::all_of(robots, &CMatrixRobotAI::PLIsInPlace))) {
-            it = m_Marches.erase(it);
-            continue;
-        }
-        ++it;
-        auto slots = Slots(robots);
-        const auto *leader = robots.front();
-        if (leader->FindOrderLikeThat(ROT_MOVE_RETURN))
-            continue;
-        const auto leader_cell = Cell(*leader);
-        // Only a higher-priority slot can request a pass. Never back up in a choke.
-        if (!march.column && !FreeMarch(robots) && leader_cell.Dist2(march.goal) > spacing * spacing * 9) {
-            const auto [x, y] = directions[march.direction];
-            const D3DXVECTOR2 axis(x, y);
-            for (std::size_t i = 0; i + 1 < robots.size(); ++i) {
-                auto *fast = robots[i];
-                CPoint goal;
-                if (fast->IsDriven() || fast->FindOrderLikeThat(ROT_MOVE_RETURN) || !fast->GetMoveToCoords(goal))
-                    continue;
-                const auto start = Cell(*fast);
-                if ((goal.x - start.x) * x + (goal.y - start.y) * y < spacing * 2)
-                    continue;
-                CMatrixRobotAI *blocker = nullptr;
-                float nearest = COLLIDE_BOT_R * 4;
-                for (auto *slow : std::span(robots).subspan(i + 1)) {
-                    if (fast->GetMaxSpeed() <= slow->GetMaxSpeed())
-                        continue;
-                    const float dx = slow->m_PosX - fast->m_PosX, dy = slow->m_PosY - fast->m_PosY;
-                    const float ahead = dx * x + dy * y;
-                    if (ahead <= 0 || ahead >= nearest || std::abs(dx * y - dy * x) > COLLIDE_BOT_R * 1.5f)
-                        continue;
-                    nearest = ahead;
-                    blocker = slow;
-                }
-                if (blocker && blocker->CanBreakOrder() && blocker->FindOrderLikeThat(ROT_MOVE_TO) &&
-                    !blocker->FindOrderLikeThat(ROT_MOVE_RETURN))
-                    blocker->YieldToRobot(*fast, axis, false);
-            }
-        }
-        if (march.trail.empty() || march.trail.back().Dist2(leader_cell) >= 4) {
-            if (march.trail.size() >= max_trail) march.trail.erase(march.trail.begin());
-            march.trail.push_back(leader_cell);
-        }
-        const auto finish = [&] {
-            const auto slots = Slots(robots);
-            if (Assign(side, group, march, robots, slots, march.goal, false, false) ||
-                Assign(side, group, march, robots, slots, march.goal, true, false)) return;
-            // Another squad can occupy the previously empty destination during the march.
-            // Retiring the temporary trail goals also lets a queued order finish.
-            side.PGAssignPlacePlayer(group, march.goal);
-            march.final_leg = true;
-            march.column = false;
-        };
-        if (leader_cell.Dist2(march.goal) < spacing * spacing * 4 ||
-            !leader->FindOrderLikeThat(ROT_MOVE_TO)) {
-            if (!march.final_leg) finish();
-            continue;
-        }
-        if (leader->m_MovePathCur < 0 || leader->m_MovePathCur + 1 >= leader->m_MovePathCnt)
-            continue;
-        if (march.final_leg && DeployDirectly(leader_cell, Center(robots), march.goal, march.direction))
-            continue;
-        MarchRanks(slots);
-        const auto next = leader->m_MovePath[leader->m_MovePathCur + 1];
-        const int direction = Heading(float(next.x - leader_cell.x), float(next.y - leader_cell.y), march.direction);
-        march.direction_ticks = direction == march.candidate_direction ? std::min(3, march.direction_ticks + 1) : 1;
-        march.candidate_direction = direction;
-        const int delta = (direction - march.direction + turns * 3 / 2) % turns - turns / 2;
-        const bool rotate = std::abs(delta) >= 5 && march.direction_ticks >= 2;
-        if (rotate) march.direction = (march.direction + turns + std::clamp(delta, -16, 16)) % turns;
-
-        const int distance = std::max(std::abs(next.x - leader_cell.x), std::abs(next.y - leader_cell.y));
-        const auto probe = Offset(leader_cell, march.direction, std::min(distance, spacing * 2), 0);
-        bool narrow = false;
-        for (std::size_t i = 0; i < robots.size(); ++i) {
-            if (!CanStand(*robots[i], Offset(probe, march.direction, 0, slots[i].lateral))) {
-                narrow = true;
-                break;
-            }
-        }
-        march.column_clear_ticks = narrow ? 0 : std::min(3, march.column_clear_ticks + 1);
-        const bool was_column = march.column;
-        march.column = narrow || (was_column && march.column_clear_ticks < 3);
-        if (march.column && !FreeMarch(robots)) {
-            if (!Assign(side, group, march, robots, slots, leader_cell, true, true) && !march.final_leg)
-                finish();
-        }
-        else if (!FreeMarch(robots) && leader_cell.Dist2(march.goal) > spacing * spacing * 9) {
-            // Advance the virtual center along the shared route. Keep the pathfinder's lead
-            // destination intact and only move the followers' slots after meaningful progress.
-            const auto anchor = Offset(leader_cell, march.direction, std::min(distance, spacing * 2) - slots[0].forward,
-                                       -slots[0].lateral);
-            const auto previous = robots[1]->GetEnv()->m_PlaceAdd;
-            const auto desired = Offset(anchor, march.direction, slots[1].forward, slots[1].lateral);
-            if (was_column || rotate || march.final_leg || previous.Dist2(desired) >= spacing * spacing)
-                if (!Assign(side, group, march, robots, slots, anchor, false, true) &&
-                    !Assign(side, group, march, robots, slots, leader_cell, true, true) && !march.final_leg)
-                    finish();
-        }
-        else if (was_column || rotate || !march.final_leg) {
-            finish();
-        }
-    }
+    std::erase_if(m_Marches, [&](const auto &entry) {
+        const auto &orders = side.m_PlayerGroup[entry.first];
+        return orders.m_RobotCnt <= 0 || (orders.Order() != mpo_MoveTo && orders.Order() != mpo_Patrol);
+    });
 }
 
-void Formations::AdjustPace(CMatrixSideUnit &side) const {
-    for (const auto &[group, march] : m_Marches) {
-        const auto &orders = side.m_PlayerGroup[group];
-        if (orders.Order() != mpo_MoveTo && (orders.Order() != mpo_Patrol || orders.IsWar()))
-            continue;
-        auto robots = GroupRobots(side, group);
-        if (robots.size() < 2)
-            continue;
-        for (auto *robot : robots)
-            robot->m_GroupSpeed = robot->GetMaxSpeed();
-    }
+void Formations::FaceFront(const CMatrixSideUnit &side, CMatrixRobotAI &robot) const {
+    const int group = robot.GetGroupLogic();
+    const auto it = m_Marches.find(group);
+    if (it == m_Marches.end() || !it->second.final_leg || it->second.facing < 0 ||
+        side.m_PlayerGroup[group].Order() != mpo_MoveTo || !robot.PLIsInPlace())
+        return;
+    const auto [x, y] = directions[it->second.facing];
+    if (robot.m_Forward.x * x + robot.m_Forward.y * y < .99999f)
+        robot.RotateRobot(D3DXVECTOR3(robot.m_PosX + 100.f * x, robot.m_PosY + 100.f * y, 0));
 }
 
 bool Formations::IsAtFinalLeg(int group) const {

@@ -1,6 +1,6 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 // Точка сбора (Rally point), a battle mod: rally.dll in mods\rally. A person selects a base and right-clicks the
-// ground, scenery or another building. Robots built afterwards drive there and wait (the original used a free place
+// ground, water, scenery or another building. Robots built afterwards drive there and wait (the original used a free place
 // near the base). A right click on the base itself clears its point. Each base has its own; a captured base loses it.
 // A Rally command (RallyPoint). The tests build this file into themselves (PBO_MOD_STATIC).
 #include "ModApi.hpp"
@@ -44,7 +44,7 @@ bool issue_rally(CMatrixSideUnit &side, CMatrixMapStatic *clicked, const D3DXVEC
     const bool clear = clicked == side.m_ActiveObject;
     const bool building = IS_TRACE_STOP_OBJECT(clicked) && clicked->IsLiveBuilding();
     const bool surface = IS_TRACE_STOP_OBJECT(clicked) && clicked->GetObjectType() == OBJECT_TYPE_MAPOBJECT;
-    if (!clear && !building && !surface && clicked != TRACE_STOP_LANDSCAPE)
+    if (!clear && !building && !surface && clicked != TRACE_STOP_LANDSCAPE && clicked != TRACE_STOP_WATER)
         return false;
     D3DXVECTOR3 point = at;
     if (building && !clear) {
@@ -72,7 +72,7 @@ bool issue_rally(CMatrixSideUnit &side, CMatrixMapStatic *clicked, const D3DXVEC
     return true;
 }
 
-// 0 clears, 1 targets land, 2 targets a surface or building over the underlying terrain.
+// 0 clears, 1 targets land or water, 2 targets a surface or building over the underlying terrain.
 void rally_command(CMatrixSideUnit &side, const Commands::Command &command, CMatrixMapStatic *target) {
     if (!target || !target->IsLiveBuilding() || target->GetSide() != side.m_Id ||
         !target->AsBuilding()->IsBase() || command.params.size() != 1)
@@ -85,7 +85,7 @@ void rally_command(CMatrixSideUnit &side, const Commands::Command &command, CMat
     // A floor mesh can cover water. Keep bounds checks for both kinds of point.
     const int x = TruncFloat(command.x * INVERT(GLOBAL_SCALE)), y = TruncFloat(command.y * INVERT(GLOBAL_SCALE));
     SMatrixMapUnit *unit = command.x < 0 || command.y < 0 ? NULL : g_MatrixMap->UnitGetTest(x, y);
-    if (!unit || (command.params[0] != 2 && !unit->IsLand()))
+    if (!unit || (command.params[0] != 2 && !unit->IsLand() && !unit->IsWater()))
         return;
     base->m_HasRally = true;
     base->m_Rally = D3DXVECTOR2(command.x, command.y);

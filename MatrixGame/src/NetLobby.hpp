@@ -33,6 +33,12 @@ public:
     // sides: the map's playable sides (MapSides), 0 while not read; choices it lacks are dropped.
     void set_map(const std::wstring &map, unsigned sides, const std::string &map_hash = {}, const std::string &map_pack = {});
     void set_map_sides(unsigned sides);
+    void preview(std::string name, std::string pixels);
+    bool has_preview() const { return !m_Preview.empty(); }
+    bool prepare_map(const std::string &pack);
+    bool map_ready() const;
+    void cancel_map();
+    bool preparing() const { return !m_State.map_hash.empty(); }
     // Lobby options owned by the host. The limit includes the host.
     void set_player_limit(int people);
     void set_cooperative(bool on);
@@ -44,6 +50,7 @@ public:
     void set_manual(bool control, bool bonus);
     void set_bonus(BattleChoice::Bonus bonus);
     // The battle's delay in ms (whole turns); 0: auto, from the pings measured (Lobby::delay_turns).
+    void set_simulation(bool legacy_rng, bool original_damage);
     void set_delay(int delay);
     // Who plays a dropped person's side: the AI, or nobody (no orders) until they are back.
     void set_dropped_ai(bool ai);
@@ -86,6 +93,8 @@ private:
     bool measure(std::size_t client, std::chrono::steady_clock::time_point now);
     bool pong(std::size_t client, std::string_view number, std::chrono::steady_clock::time_point now);
     void publish();
+    std::string m_Preview;
+    std::vector<bool> m_Verified;
     void drop(std::size_t client);
     // mapget: starts sending the lobby's map file, or answers mapno.
     void give_map(std::size_t client, std::string_view hash);
@@ -133,6 +142,10 @@ public:
     // The password (Lobby::password_hash) the next connect's hello gives.
     void set_password(std::string hash) { m_Password = std::move(hash); }
     // Asks the host for its map file with this fingerprint; once per fingerprint (again after another).
+    unsigned sides() const { return m_Sides; }
+    const std::string &caption() const { return m_Caption; }
+    const std::string &thumbnail() const { return m_Thumbnail; }
+    void confirm_map();
     void request_map(const std::string &hash);
     // The share of that file received, 0..100, while it comes; -1 otherwise.
     int map_progress() const;
@@ -164,6 +177,9 @@ private:
     int m_You = 0;
     std::optional<BattleRules::Rules> m_Rules;
     std::optional<NetBattle::Start> m_Start;
+    unsigned m_Sides = 0;
+    std::string m_Caption, m_Thumbnail;
+    bool m_Confirmed = false;
     void forget_map();  // of request_map: nothing asked for
 
     std::string m_MapWanted;              // request_map's fingerprint

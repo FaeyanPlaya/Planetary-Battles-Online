@@ -204,6 +204,7 @@ static void obj_clear(const SSkin *, [[maybe_unused]] uintptr_t user_param) {
 }
 
 static void obj_clear3stage(const SSkin *, [[maybe_unused]] uintptr_t user_param) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ZWRITEENABLE, TRUE));
@@ -215,6 +216,7 @@ static void obj_clear3stage(const SSkin *, [[maybe_unused]] uintptr_t user_param
 }
 
 static void obj_clear5stage(const SSkin *, [[maybe_unused]] uintptr_t user_param) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_RESULTARG, D3DTA_CURRENT));
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1));
     ASSERT_DX(g_D3DD->SetTextureStageState(2, D3DTSS_TEXCOORDINDEX, 2));
@@ -230,6 +232,7 @@ static void obj_clear5stage(const SSkin *, [[maybe_unused]] uintptr_t user_param
 }
 
 static void obj_clear4stage(const SSkin*, [[maybe_unused]] uintptr_t user_param) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_RESULTARG, D3DTA_CURRENT));
     ASSERT_DX(g_D3DD->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1));
     ASSERT_DX(g_D3DD->SetTextureStageState(2, D3DTSS_TEXCOORDINDEX, 2));
@@ -244,6 +247,7 @@ static void obj_clear4stage(const SSkin*, [[maybe_unused]] uintptr_t user_param)
 }
 
 static void obj_clear2stage(const SSkin*, [[maybe_unused]] uintptr_t user_param) {
+    ShaderRender::clear_gloss_reflection();
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE));
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ZWRITEENABLE, TRUE));
@@ -265,7 +269,7 @@ static void obj_side_tex6(
     // gloss present
 
     ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-    ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+    ShaderRender::bind_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTexture(2, ms->m_Tex->Tex()));
 
     ASSERT_DX(g_D3DD->SetTexture(3, (LPDIRECT3DTEXTURE9)user_param));
@@ -289,7 +293,7 @@ static void obj_side_tex6NA(
     // gloss present
 
     ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-    ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+    ShaderRender::bind_gloss_reflection();
     ASSERT_DX(g_D3DD->SetTexture(2, ms->m_Tex->Tex()));
 
     ASSERT_DX(g_D3DD->SetTexture(3, ms->m_TexMask->Tex()));
@@ -435,7 +439,7 @@ static void obj_side_tex4(const SSkin *sk, uintptr_t user_param, int pass) {
             LPDIRECT3DTEXTURE9 coltex = (LPDIRECT3DTEXTURE9)user_param;
 
             ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-            ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+            ShaderRender::bind_gloss_reflection();
             ASSERT_DX(g_D3DD->SetTexture(2, ms->m_Tex->Tex()));
 
             // if (ms->m_TexBack)  ASSERT_DX(g_D3DD->SetTexture(2, ms->m_TexBack->Tex()));
@@ -599,7 +603,7 @@ static void obj_side_tex4NA(const SSkin *sk, uintptr_t, int pass) {
     if (pass == 0) {
         if (ms->m_TexGloss) {
             ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-            ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+            ShaderRender::bind_gloss_reflection();
             ASSERT_DX(g_D3DD->SetTexture(2, ms->m_Tex->Tex()));
         }
         else if (ms->m_TexMask) {
@@ -918,7 +922,7 @@ static void obj_side_tex2(const SSkin *sk, uintptr_t user_param, int pass) {
     else if (pass == 1) {
         if (ms->m_TexGloss != NULL) {
             ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-            ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+            ShaderRender::bind_gloss_reflection();
         }
         else if (ms->m_TexMask != NULL) {
             goto mask;
@@ -946,7 +950,7 @@ static void obj_side_tex2NA(const SSkin *sk, uintptr_t, int pass) {
     else if (pass == 1) {
         if (ms->m_TexGloss != NULL) {
             ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-            ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+            ShaderRender::bind_gloss_reflection();
         }
         else if (ms->m_TexMask != NULL) {
             goto mask;
@@ -1154,7 +1158,7 @@ static void obj_ord_tex4(const SSkin *sk, uintptr_t user_param, int pass) {
         else {
             // always 2nd pass - gloss!!!!
             ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-            ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+            ShaderRender::bind_gloss_reflection();
         }
     }
     else {
@@ -1165,7 +1169,7 @@ static void obj_ord_tex4(const SSkin *sk, uintptr_t user_param, int pass) {
         if (pass == 0) {
             if (ms->m_TexGloss) {
                 ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-                ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+                ShaderRender::bind_gloss_reflection();
                 ASSERT_DX(g_D3DD->SetTexture(2, basetex->Tex()));
 
                 if (basetex->Flags() & TF_ALPHATEST) {
@@ -1406,7 +1410,7 @@ static void obj_ord_tex2(const SSkin *sk, uintptr_t user_param, int pass) {
             if (pass == 1) {
                 if (ms->m_TexGloss != NULL) {
                     ASSERT_DX(g_D3DD->SetTexture(0, gloss_of(ms)));
-                    ASSERT_DX(g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex()));
+                    ShaderRender::bind_gloss_reflection();
                 }
                 else if (ms->m_TexMask != NULL) {
                     goto mask;

@@ -23,6 +23,8 @@ struct DrawItem {
     D3DXVECTOR3 view{0,0,0};
     float pixels=0,diameter=0;
     unsigned level=0;
+    const SSkin *frame_skin=nullptr;
+    int frame=0;
 };
 std::vector<DrawItem> visual;
 
@@ -233,6 +235,24 @@ void find_hidden(const std::vector<PCMatrixMapStatic> &objects) {
 
 #include "Interior.inl"
 
+// Resolve render-only frames alongside classification. They never become occluders.
+void classify_frame(CMatrixMapStatic *object, DrawItem &item) {
+    if (object->GetObjectType()!=OBJECT_TYPE_MAPOBJECT) return;
+    auto *p=static_cast<CMatrixMapObject *>(object);
+    auto *graph=p->m_Graph;
+    if (!graph || graph->HasLights() || !(p->m_Scale>0) ||
+        (p->m_BehFlag!=BEHF_STATIC && p->m_BehFlag!=BEHF_BREAK)) return;
+    auto *model=graph->VO();
+    const auto &geo=model->RenderGeometry();
+    int frame=graph->GetVOFrame();
+    if (geo.m_SurfacesCnt!=1 || frame<0 || frame>=geo.m_FramesCnt) return;
+    auto *skin=geo.m_Surfaces[0].skin;
+    if (!skin) skin=graph->GetSkin();
+    if (!PlainMapSkin(skin,true) && !LayeredMapSkin(skin)) return;
+    item.frame_skin=skin;
+    item.frame=frame;
+}
+
 void prepare_visual(const std::vector<PCMatrixMapStatic> &objects) {
     const auto &settings = StandaloneSettings::current();
     visual.clear();
@@ -253,6 +273,7 @@ void prepare_visual(const std::vector<PCMatrixMapStatic> &objects) {
             auto *o=objects[i];
             auto &item=visual[i];
             item=classify(o);
+            if (settings.instancing && !item.skin) classify_frame(o,item);
             if (!item.prop || !project) continue;
             D3DXVec3TransformCoord(&item.view,&o->GetGeoCenter(),&view);
             const float r=o->GetRadius();
@@ -441,19 +462,9 @@ void prepare_instances(const std::vector<PCMatrixMapStatic> &objects) {
         auto *p = item.prop;
         if (item.hidden) continue;
         if (!item.skin) {
-            if (objects[i]->GetObjectType()!=OBJECT_TYPE_MAPOBJECT) continue;
+            if (!item.frame_skin) continue;
             p=static_cast<CMatrixMapObject *>(objects[i]);
-            auto *graph=p->m_Graph;
-            if (!graph || graph->HasLights() || !(p->m_Scale>0) ||
-                (p->m_BehFlag!=BEHF_STATIC && p->m_BehFlag!=BEHF_BREAK)) continue;
-            auto *model=graph->VO();
-            const auto &geo=model->RenderGeometry();
-            int frame=graph->GetVOFrame();
-            if (geo.m_SurfacesCnt!=1 || frame<0 || frame>=geo.m_FramesCnt) continue;
-            auto *skin=geo.m_Surfaces[0].skin;
-            if (!skin) skin=graph->GetSkin();
-            if (!PlainMapSkin(skin,true) && !LayeredMapSkin(skin)) continue;
-            auto &list=frame_groups[{model,skin,std::bit_cast<DWORD>(p->m_TexBias),frame}];
+            auto &list=frame_groups[{p->m_Graph->VO(),item.frame_skin,std::bit_cast<DWORD>(p->m_TexBias),item.frame}];
             list.push_back(i);
             instanced[i]=&list;
             continue;
@@ -542,7 +553,7 @@ void draw_visual(const std::vector<PCMatrixMapStatic> &objects, bool (*each)(con
     }
     // Only uninterrupted plain instance draws share shader registers.
     bool constants_ready = false;
-    static std::map<BatchKey, Group> groups;
+    static std::map<std::pair<BatchKey,int>, Group> groups;
     static std::vector<D3DXMATRIX> matrices;
     static std::vector<Group *> order;
     order.assign(objects.size(), nullptr);
@@ -556,10 +567,12 @@ void draw_visual(const std::vector<PCMatrixMapStatic> &objects, bool (*each)(con
             if (shadow && (outside_shadow[i]=!each(*objects[i]))) continue;
             if ((plain && instanced[i]) || (hierarchy && parents[i]) || (!gpu && !batch)) continue;
             auto &item = visual[i];
-            auto *p = item.prop;
-            if (!p || !item.skin || (item.hidden && !depth) || (batch && p->m_Scale <= 0)) continue;
-            auto &group = groups[{item.skin, p->m_Graph->VO(), std::bit_cast<DWORD>(p->m_TexBias),
-                                  batch ? p->GetTerrainColor() : 0, item.lod}];
+            const auto *skin=item.skin ? item.skin : (gpu ? item.frame_skin : nullptr);
+            if (!skin || (item.hidden && !depth)) continue;
+            auto *p=static_cast<CMatrixMapObject *>(objects[i]);
+            if (batch && p->m_Scale<=0) continue;
+            auto &group = groups[{{skin, p->m_Graph->VO(), std::bit_cast<DWORD>(p->m_TexBias),
+                                   batch ? p->GetTerrainColor() : 0, item.lod}, item.frame}];
             order[i] = &group;
             group.push_back(p);
         }
@@ -603,7 +616,7 @@ void draw_visual(const std::vector<PCMatrixMapStatic> &objects, bool (*each)(con
             for (auto *p : *group) if (shadow || each(*p)) matrices.push_back(p->GetMatrix());
             if (matrices.empty()) continue;
             if (ShaderRender::begin_instances(matrices.data(), matrices.size(), depth,
-                    (static_cast<const SMatrixSkin *>(visual[i].skin)->m_Tex->Flags() & TF_ALPHATEST) != 0)) {
+                    (static_cast<const SMatrixSkin *>(visual[i].skin ? visual[i].skin : visual[i].frame_skin)->m_Tex->Flags() & TF_ALPHATEST) != 0)) {
                 draw_model(group->front(), visual[i].lod);
                 ShaderRender::end_instances();
                 RenderStats::frame.instances += matrices.size();

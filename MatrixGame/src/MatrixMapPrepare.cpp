@@ -5,6 +5,9 @@
 
 #include "MatrixMap.hpp"
 #include "MapDraw.hpp"
+#include "StandaloneRuntime.hpp"
+#include "TerrainSmoothing.hpp"
+#include "TerrainEdges.hpp"
 #include "ShaderRender.hpp"
 #include "MatrixLoadProgress.hpp"
 #include "Common.hpp"
@@ -246,7 +249,7 @@ static std::unique_ptr<CBitmap> LoadLandMap(const std::wstring &picture, const w
     return map;
 }
 
-static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
+static int BuildTexUnions(CStorage &stor, int lp1, int lp2, TerrainSmoothing::Edges &edges) {
     CDataBuf *tuc = stor.GetBuf(DATA_TEXUINIONS, DATA_TEXUINIONS_DATA, ST_BYTE);
     if (tuc == NULL)
         return -1;
@@ -318,6 +321,12 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
             }
         if (tile != TEX_BOTTOM_SIZE) lgr.notice("Land: tiles of {}x{} (the game's {}x{})")(tile, tile, TEX_BOTTOM_SIZE, TEX_BOTTOM_SIZE);
     }
+    const bool fixTerrain = g_MatrixMap->m_TerrainFixes;
+    auto stitch = [&](CBitmap *image) {
+        if (fixTerrain && image && image->SizeX() == tile && image->SizeY() == tile)
+            TerrainSmoothing::stitch(image->Data(), tile, image->Pitch(), image->BytePP(), tile / TEX_BOTTOM_SIZE);
+    };
+    for (int id = 0; id < g_MatrixMap->IdsGetCount(); ++id) stitch(srcb[id]);
     bmp.CreateRGB(tile * g_MatrixMap->m_TexUnionDim, tile * g_MatrixMap->m_TexUnionDim);
 
     // A resource pack's maps of the land's tiles (_n, _s, _e, _e_s; PNG): atlases of them laid out as the picture's, for the
@@ -342,6 +351,7 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
         if (!tm.tried) {
             tm.tried = true;
             tm.map = LoadLandMap(std::wstring(g_MatrixMap->IdsGet(id).c_str()), map_suffix[s], tile);
+            stitch(tm.map.get());
         }
         return tm.map.get();
     };
@@ -426,6 +436,8 @@ static int BuildTexUnions(CStorage &stor, int lp1, int lp2) {
                 xx = 0;
             }
         }
+        if (fixTerrain && bmp.BytePP() == 3)
+            edges.apply(i, g_MatrixMap->m_TexUnionDim, tile, bmp.Data(), bmp.Pitch());
         PadLandAtlas(bmp, un, tile, pad, tsz);
 
         // bmp.SaveInPNG((std::wstring(L"bla_") + i + L".png").c_str());
@@ -1501,8 +1513,39 @@ int CMatrixMap::PrepareMap(CStorage &stor, const std::wstring &mapname) {
 
     g_LoadProgress->SetCurLPPos(2000);
 
-    BuildTexUnions(stor, 2100, 50000);
+    m_TerrainFixes = StandaloneSettings::current().terrain_fixes;
     GroupBuild(stor);
+    {
+        TerrainSmoothing::Edges edges;
+        if (m_TerrainFixes) {
+            const int atlas = TEX_BOTTOM_SIZE * m_TexUnionDim;
+            for (int i = 0; i < m_GroupSize.x * m_GroupSize.y; ++i) {
+                auto *group = m_Group[i];
+                if (!group) continue;
+                const auto *verts = group->m_VertsSource_bottom.verts;
+                for (int j = 0; j < group->m_BottomGeometryCount; ++j) {
+                    const auto &part = group->m_BottomGeometry[j];
+                    if (part.texture < 0 || !part.tricnt) continue;
+                    const auto *indices = group->m_IdxsSource_bottom.inds + part.idxbase;
+                    for (int t = 0; t < 3*part.tricnt; t += 3) {
+                        for (int k = 0; k < 3; ++k) {
+                            const auto &a = verts[indices[t+k]];
+                            const auto &b = verts[indices[t+(k+1)%3]];
+                            edges.add(part.texture, m_TexUnionDim,
+                                std::lround((a.ivd.v.x + group->m_Matrix._41)/GLOBAL_SCALE),
+                                std::lround((a.ivd.v.y + group->m_Matrix._42)/GLOBAL_SCALE),
+                                std::lround(a.tc[0].u*atlas), std::lround(a.tc[0].v*atlas),
+                                std::lround((b.ivd.v.x + group->m_Matrix._41)/GLOBAL_SCALE),
+                                std::lround((b.ivd.v.y + group->m_Matrix._42)/GLOBAL_SCALE),
+                                std::lround(b.tc[0].u*atlas), std::lround(b.tc[0].v*atlas));
+                        }
+                    }
+                }
+            }
+            edges.finish();
+        }
+        BuildTexUnions(stor, 2100, 50000, edges);
+    }
 
     g_LoadProgress->SetCurLPPos(51000);
 

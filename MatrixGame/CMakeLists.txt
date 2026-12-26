@@ -199,7 +199,7 @@ if (NOT MATRIXGAME_BUILD_DLL AND EXISTS ${EOS_SDK_DIR}/Include/eos_sdk.h AND EXI
     endif ()
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/eos-bridge.exe
         COMMAND ${CMAKE_COMMAND} -E env "PATH=${EOS_GXX_BIN}" ${EOS_GXX} -std=c++20 -O2 -I${EOS_SDK_DIR}/Include
-            ${EOS_BRIDGE_SOURCE} ${EOS_DLL} -lws2_32 -static -o ${CMAKE_CURRENT_BINARY_DIR}/eos-bridge.exe
+            ${EOS_BRIDGE_SOURCE} ${EOS_DLL} -lws2_32 -liphlpapi -static -o ${CMAKE_CURRENT_BINARY_DIR}/eos-bridge.exe
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${EOS_DLL} ${CMAKE_CURRENT_BINARY_DIR}
         ${EOS_RUNTIME_COPY}
         DEPENDS ${EOS_BRIDGE_SOURCE}

@@ -160,20 +160,23 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     // The water's reflections of the land and the things on it (refl.hlsl).
     float4 refl = tex2D(Refl, uv);
 #if LABPBR
-    // A smooth surface of a resource pack's _s: what its ray met on the screen (srefl.hlsl), the map's sky where it
-    // went off it; by Fresnel (a metal's in its own colour), the clearer the smoother.
     float4 smooth = tex2D(WorldS, uv);
     float coverage = SpecularCoverage(uv);
     if (smooth.r >= 0.45 && SURFREFL > 0 && d < 1 && coverage > 0) {
         float3 n = normalize(tex2D(WorldN, uv).rgb * 2.0 - 1.0);
         float3 f0 = Reflectance(smooth, solid);
         float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(n, -dir)), 5.0);
-        float3 sky = SkyHorizon.w > 0.5 ? SkyHorizon.rgb : FogColor.rgb;
         float4 met = SurfaceSeen(uv, smooth);
-        float3 seen = sky * (1.0 - saturate(met.a)) + met.rgb;
+        // Scene RGB is premultiplied. A miss leaves the material intact unless the sky fills it.
+        float amount = saturate(met.a);
+#if SKYREFL
+        float skyWeight = (1.0 - amount) * smoothstep(0.0, 0.05, reflect(dir, n).z);
+        met.rgb += ReflectionSky(reflect(dir, n)) * skyWeight;
+        amount += skyWeight;
+#endif
         // (what it reflects takes the place of as much of its own light: a metal's mostly)
         float clear = saturate((smooth.r - 0.45) * 2.5) * SURFREFL * coverage;
-        col = col * (1.0 - Luma(fresnel) * clear) + seen * fresnel * clear;
+        col = col * (1.0 - Luma(fresnel) * clear * amount) + met.rgb * fresnel * clear;
         refl = 0;
     }
 #endif

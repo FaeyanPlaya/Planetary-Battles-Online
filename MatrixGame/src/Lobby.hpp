@@ -30,7 +30,7 @@
 // (rules and start are NetBattle's, sent once the host has loaded the map.)
 namespace Lobby {
 
-constexpr int protocol_version = 14;
+constexpr int protocol_version = 15;
 constexpr int max_people = 16;
 constexpr int default_port = 27960;
 
@@ -68,6 +68,8 @@ struct State {
     bool verified_only = false;  // the host's: only verified personal mods play (BattleRules::Rules::verified_personal)
     int player_limit = 4;        // host's lobby limit, including the host (2..max_people)
     bool cooperative = false;    // shared-side control; only the host changes it
+    bool legacy_rng = false;
+    bool original_damage = false;
     bool operator==(const State &) const = default;
 };
 

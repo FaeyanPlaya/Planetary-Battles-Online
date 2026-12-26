@@ -1,7 +1,7 @@
 // Vanilla+: the game's water, without its repeats. The game's texture is read twice more, turned and at other sizes,
 // drifting their own ways; a slow noise over the world chooses among the three, so no tile is the same as the one
 // beside it; a broad, faint change of brightness over the sea besides. All else as the game draws it (its light, its
-// reflection of the sky, its shore).
+// native water tint, its shore).
 #include "common.hlsl"
 
 float4 main(Water w) {

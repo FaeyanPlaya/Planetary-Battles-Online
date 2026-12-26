@@ -75,6 +75,8 @@ struct State {
     NetLobby::Client client;
     BattleChoice::Bonus bonus = BattleChoice::Bonus::None;
     int page = 0;
+    bool follow_selection = true;
+    int pending_map = -1;
     int people_page = 0;
     std::wstring typed;
     JoinError error = JoinError::None;
@@ -89,6 +91,7 @@ struct State {
     bool side_asked = false;      // --lobby-side asked for
     int kick_asked = -1;          // the host's: the person whose row asks whether to send them away
     std::string map_failed;       // a client's: the host's map file (fingerprint) that came but could not be kept
+    bool bundle_error = false;
     bool mods_view = false;       // the list shows the battle mods
     bool local = false;           // Mode::Host without a network: the AI plays the other sides
     int mods_page = 0;
@@ -283,20 +286,29 @@ void prepare_toggles(double scale) {
 
 // The map file's fingerprint: the same name with other contents must not play together.
 std::string map_hash(const std::wstring &path) {
+    if (const auto kept = MapShare::used_hash(path)) return *kept;
     if (const auto known = map_hashes.find(path); known != map_hashes.end()) return known->second;
-    // A copy the host gave; a map mod's map: its bundle (the map with the mod's files it takes).
-    if (const auto kept = MapShare::used_hash(path)) return map_hashes[path] = *kept;
+    const auto *pack = MapPacks::of_map(MapPacks::installed(), path);
+    // Rediscover loose dependencies even if only a previously absent texture was added.
+    auto files = pack ? std::vector<std::wstring>{} : MapPacks::bundle_files(path);
+    const auto same_sources = [&](const KeptHash &kept) {
+        if (pack) return true;
+        if (files.empty()) return kept.files.size() == 1 && kept.files.front().first == path;
+        return std::equal(files.begin(), files.end(), kept.files.begin(), kept.files.end(),
+                          [](const auto &name, const auto &entry) { return name == entry.first; });
+    };
     load_hashes();
     if (const auto kept = hashes_kept.find(path);
-        kept != hashes_kept.end() && std::all_of(kept->second.files.begin(), kept->second.files.end(),
-                                                 [](const auto &f) { return file_stamp(f.first) == f.second; }))
+        kept != hashes_kept.end() && same_sources(kept->second) &&
+        std::all_of(kept->second.files.begin(), kept->second.files.end(),
+                    [](const auto &f) { return file_stamp(f.first) == f.second; }))
         return map_hashes[path] = kept->second.hash;
     const auto began = std::chrono::steady_clock::now();
     KeptHash fresh;
-    if (const MapPacks::Pack *pack = MapPacks::of_map(MapPacks::installed(), path)) {
-        const auto files = MapPacks::bundle_files(path);
+    if (pack || !files.empty()) {
+        if (pack) files = MapPacks::bundle_files(path);
         for (const std::wstring &file : files) {
-            const std::wstring full = (std::filesystem::path(pack->folder) / file).wstring();
+            const std::wstring full = pack ? (std::filesystem::path(pack->folder) / file).wstring() : file;
             fresh.files.emplace_back(full, file_stamp(full));
         }
         const auto bundle = MapPacks::bundle(path, files);
@@ -523,12 +535,13 @@ std::vector<Lobby::ModRef> mod_refs(const std::vector<std::string> &ids) {
     return refs;
 }
 
-LobbyModel::Screen screen(State &s) {
+// Input can arrive in bursts before the next draw. Only the final selection needs a preview and file checks.
+LobbyModel::Screen map_list(const State &s) {
     LobbyModel::Screen view;
     view.language = s.language;
     view.host = s.mode == Mode::Host;
     view.local = s.local;
-    for (std::size_t i = 0; i < s.maps.size(); ++i)
+    for (std::size_t i = 0; view.host && i < s.maps.size(); ++i)
         view.maps.push_back({s.names[i], s.sides[i] < 0 ? -1 : MapSides::count(unsigned(s.sides[i]))});
     view.sort = map_sort;
     view.order = LobbyModel::map_order(view.maps, map_sort);
@@ -536,11 +549,20 @@ LobbyModel::Screen screen(State &s) {
     view.people = st.people;
     view.player_limit = st.player_limit;
     view.cooperative = st.cooperative;
+    view.selected = view.host ? selected(s) : -1;
+    return view;
+}
+
+LobbyModel::Screen screen(State &s) {
+    auto view = map_list(s);
+    const auto &st = lobby(s);
     view.people_page = std::clamp(s.people_page, 0, LobbyModel::people_page_count(view) - 1);
     view.you = view.host ? 0 : s.client.you();
     view.ai_resources = st.ai_resources;
     view.manual_control = st.manual_control;
     view.manual_bonus = st.manual_bonus;
+    view.legacy_rng = st.legacy_rng;
+    view.original_damage = st.original_damage;
     view.delay = st.delay;
     view.auto_delay = st.auto_delay;
     view.dropped_ai = st.dropped_ai;
@@ -566,15 +588,21 @@ LobbyModel::Screen screen(State &s) {
     view.mods_view = s.mods_view;
     view.mods_page = std::clamp(s.mods_page, 0, LobbyModel::mods_page_count(view) - 1);
     view.scale = LobbyModel::scale_for(g_ScreenX, g_ScreenY);
-    view.selected = selected(s);
-    if (view.selected < 0 && !st.map.empty()) view.missing_map = std::filesystem::path(st.map).stem().wstring();
-    if (!view.host && view.selected >= 0 && !st.map_hash.empty())
-        view.map_differs = map_hash(s.maps[view.selected].path) != st.map_hash;
-    view.map_problem = map_problem(s, view.selected, view.map_differs);
-    if (!view.host) {
+    view.preparing = !st.map_hash.empty();
+    if (view.host) {
+        view.map_problem = map_problem(s, view.selected, false);
+        view.map_failed = s.bundle_error;
+    }
+    else if (!st.map.empty()) {
+        std::wstring name;
+        try { name = utils::to_wstring(s.client.caption()); } catch (...) {}
+        if (name.empty()) name = std::filesystem::path(st.map).stem().wstring();
+        view.maps = {{name, MapSides::count(s.client.sides())}};
+        view.order = {0};
+        view.selected = 0;
         view.map_progress = s.client.map_progress();
         view.map_failed = s.client.map_refused() || (!st.map_hash.empty() && s.map_failed == st.map_hash) ||
-                          st.map_hash.empty() || !MapCatalog::valid_path(st.map);
+                          !MapCatalog::valid_path(st.map);
     }
     view.page = view.host ? s.page : LobbyModel::page_of(LobbyModel::row_of(view, view.selected));
     // A room's host is reached through Epic: its eos:<id> means nothing to a person.
@@ -584,9 +612,14 @@ LobbyModel::Screen screen(State &s) {
     view.loading = !view.host && s.client.phase() == NetLobby::Client::Phase::Loading;
     if (s.kick_asked >= int(st.people.size())) s.kick_asked = -1;  // (that person left meanwhile)
     view.kick_asked = view.host ? s.kick_asked : -1;
-    MapPreview::show(view.selected >= 0 ? MapPreview::source(s.maps[view.selected]) : std::wstring{},
-                     {LobbyModel::px(view.scale, LobbyModel::Layout::preview_width),
-                      LobbyModel::px(view.scale, LobbyModel::Layout::preview_height)});
+    const SettingsModel::Resolution box{LobbyModel::px(view.scale, LobbyModel::Layout::preview_width),
+                                        LobbyModel::px(view.scale, LobbyModel::Layout::preview_height)};
+    if (view.host) {
+        MapPreview::show(view.selected >= 0 ? MapPreview::source(s.maps[view.selected]) : std::wstring{}, box);
+        if (!s.local && !s.host.has_preview() && view.selected >= 0 && map_sides(s, view.selected))
+            s.host.preview(utils::from_wstring(s.names[view.selected]), MapPreview::thumbnail());
+    }
+    else MapPreview::show_thumbnail(s.client.thumbnail(), box);
     view.preview = MapPreview::size();
     view.text_width = [](const std::wstring &text, const wchar_t *font) {
         return int(Text::GetFont(g_D3DD, font).CalcTextWidth(text));
@@ -677,12 +710,15 @@ void save_text(const wchar_t *file, const std::wstring &text) {
 const wchar_t *settings_file(const State &s) { return s.local ? L"CFG\\local-settings.txt" : L"CFG\\lobby-settings.txt"; }
 
 std::string settings_text(const Lobby::State &st) {
-    return std::format("ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} limit={} coop={}", st.ai_resources,
+    return std::format("ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} limit={} coop={} legacy_rng={} original_damage={}", st.ai_resources,
                        st.manual_control ? 1 : 0, st.manual_bonus ? 1 : 0, st.delay, st.dropped_ai ? 1 : 0,
-                       st.auto_resync ? 1 : 0, st.delay_follows ? 1 : 0, st.player_limit, st.cooperative ? 1 : 0);
+                       st.auto_resync ? 1 : 0, st.delay_follows ? 1 : 0, st.player_limit, st.cooperative ? 1 : 0,
+                       int(st.legacy_rng), int(st.original_damage));
 }
 
 void load_settings(State &s) {
+    s.host.set_simulation(s.values.random == random::Mode::LegacyCRT,
+                          s.values.delayed_damage == StandaloneSettings::DamageAttribution::Original);
     if (s.options.lobby_start > 0) return;  // a test's lobby (--lobby-start): its command line only
     std::ifstream in{std::filesystem::path(settings_file(s))};
     std::string line;
@@ -694,6 +730,7 @@ void load_settings(State &s) {
     const auto st = s.host.state();
     const auto get = [&](const char *key, int fallback) { return v.contains(key) ? v[key] : fallback; };
     s.host.set_ai_resources(std::clamp(get("ai", st.ai_resources), 0, BattleRules::max_ai_resources));
+    s.host.set_simulation(get("legacy_rng", st.legacy_rng) != 0, get("original_damage", st.original_damage) != 0);
     s.host.set_manual(get("manual", st.manual_control) != 0, get("manual_bonus", st.manual_bonus) != 0);
     s.host.set_player_limit(std::clamp(get("limit", st.player_limit), 2, Lobby::max_people));
     s.host.set_cooperative(get("coop", st.cooperative) != 0);
@@ -749,6 +786,13 @@ void start_host() {
     LobbyModel::Screen view = screen(s);
     if (!LobbyModel::can_start(view)) return;
     const auto &st = s.host.state();
+    if (!s.local && !s.host.map_ready()) {
+        if (!s.host.preparing()) {
+            s.bundle_error = !s.host.prepare_map(pack_ref(s.maps[view.selected]));
+            s.dirty = true;
+        }
+        return;
+    }
     const auto seed = s.options.seed.value_or(static_cast<std::uint32_t>(std::time(nullptr)));
     // Coinciding choices are drawn now, with the battle's seed.
     const std::vector<int> sides = resolve_sides(st, map_sides(s, view.selected), seed);
@@ -844,17 +888,34 @@ void connect() {
     s.dirty = true;
 }
 
-void select_map(State &s, int index) {
-    if (!LobbyModel::offered(screen(s), index)) return;
-    s.host.set_map(s.maps[index].path, map_sides(s, index), map_hash(s.maps[index].path), pack_ref(s.maps[index]));
+void set_host_map(State &s, int index) {
+    const auto &map = s.maps[index];
+    s.bundle_error = false;
+    s.host.set_map(map.path, map_sides(s, index));
+    s.follow_selection = true;
     s.dirty = true;
+}
+
+// Publish only the last map in a burst, before polling peers or handling a different action.
+void commit_navigation(State &s) {
+    if (s.pending_map < 0) return;
+    set_host_map(s, s.pending_map);
+    s.pending_map = -1;
+}
+
+bool map_available(State &s, LobbyModel::Screen &view, int index) {
+    if (view.maps[index].capacity < 0) {
+        read_sides(s, index);
+        view.maps[index].capacity = MapSides::count(map_sides(s, index));
+    }
+    return LobbyModel::offered(view, index);
 }
 
 // This person's next choice in that direction on the lobby's map: any (0), then its playable sides.
 // Others may have chosen the same side: the start draws among them.
 void cycle_side(State &s, int delta) {
     const auto view = screen(s);
-    const unsigned playable = map_sides(s, view.selected);
+    const unsigned playable = view.host ? map_sides(s, view.selected) : s.client.sides();
     const auto &people = lobby(s).people;
     if (!playable || view.you < 0 || view.you >= int(people.size())) return;
     const int current = people[view.you].side;
@@ -871,10 +932,11 @@ void cycle_side(State &s, int delta) {
 // The next offered map from the lobby's one in this direction down the list.
 void move_map(State &s, int delta) {
     if (!s.local && !s.host.state().cooperative && s.host.people() > 4) return;
-    const auto view = screen(s);
-    for (int row = LobbyModel::row_of(view, view.selected) + delta; row >= 0 && row < int(s.maps.size()); row += delta) {
-        if (!LobbyModel::offered(view, view.order[row])) continue;
-        select_map(s, view.order[row]);
+    auto view = map_list(s);
+    const int current = s.pending_map >= 0 ? s.pending_map : view.selected;
+    for (int row = LobbyModel::row_of(view, current) + delta; row >= 0 && row < int(s.maps.size()); row += delta) {
+        if (!map_available(s, view, view.order[row])) continue;
+        s.pending_map = view.order[row];
         s.page = LobbyModel::page_of(row);
         return;
     }
@@ -888,7 +950,8 @@ void page_mods(State &s, int delta) {
 
 // The host's list shows the page with the lobby's map.
 void page_to_selected(State &s) {
-    const auto view = screen(s);
+    s.follow_selection = true;
+    const auto view = map_list(s);
     if (view.selected >= 0) s.page = LobbyModel::page_of(LobbyModel::row_of(view, view.selected));
 }
 
@@ -976,7 +1039,7 @@ void primary(State &s) {
         return;
     }
     const auto view = screen(s);
-    if (view.loading || !view.missing_map.empty() ||
+    if (view.loading || view.map_failed || !view.missing_map.empty() ||
         (!s.client.ready() && (view.map_differs || !LobbyModel::offered(view, view.selected) || !LobbyModel::mods_fine(view) ||
                                !LobbyModel::map_fine(view))))
         return;
@@ -1006,6 +1069,7 @@ void share_map(State &s) {
     }
     lgr.notice("Lobby: the host's map {} is read from its copy {}")(utils::from_wstring(st.map), st.map_hash);
     map_hashes.erase(st.map);
+    map_lacks.erase(st.map);
     sides_read.erase(st.map);
     if (index >= 0) {
         s.sides[std::size_t(index)] = -1;
@@ -1065,15 +1129,25 @@ void track_client(State &s) {
     }
     if (phase == Phase::InLobby && s.mode == Mode::Join) {
         s.mode = Mode::Client;
+        s.mods_view = true;
         s.host_address = s.typed;
         save_address(s.typed);
         lgr.notice("Lobby: joined as person {}")(s.client.you() + 1);
         s.dirty = true;
     }
     if (s.mode != Mode::Client || phase != Phase::InLobby) return;
-    share_map(s);
+    const auto &st = s.client.state();
+    if (st.map_hash.empty()) s.map_failed.clear();
+    else {
+        share_map(s);
+        const int index = selected(s);
+        if (index >= 0 && map_hash(s.maps[index].path) == st.map_hash) {
+            if (map_problem(s, index, false).kind == LobbyModel::MapProblem::Kind::None) s.client.confirm_map();
+            else s.map_failed = st.map_hash;
+        }
+    }
     const auto view = screen(s);
-    const bool can_ready = view.missing_map.empty() && !view.map_differs && LobbyModel::offered(view, view.selected) &&
+    const bool can_ready = !view.map_failed && view.missing_map.empty() && !view.map_differs && LobbyModel::offered(view, view.selected) &&
                            LobbyModel::mods_fine(view) && LobbyModel::map_fine(view);
     if (!can_ready) s.auto_ready_map.clear();
     if (s.client.ready() && !can_ready) s.client.set_ready(false);
@@ -1087,15 +1161,23 @@ void track_client(State &s) {
 
 void poll_network(State &s) {
     if (s.mode == Mode::Host) {
+        commit_navigation(s);
         if (s.host.poll()) s.dirty = true;
         for (const auto &event : s.host.take_events()) lgr.notice("Lobby: {}")(event);
         const int map = selected(s);
-        if (s.options.lobby_start > 0 && s.host.people() >= s.options.lobby_start && map >= 0 && s.sides[map] >= 0 &&
+        if (s.host.preparing()) {
+            if (!LobbyModel::can_start(screen(s))) {
+                s.host.cancel_map();
+                s.dirty = true;
+            }
+            else if (s.host.map_ready()) start_host();
+        }
+        else if (!s.bundle_error && s.options.lobby_start > 0 && s.host.people() >= s.options.lobby_start && map >= 0 && s.sides[map] >= 0 &&
             (!s.options.lobby_side || s.side_asked) &&
             LobbyModel::can_start(screen(s)))
             start_host();
         if (state) keep_settings(s);
-        if (s.room && state) {
+        if (state && s.room) {
             // The browser reports the host's lobby capacity, not the current map's side count. In
             // cooperative mode several people share a side, so a four-side map can hold more than four.
             const int most = s.host.state().player_limit;
@@ -1240,7 +1322,7 @@ void paste(State &s) {
 void first_choices(State &s, const StandaloneSettings::Values &values, const NetBattle::Options &options) {
     const std::wstring map = lobby_map(options, values);
     if (const int index = MapCatalog::find(s.maps, map); index >= 0) {
-        s.host.set_map(s.maps[index].path, map_sides(s, index), map_hash(s.maps[index].path), pack_ref(s.maps[index]));
+        set_host_map(s, index);
         page_to_selected(s);
     }
     s.host.set_manual(options.manual_control != 0, options.manual_bonus != 0);  // --net-manual (tests)
@@ -1356,7 +1438,11 @@ void takt() {
     poll_network(s);
     if (!state) return;  // a battle started
     // The lobby's map first, then the rest a little every frame.
-    if (const int index = selected(s); index >= 0) {
+    if (s.mode == Mode::Client && s.options.lobby_side && !s.side_asked && s.client.sides()) {
+        s.side_asked = true;
+        s.client.set_side(s.options.lobby_side);
+    }
+    if (const int index = selected(s); s.mode == Mode::Host && index >= 0) {
         read_sides(s, std::size_t(index));
         if (s.mode == Mode::Host) s.host.set_map_sides(map_sides(s, index));  // side choices need them
         if (s.options.lobby_side && !s.side_asked && map_sides(s, index) && s.mode != Mode::Join) {
@@ -1376,7 +1462,7 @@ void takt() {
         save_sides();  // all read: the next lobby (and run) need not
     }
     // By people, rows move while the maps are read: the host's page follows the lobby's map.
-    if (reading && LobbyModel::by_people(map_sort) && s.mode == Mode::Host) page_to_selected(s);
+    if (reading && s.follow_selection && LobbyModel::by_people(map_sort) && s.mode == Mode::Host) page_to_selected(s);
     if (s.dirty) rebuild();
 }
 
@@ -1384,6 +1470,7 @@ bool keyboard(uint8_t vk, bool down) {
     if (!active()) return false;
     State &s = *state;
     if (!s.actions.accept(vk, down)) return true;
+    if (vk != VK_UP && vk != VK_DOWN) commit_navigation(s);
     if (ModInfoWindow::open()) {  // a mod's window or its question: nothing else happens meanwhile
         ModInfoWindow::key(vk);
         return true;
@@ -1443,6 +1530,7 @@ bool keyboard(uint8_t vk, bool down) {
         case '1': case '2': case '3': set_bonus(s, vk - '1'); break;
         case 'S': cycle_side(s, 1); break;
         case 'M':
+            if (s.mode != Mode::Host) break;
             s.mods_view = !s.mods_view;
             s.dirty = true;
             break;
@@ -1453,8 +1541,9 @@ bool keyboard(uint8_t vk, bool down) {
                 if (s.mode == Mode::Host) move_map(s, vk == VK_UP ? -1 : 1);
             }
             else if (s.mode == Mode::Host) {
-                const auto view = screen(s);
+                const auto view = map_list(s);
                 if (view.cooperative || int(view.people.size()) <= 4) {
+                    s.follow_selection = false;
                     s.page = std::clamp(s.page + (vk == VK_LEFT ? -1 : 1), 0, LobbyModel::page_count(view) - 1);
                     s.dirty = true;
                 }
@@ -1468,6 +1557,7 @@ bool keyboard(uint8_t vk, bool down) {
 bool mouse_down(int x, int y) {
     if (!active()) return false;
     State &s = *state;
+    commit_navigation(s);
     if (ModInfoWindow::open()) {  // any click closes a mod's window; a question takes its buttons only
         ModInfoWindow::click(x, y);
         return true;
@@ -1503,7 +1593,7 @@ bool mouse_down(int x, int y) {
         else if (action == -1) shutdown();
         return true;
     }
-    const auto view = screen(s);
+    auto view = screen(s);
     // The lobby is drawn larger than its grid: the hit is in the grid's units.
     const auto target = LobbyModel::hit(view, int(std::floor(x / view.scale)), int(std::floor(y / view.scale)));
     if (target.person < 0 && !target.kick && s.kick_asked >= 0) {  // a click elsewhere: not asking any more
@@ -1513,7 +1603,7 @@ bool mouse_down(int x, int y) {
     if (target.action == 1) primary(s);
     else if (target.action == -1) shutdown();
     else if (target.action == 3) ask_host_password(s);
-    else if (target.action == 2) {
+    else if (target.action == 2 && s.mode == Mode::Host) {
         s.mods_view = !s.mods_view;
         s.dirty = true;
     }
@@ -1556,8 +1646,11 @@ bool mouse_down(int x, int y) {
         s.dirty = true;
         return true;
     }
-    else if (target.map >= 0) select_map(s, target.map);
+    else if (target.map >= 0) {
+        if (map_available(s, view, target.map)) set_host_map(s, target.map);
+    }
     else if (target.page) {
+        s.follow_selection = false;
         s.page = std::clamp(s.page + target.page, 0, LobbyModel::page_count(view) - 1);
         s.dirty = true;
     }
@@ -1583,6 +1676,8 @@ bool mouse_down(int x, int y) {
         else if (target.manual == 3) s.host.set_dropped_ai(!st.dropped_ai);
         else if (target.manual == 4) s.host.set_auto_resync(!st.auto_resync);
         else if (target.manual == 5) s.host.set_delay_follows(!st.delay_follows);
+        else if (target.manual == 6) s.host.set_simulation(!st.legacy_rng, st.original_damage);
+        else if (target.manual == 7) s.host.set_simulation(st.legacy_rng, !st.original_damage);
         else if (st.manual_control) s.host.set_manual(true, !st.manual_bonus);
         s.dirty = true;
     }

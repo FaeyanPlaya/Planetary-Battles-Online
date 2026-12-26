@@ -29,7 +29,9 @@ HRESULT CMatrixSampleStateManager::SetState(DWORD sampler, D3DSAMPLERSTATETYPE t
 }
 
 bool CMatrixSampleStateManager::EligibleForAnisotropy(D3DSAMPLERSTATETYPE type) {
-    return (type == D3DSAMP_MIPFILTER) || (type == D3DSAMP_MAGFILTER) || (type == D3DSAMP_MINFILTER);
+    // Mip levels use point or linear filtering even with anisotropic minification.
+    return (type == D3DSAMP_MINFILTER && (g_D3DDCaps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC)) ||
+           (type == D3DSAMP_MAGFILTER && (g_D3DDCaps.TextureFilterCaps & D3DPTFILTERCAPS_MAGFANISOTROPIC));
 }
 
 CMatrixSampleStateManager g_Sampler;

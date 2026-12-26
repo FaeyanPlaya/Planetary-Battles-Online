@@ -19,7 +19,6 @@ class CMatrixHint;
 #define DCON_ACTIVE SETBIT(0)
 #define DCON_CURSOR SETBIT(1)
 #define DCON_SHIFT  SETBIT(2)
-#define DCON_FORMATION_TEMPLATES SETBIT(3)
 
 #define DEV_CONSOLE_CURSOR_FLASH_PERIOD 300
 
@@ -34,8 +33,6 @@ class CDevConsole : public CMain {
 
     int m_NextTime;
     int m_Time;
-    CMatrixHint *m_FormationHint = nullptr;
-    std::wstring m_FormationMarkup;
 
 public:
     CDevConsole(void);
@@ -43,9 +40,6 @@ public:
 
     bool IsActive(void) const { return FLAG(m_Flags, DCON_ACTIVE); }
     void SetActive(bool active);
-    void OpenFormationTemplates();
-    void UpdateFormationTemplates();
-    bool FormationClick(int x, int y);
 
     void ShowHelp(void);
 

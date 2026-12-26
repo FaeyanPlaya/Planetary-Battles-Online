@@ -24,4 +24,8 @@ SettingsModel::Resolution size();
 // Also frees the pixels, which come from the tracked heap and must be released before its teardown.
 void release();
 
+// A bounded opaque RGB thumbnail. No client-side image codec or map file is needed.
+std::string thumbnail();
+void show_thumbnail(const std::string &pixels, SettingsModel::Resolution box);
+
 }  // namespace MapPreview

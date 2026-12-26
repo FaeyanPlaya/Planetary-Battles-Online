@@ -56,13 +56,11 @@ enum class Row {
     StaticBatch,
     Instancing,
     Occlusion,
-    FarView, ShadowDistance, EffectDistance, TrimHidden, ModelDetail,
+    FarView, ShadowDistance, EffectDistance, TrimHidden, ModelDetail, TerrainFixes, SmoothNormals, SmoothLighting, SimpleWater,
     Back,
     GameplayGroup,
     CameraSpeed,
     PilotNames,
-    RandomGenerator,
-    DelayedDamage,
     Keys,            // opens the keys page (18, key rebinding)
     Mods,            // opens the mods page, this person's own mods (the rows after it)
     InterfaceFixes,  // interface (a mod of the mods folder): grey and Off while it is not there
@@ -310,7 +308,8 @@ private:
     int m_GraphicsTop = 0;
     std::vector<int> m_GraphicsOrder = {
         int(Row::DisplayGroup), int(Row::Resolution), int(Row::WindowMode), int(Row::FullscreenMode),
-        int(Row::GraphicsGroup), int(Row::FarView), int(Row::ShadowDistance), int(Row::EffectDistance), int(Row::ModelDetail), int(Row::StencilShadows), int(Row::ProjectedShadows), int(Row::RobotShadows),
+        int(Row::GraphicsGroup), int(Row::FarView), int(Row::ShadowDistance), int(Row::EffectDistance), int(Row::ModelDetail), int(Row::TerrainFixes),
+        int(Row::SmoothNormals), int(Row::SmoothLighting), int(Row::SimpleWater), int(Row::StencilShadows), int(Row::ProjectedShadows), int(Row::RobotShadows),
         int(Row::Skybox), int(Row::Shaders), int(Row::ResourcePacks),
         int(Row::PerformanceGroup), int(Row::MaxFps), int(Row::VSync), int(Row::SceneThreads), int(Row::StaticBatch), int(Row::Instancing), int(Row::Occlusion), int(Row::TrimHidden),
         int(Row::ShowFps), int(Row::RenderStats), -1, int(Row::Back)};

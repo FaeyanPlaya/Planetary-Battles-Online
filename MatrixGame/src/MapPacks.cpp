@@ -22,6 +22,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <cstring>
 
 namespace MapPacks {
@@ -271,25 +272,27 @@ void merge_textures(Base::CBlockPar &textures, Base::CBlockPar &data,
 }
 
 namespace {
-std::vector<Pack> g_received;
+std::map<std::wstring, Pack> g_received;
 }
 
 void receive(const std::wstring &map_path, const std::wstring &folder) {
     // The map is <path>\DATA\Maps\<file>: its pack's path is what comes before.
     const std::wstring folded_map = folded(map_path);
     const auto at = folded_map.rfind(L"\\" + folded(maps_folder) + L"\\");
-    if (at == std::wstring::npos) return;
+    if (at == std::wstring::npos) {
+        g_received[folded_map] = {"", {}, folder, {}};
+        return;
+    }
     const std::wstring path = map_path.substr(0, at);
     const std::string id = Mods::id_of(std::filesystem::path(path).filename().wstring());
     if (id.empty()) return;
-    std::erase_if(g_received, [&](const Pack &p) { return folded(p.path) == folded(path); });
-    g_received.push_back({id, std::filesystem::path(path).filename().wstring(), folder, path});
+    g_received[folded_map] = {id, std::filesystem::path(path).filename().wstring(), folder, path};
 }
 
 void forget_received() { g_received.clear(); }
 
 const Pack *for_map(std::wstring_view map_path) {
-    if (const Pack *pack = of_map(g_received, map_path)) return pack;
+    if (auto it = g_received.find(folded(map_path)); it != g_received.end()) return &it->second;
     return of_map(installed(), map_path);
 }
 
@@ -300,6 +303,10 @@ const Pack *use_for(std::wstring_view map_path) {
         return nullptr;
     }
     Base::CFile::SetSearchRoots({pack->folder});
+    if (pack->id.empty()) {
+        lgr.notice("Received map resources: {}")(utils::from_wstring(pack->folder));
+        return pack;
+    }
     const std::filesystem::path root(pack->folder);
     for (const wchar_t *language : {L"Rus", L"Eng"}) {
         const auto cache = root / L"CFG" / language / L"Robots" / L"cache.txt";
@@ -509,23 +516,27 @@ bool carried(std::wstring_view path) {
 
 std::vector<std::wstring> bundle_files(const std::wstring &map_path) {
     const Pack *pack = of_map(installed(), map_path);
-    if (!pack) return {};
+    std::error_code ec;
+    // Stock maps live in archives. Only inspect standalone maps installed on disk.
+    if (!pack && (!safe(map_path) || !folded(map_path).starts_with(folded(MapCatalog::folder) + L"\\") ||
+                  !std::filesystem::is_regular_file(map_path, ec))) return {};
     std::vector<std::wstring> strings;
     std::map<std::wstring, std::wstring> properties;
     if (!map_tables(map_path, strings, properties)) return {};
-    std::vector<std::wstring> files{std::wstring(maps_folder) + L"\\" + std::filesystem::path(map_path).filename().wstring()};
+    std::vector<std::wstring> files{pack ? std::wstring(maps_folder) + L"\\" + std::filesystem::path(map_path).filename().wstring()
+                                         : map_path};
+    std::set<std::wstring> seen;
     const auto add = [&](std::wstring file) {
-        if (std::find_if(files.begin(), files.end(), [&](const std::wstring &f) { return folded(f) == folded(file); }) == files.end())
-            files.push_back(std::move(file));
+        if (seen.insert(folded(file)).second) files.push_back(std::move(file));
     };
-    const std::filesystem::path root(pack->folder);
-    for (const wchar_t *file : {L"CFG\\Rus\\Robots\\cache.txt", L"CFG\\Eng\\Robots\\cache.txt", L"CFG\\Rus\\Lang.dat", L"CFG\\Eng\\Lang.dat"}) {
+    const std::filesystem::path root = pack ? pack->folder : L"";
+    if (pack) for (const wchar_t *file : {L"CFG\\Rus\\Robots\\cache.txt", L"CFG\\Eng\\Robots\\cache.txt", L"CFG\\Rus\\Lang.dat", L"CFG\\Eng\\Lang.dat"}) {
         std::error_code error;
         if (std::filesystem::is_regular_file(root / file, error)) add(file);
     }
-    // Every resource as the loader finds it with the pack searched first: those in the pack's folder go.
+    // Include optional gloss maps as well as required models and textures.
     std::vector<Resource> wanted = required(strings, true);
-    for (const wchar_t *language : {L"Rus", L"Eng"}) {
+    if (pack) for (const wchar_t *language : {L"Rus", L"Eng"}) {
         std::error_code error;
         const auto cache = root / L"CFG" / language / L"Robots" / L"cache.txt";
         if (!std::filesystem::is_regular_file(cache, error)) continue;
@@ -554,40 +565,40 @@ std::vector<std::wstring> bundle_files(const std::wstring &map_path) {
         }
         break;
     }
-    const auto roots = Base::CFile::SearchRoots();
-    Base::CFile::SetSearchRoots({pack->folder});
-    const std::wstring prefix = folded(pack->folder) + L"\\";
+    // Personal resource packs and files in game archives are not map dependencies to send.
+    Base::CFile::WithoutPacks without_packs;
+    const std::wstring prefix = pack ? pack->folder + L"\\" : L"";
     for (const Resource &r : wanted) {
+        if (!safe(r.name)) continue;
         std::wstring file;
-        if (Base::CFile::FileExist(file, r.name.c_str(), r.model ? nullptr : CacheExtsTex) && folded(file).starts_with(prefix))
-            add(file.substr(prefix.size()));
+        if (!Base::CFile::FileExist(file, (prefix + r.name).c_str(), r.model ? nullptr : CacheExtsTex) ||
+            !folded(file).starts_with(folded(prefix)) || !std::filesystem::is_regular_file(file, ec)) continue;
+        const auto relative = file.substr(prefix.size());
+        if (safe(relative) && carried(relative) && (pack || folded(relative).starts_with(L"matrix\\"))) add(relative);
     }
-    Base::CFile::SetSearchRoots(roots);
+    if (!pack && files.size() == 1) return {};
     return files;
 }
 
 std::optional<std::string> bundle(const std::wstring &map_path) {
-    return bundle(map_path, of_map(installed(), map_path) ? bundle_files(map_path) : std::vector<std::wstring>{});
+    return bundle(map_path, bundle_files(map_path));
 }
 
 std::optional<std::string> bundle(const std::wstring &map_path, const std::vector<std::wstring> &files) {
-    static std::wstring last_path;
-    static std::string last;
-    if (!last_path.empty() && folded(last_path) == folded(map_path)) return last;
+    if (files.empty()) return std::nullopt;
     const Pack *pack = of_map(installed(), map_path);
-    if (!pack) return std::nullopt;
+    const std::filesystem::path root = pack ? pack->folder : L"";
     std::string out(bundle_magic);
     for (const std::wstring &file : files) {
-        const auto bytes = file_bytes(std::filesystem::path(pack->folder) / file);
+        const auto bytes = file_bytes(root / file);
         if (!bytes) return std::nullopt;
-        const std::string name = utils::from_wstring(file);
+        const std::string name = utils::from_wstring(!pack && file == map_path
+            ? std::wstring(maps_folder) + L"\\" + std::filesystem::path(file).filename().wstring() : file);
         put_u32(out, std::uint32_t(name.size()));
         out += name;
         put_u64(out, bytes->size());
         out += *bytes;
     }
-    last_path = map_path;
-    last = out;
     return out;
 }
 
@@ -644,11 +655,11 @@ void log_missing() {
     int lacking = 0;
     std::size_t largest = 0;
     for (const auto &map : maps) {
-        if (!map.pack.empty() || of_map(installed(), map.path)) {
-            const auto b = bundle(map.path);
+        if (const auto sources = bundle_files(map.path); !sources.empty()) {
+            const auto b = bundle(map.path, sources);
             const std::size_t size = b ? b->size() : 0;
             largest = std::max(largest, size);
-            lgr.notice("Map check: {} bundle {} files, {} bytes")(utils::from_wstring(map.path), bundle_files(map.path).size(), size);
+            lgr.notice("Map check: {} bundle {} files, {} bytes")(utils::from_wstring(map.path), sources.size(), size);
         }
         const auto files = missing(map.path, 1000);
         if (files.empty()) continue;

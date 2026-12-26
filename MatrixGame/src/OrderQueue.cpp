@@ -3,6 +3,7 @@
 
 #include "MatrixMap.hpp"
 #include "MatrixRobot.hpp"
+#include "MatrixObjectBuilding.hpp"
 #include "MatrixSide.hpp"
 #include "Mods.hpp"
 #include "BattleNotice.hpp"
@@ -114,6 +115,14 @@ void OrderQueue::Submit(Commands::Command command, CMatrixSideUnit &side) {
         if (auto *robot = FindRobot(order.side, member.id))
             robots.push_back(robot);
     random::CosmeticScope cosmetic;
+    if (order.type == Commands::Type::Capture) {
+        auto *target = Commands::find(order.target);
+        if (target && target->IsLiveBuilding()) {
+            const auto &p = target->AsBuilding()->m_Pos;
+            CMatrixEffect::CreateMoveto({p.x, p.y, g_MatrixMap->GetZ(p.x, p.y) + 2.f});
+        }
+        return;
+    }
     for (const auto &point : side.FormationState().Preview(side, robots, order)) {
         const float x = GLOBAL_SCALE_MOVE * (point.x + ROBOT_MOVECELLS_PER_SIZE / 2);
         const float y = GLOBAL_SCALE_MOVE * (point.y + ROBOT_MOVECELLS_PER_SIZE / 2);

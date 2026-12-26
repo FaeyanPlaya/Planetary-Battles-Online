@@ -351,7 +351,11 @@ struct Battle {
     // The delay during the battle (host): pings every half second, the round trips of each peer, since when a lower
     // delay would do.
     int ping_id = 0;
+    Time last_poll{}, report_at{}, last_local_stall{};
+    int poll_gap = 0, pump_ms = 0, frame_ms = 0, max_rtt = 0, replies = 0, spikes = 0, raises = 0;
+    size_t max_queue = 0;
     Time last_ping{};
+    Time host_message{};
     std::map<int, Time> pings_sent;
     BattleDelay::Recovery delay_recovery;
     Time rtt_noted{};
@@ -445,6 +449,8 @@ void route(Battle &b) {
 
 // Host: raise promptly on sustained application RTT; lower one turn after five stable seconds.
 // Recovery requires fresh samples from every active peer and excludes pings sent during loading.
+auto latency_tick() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 void watch_delay(Battle &b) {
     const auto t = std::chrono::steady_clock::now();
     if (!b.session.started() || b.decided) return;
@@ -453,7 +459,12 @@ void watch_delay(Battle &b) {
         const auto sent = b.pings_sent.find(id);
         if (sent == b.pings_sent.end() || sent->second < b.delay_watch_from) continue;
         const int rtt = int(std::chrono::duration_cast<std::chrono::milliseconds>(t - sent->second).count());
-        b.delay_recovery.observe(peer, rtt, t);
+        ++b.replies;
+        b.max_rtt = std::max(b.max_rtt, rtt);
+        if (rtt >= 500) ++b.spikes;
+        const bool stalled = b.last_local_stall > sent->second;
+        note(b, std::format("latency rx={} peer={} app_ms={} tick={} local_stall={}", id, peer, rtt, latency_tick(), int(stalled)));
+        b.delay_recovery.observe(peer, rtt, t, stalled);
         if (rtt >= 500 && t - b.rtt_noted >= std::chrono::seconds(5)) {
             note(b, std::format("slow application RTT: peer={} ping={} rtt={} ms, host longest frame={} ms, waiting frames={}",
                                 peer, id, rtt, b.slowest_frame, b.stalled_frames));
@@ -463,6 +474,7 @@ void watch_delay(Battle &b) {
     if (t - b.last_ping >= std::chrono::milliseconds(500)) {
         b.last_ping = t;
         b.pings_sent[++b.ping_id] = t;
+        note(b, std::format("latency tx={} tick={}", b.ping_id, latency_tick()));
         b.session.ping(b.ping_id, b.least_lead == INT_MAX ? -1 : b.least_lead);
         b.least_lead = INT_MAX;
         std::erase_if(b.pings_sent, [&](const auto &p) { return t - p.second > std::chrono::seconds(10); });
@@ -478,6 +490,9 @@ void watch_delay(Battle &b) {
     if (decision.turns != now) {
         note(b, std::format("application RTT typical={} peak={} ms, all peers fresh={}: battle delay {} -> {} ms",
                             decision.typical_ms, decision.peak_ms, decision.complete, now * turn, decision.turns * turn));
+        if (decision.turns > now) ++b.raises;
+        note(b, std::format("latency reason={} tick={} floor_ms={}",
+                            decision.turns > now ? "median" : "stable_5of6_5s", latency_tick(), least * turn));
         b.session.set_delay(decision.turns);
     }
 }
@@ -574,7 +589,8 @@ std::optional<BattleSnapshot::Identity> snapshot_identity(const Battle &b) {
         if (!map) return std::nullopt;
         hash = MapShare::fingerprint(*map);
     }
-    return BattleSnapshot::Identity{battle_id(b), GameData::build_fingerprint(),
+    return BattleSnapshot::Identity{std::format("{}-{}-{}", battle_id(b), int(b.start.rules.random),
+                                                     int(b.start.rules.delayed_damage_original)), GameData::build_fingerprint(),
                                     GameData::data_fingerprint(), std::move(hash)};
 }
 
@@ -781,6 +797,9 @@ bool take_member(Battle &b, Battle::Back &back, const std::string &line) {
     }
     link.send_line(std::format("relay {}", b.start.side));
     if (const std::string address = link.remote_address(); !address.empty()) b.addresses[side] = address;
+    // Route pending broadcasts to existing links before attaching a new
+    // client. Its history already includes turns unlocked by releasing the pause.
+    route(b);
     g_links[std::size_t(peer)] = std::move(back.link);
     b.session.member(peer, known);
     send_people(b);
@@ -822,6 +841,9 @@ bool take_resume(Battle &b, Battle::Back &back, const std::string &line) {
         if (&other != &back && other.peer == peer) other.peer = -2;
     link.send_line(std::format("resumed {}", b.start.side));
     if (const std::string address = link.remote_address(); !address.empty()) b.addresses[side] = address;
+    // Route pending broadcasts to existing links before attaching a new
+    // client. Its history already includes turns unlocked by releasing the pause.
+    route(b);
     g_links[std::size_t(peer)] = std::move(back.link);
     b.session.rejoin(peer, known);
     send_people(b);
@@ -877,6 +899,9 @@ bool finish_loaded_return(Battle &b, Battle::Back &back) {
 
     if (const std::string address = back.link->remote_address(); !address.empty())
         b.addresses[b.session.peer_side(peer)] = address;
+    // Route pending broadcasts to existing links before attaching a new
+    // client. Its history already includes turns unlocked by releasing the pause.
+    route(b);
     g_links[std::size_t(peer)] = std::move(back.link);
     b.session.rejoin(peer);
     send_people(b);
@@ -984,6 +1009,12 @@ bool receive_snapshot(Battle &b, std::string &line) {
 }
 
 void pump(Battle &b) {
+    const auto begin = std::chrono::steady_clock::now();
+    if (b.last_poll != Battle::Time{})
+        b.poll_gap = std::max(b.poll_gap, int(std::chrono::duration_cast<std::chrono::milliseconds>(begin - b.last_poll).count()));
+    if (b.last_poll != Battle::Time{} && begin - b.last_poll >= std::chrono::milliseconds(150))
+        b.last_local_stall = begin;
+    b.last_poll = begin;
     poll_coming_back(b);
     send_own_eos(b);
     const bool awaiting_history = b.options.rejoin && b.trace.is_open() && b.session.history_turn() < 0;
@@ -995,16 +1026,36 @@ void pump(Battle &b) {
         for (std::size_t i = 0; i < g_links.size(); ++i) {
             auto &link = g_links[i];
             if (!link) continue;
+            b.max_queue = std::max(b.max_queue, link->queued());
             const bool open = link->pump();
             std::string line;
             while (link->next_line(line)) {
+                if (!b.session.is_host() && i == 0) b.host_message = begin;
                 if (!b.session.is_host() && i == 0 && receive_snapshot(b, line)) {
                     if (b.rejoin_restart) break;
                     continue;
                 }
+                if (!b.session.is_host() && line.starts_with("ping "))
+                    note(b, std::format("latency echo={} tick={}", line.substr(5, 12).substr(0, line.find(' ', 5) - 5), latency_tick()));
                 if (line.starts_with("people ")) take_people(b, line);
                 else if (line.starts_with("eos ")) take_eos(b, int(i), line.substr(4));
                 else b.session.receive(int(i), line);
+            }
+            // EOS may keep the local TCP socket open indefinitely after traffic stops.
+            // Only recover a running, blocked battle. Loading, returns and pause are separate states.
+            if (open && !b.session.is_host() && i == 0 && !b.catching && !b.resuming &&
+                !b.return_requested && !b.rejoin_restart && !b.exiting && !b.decided &&
+                b.session.started() && b.session.peer_live(0) && !b.start.key.empty() &&
+                BattleDelay::host_silent(b.host_message, begin) && NetLink::eos::is(b.options.address) &&
+                !b.session.can_step(g_MatrixMap->GetTime())) {
+                note(b, "EOS silent for 15 seconds while waiting for turns; reconnecting the loaded battle");
+                b.host_message = {};
+                b.session.lost(0);
+                link.reset();
+                b.return_requested = true;
+                b.asking.reset();
+                b.to_host.reset();
+                continue;
             }
             if (!open) {
                 if (!b.session.is_host() && i == 0 && (b.snapshot_receiver ||
@@ -1071,6 +1122,7 @@ void pump(Battle &b) {
     // place, or the fourth time, it is only reported.
     if (b.session.is_host()) {
         for (const auto &[peer, time] : b.session.take_desyncs()) {
+            if (time != b.session.first_desync()) write_desync_dump(b, time);
             const int side = b.session.peer_side(peer);
             if (!BattleRules::auto_resync() || b.decided || !b.session.peer_live(peer)) continue;
             if (b.session.peer_resync_at(peer) == time || b.session.peer_resyncs(peer) >= 3) {
@@ -1320,7 +1372,9 @@ Loop::Clock::time_point loop_now(void *context) {
     Battle &b = *static_cast<Battle *>(context);
     // Keep polling messages and the connection without spinning while the battle is paused or drawing is unavailable.
     const bool waiting_for_return = b.session.returning_side() > 0 && !b.session.can_step(g_MatrixMap->GetTime());
-    if (waiting_for_return || (CMatrixMap::m_DeviceLost && (!b.catching || !b.session.can_step(g_MatrixMap->GetTime()))))
+    if (b.stalled_now && !b.catching && !b.session.can_step(g_MatrixMap->GetTime()))
+        Sleep(1);
+    else if (waiting_for_return || (CMatrixMap::m_DeviceLost && (!b.catching || !b.session.can_step(g_MatrixMap->GetTime()))))
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
     const auto now = std::chrono::steady_clock::now();
     // Whole milliseconds only, the rest carried over: frames can be shorter than a millisecond.
@@ -2063,6 +2117,8 @@ bool loop_advance(void *context) {
     if (b.last_time >= 0 && !b.catching)
         b.slowest_frame = std::max(b.slowest_frame,
                                    int(std::chrono::duration_cast<std::chrono::milliseconds>(real - b.last_advance).count()));
+    if (b.last_time >= 0 && !b.catching)
+        b.frame_ms = std::max(b.frame_ms, int(std::chrono::duration_cast<std::chrono::milliseconds>(real - b.last_advance).count()));
     b.last_advance = real;
     // Every 10 s, for lag reports: the frame rate, the longest frame and how fast the battle's time went.
     if (b.catching) b.fps_noted = {};
@@ -2077,6 +2133,7 @@ bool loop_advance(void *context) {
                             "at {}% of real time",
                             g_DrawFPS, b.slowest_frame, b.stalled_frames, lead,
                             real_ms > 0 ? (now - b.fps_noted_at) * 100 / real_ms : 0));
+        if (b.commands.is_open()) b.commands.flush();
         b.stalled_frames = 0;
         b.fps_noted = real;
         b.fps_noted_at = now;
@@ -2090,6 +2147,22 @@ bool loop_advance(void *context) {
     // At the queue boundary, consume network traffic before deciding that replay has caught up.
     if (!b.catching || real >= b.catch_poll_at || !b.session.can_step(now)) {
         pump(b);
+        const auto end = std::chrono::steady_clock::now();
+        const auto elapsed = [](auto a, auto z) { return std::chrono::duration_cast<std::chrono::milliseconds>(z - a).count(); };
+        b.pump_ms = std::max(b.pump_ms, int(elapsed(b.last_poll, end)));
+        if (!b.catching && elapsed(real, end) >= 150) {
+            b.last_local_stall = end;
+            note(b, std::format("slow advance tick={} t={} stepped_ms={} pump_ms={}", latency_tick(), now,
+                                elapsed(real, b.last_poll), elapsed(b.last_poll, end)));
+        }
+        if (b.session.started() && !b.catching && end >= b.report_at) {
+            note(b, std::format("latency tick={} t={} poll_ms={} frame_ms={} pump_ms={} queued={} test_queue={} active={} delay_ms={}",
+                                latency_tick(), now, b.poll_gap, b.frame_ms, b.pump_ms, b.max_queue, b.lagged.size(),
+                                GetActiveWindow() != nullptr, b.session.delay() * b.start.config.turn_ms));
+            b.report_at = end + std::chrono::seconds(1);
+            b.poll_gap = b.frame_ms = b.pump_ms = 0;
+            b.max_queue = 0;
+        }
         if (b.catching) b.catch_poll_at = real + catch_up_poll;
     }
     if (b.session.is_host() && b.session.return_hash_due(now))
@@ -2792,6 +2865,8 @@ Start lobby_start(const Lobby::State &state, const std::vector<int> &sides, cons
     start.rules.ai_resources = state.ai_resources;
     start.rules.manual_control = state.manual_control;
     start.rules.manual_bonus = state.manual_bonus;
+    start.rules.random = state.legacy_rng ? random::Mode::LegacyCRT : random::Mode::ParkMiller;
+    start.rules.delayed_damage_original = state.original_damage;
     start.rules.dropped_ai = state.dropped_ai;
     start.rules.auto_resync = state.auto_resync;
     start.rules.delay_follows = state.delay_follows;
@@ -3118,6 +3193,9 @@ int run(const Options &given, const Start &start) {
     platform.step_ms = start.config.step_ms;
     const int result = L3GRun(platform);
 
+    if (b.session.is_host())
+        note(b, std::format("latency summary replies={} max_ms={} over_or_equal_500={} raises={}",
+                            b.replies, b.max_rtt, b.spikes, b.raises));
     note(b, "leaving");
     if (b.commands.is_open()) b.commands << std::format("end {}\n", g_MatrixMap->GetTime());
     b.commands.close();

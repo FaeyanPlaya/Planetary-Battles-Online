@@ -48,6 +48,7 @@ struct Switches {
     bool parallel_repair = false;    // ParallelRepair: a robot's repair beam can work while its weapons fire
     bool group_positions = false; // GroupPositions: approach arcs and compact capture escorts
     bool path_recovery = false;      // PathRecovery: route from cells without a navigation zone
+    bool local_navigation = false;   // LocalNavigation: short routes and predictive passing
     bool friendly_yield = false;     // FriendlyYield: friendly robots give way immediately and resume their orders
     // Battle: Исправления боя
     bool capture_no_timeout = false;  // CaptureNoTimeout: a robot capturing a base is not killed by the 10 s lift limit

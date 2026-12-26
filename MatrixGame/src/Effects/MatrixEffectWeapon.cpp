@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "../MatrixMap.hpp"
+#include "../TickProgress.hpp"
 #include "../BattleSnapshotCombat.hpp"
 #include "../BattleSnapshotProjectiles.hpp"
 #include "../Commands.hpp"
@@ -106,6 +107,7 @@ CMatrixEffectWeapon::CMatrixEffectWeapon(const D3DXVECTOR3 &pos, const D3DXVECTO
     if (g_Config.m_WeaponCooldown[widx] > 0)
         m_CoolDown = (float)g_Config.m_WeaponCooldown[widx];
 
+    m_CoolDown = TickProgress::positive_period(m_CoolDown);
     switch (m_Type) {
         case WEAPON_PLASMA:
             m_SoundType = S_WEAPON_PLASMA;
@@ -219,6 +221,10 @@ void CMatrixEffectWeapon::Takt(float step) {
     Tick(step, nullptr);
 }
 
+void CMatrixEffectWeapon::ModifyCoolDown(float addk) {
+    m_CoolDown = TickProgress::positive_period(m_CoolDown + m_CoolDown * addk);
+}
+
 void CMatrixEffectWeapon::Tick(float step, CMatrixMapStatic *repair_target) {
     DTRACE();
 
@@ -234,11 +240,10 @@ void CMatrixEffectWeapon::Tick(float step, CMatrixMapStatic *repair_target) {
     }
 
     if (IsFire()) {
-        while (m_Time >= 0) {
+        TickProgress::shots(m_Time, m_CoolDown, [&] {
             Fire(repair_target);
             SETFLAG(m_Flags, WEAPFLAGS_FIREWAS);
-            m_Time -= m_CoolDown;
-        }
+        });
     }
 }
 

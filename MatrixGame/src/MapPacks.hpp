@@ -76,11 +76,11 @@ const Pack *for_map(std::wstring_view map_path);
 void receive(const std::wstring &map_path, const std::wstring &folder);
 void forget_received();
 
-// The files of its pack a map takes, as paths in the pack: DATA\Maps\<map>, the textures and models it names that
-// the pack's folder holds (a gloss too), its sky's and water's, cache.txt and Lang.dat. Empty: not a map mod's map.
+// Map first, then its loose models and textures. Paths are relative to the game or, for mods,
+// to the mod folder (also includes sky, water, cache.txt and Lang.dat). Empty for a raw map.
 std::vector<std::wstring> bundle_files(const std::wstring &map_path);
-// "PBOMAPS1", then each of bundle_files: u32 length and its path (UTF-8), u64 size and its bytes; read once per map
-// (the last one kept). nullopt: not a map mod's map.
+// "PBOMAPS1", then u32 path length, UTF-8 path, u64 size and bytes for each entry.
+// Standalone maps also use DATA\Maps inside the bundle.
 std::optional<std::string> bundle(const std::wstring &map_path);
 // The same of bundle_files already found (the lobby keeps them with their stamps).
 std::optional<std::string> bundle(const std::wstring &map_path, const std::vector<std::wstring> &files);

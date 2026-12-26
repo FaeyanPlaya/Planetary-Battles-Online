@@ -30,6 +30,7 @@
 #include "MatrixMapStatic.hpp"
 #include "MatrixObject.hpp"
 #include "MatrixObjectBuilding.hpp"
+#include "Effects/MatrixEffectZahvat.hpp"
 #include "MatrixObjectCannon.hpp"
 #include "MatrixRobot.hpp"
 #include "MatrixRenderPipeline.hpp"
@@ -1514,9 +1515,9 @@ void CMatrixMap::BeforeDraw(void) {
 
     ++m_CurFrame;  // uniq number per ~500 days
 
-    // The far view: a shadow volume asked to go down len goes len * |light.z| along a slanted light, so under a low sun
+    // A shadow volume asked to go down len goes len * |light.z| along a slanted light, so under a low sun
     // its open end stayed above the water plane (see DrawWaterDepth); lengthened to reach it.
-    CVOShadowStencil::s_LengthScale = StandaloneSettings::current().far_view_scale > 100 ? 1.0f / std::max(0.2f, std::fabs(m_LightMain.z)) : 1.0f;
+    CVOShadowStencil::s_LengthScale = 1.0f / std::max(0.2f, std::fabs(m_LightMain.z));
 
     m_Camera.BeforeDraw();
 
@@ -1781,6 +1782,7 @@ void CMatrixMap::BeforeDraw(void) {
         CHelper::Create(1,0)->Line(p1, p1 + D3DXVECTOR3(0,0,100));
     */
 
+    m_Water->SetSimple(StandaloneSettings::current().simple_water);
     CalcMapGroupVisibility();
 
     BeforeDrawLandscape();
@@ -1989,6 +1991,10 @@ void CMatrixMap::DrawLandscapeSurfaces([[maybe_unused]] bool all)
 
 void CMatrixMap::DrawLandscape(bool all, bool shadow) {
     int lastTexture=-1;
+    if (shadow) {
+        SetColorOpDisable(0);
+        SetAlphaOpDisable(0);
+    }
     DTRACE();
 
 #ifdef _DEBUG
@@ -1998,7 +2004,9 @@ void CMatrixMap::DrawLandscape(bool all, bool shadow) {
 
     ASSERT_DX(g_D3DD->SetSamplerState(0, D3DSAMP_MIPMAPLODBIAS, *((LPDWORD)(&m_BiasTer))));
     ASSERT_DX(g_Sampler.SetState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR));
-    ASSERT_DX(g_Sampler.SetState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
+    // Keep interpolation within each mip when a slope changes the texture footprint.
+    ASSERT_DX(g_Sampler.SetState(0, D3DSAMP_MINFILTER,
+        m_TerrainFixes ? D3DTEXF_LINEAR : D3DTEXF_POINT));
     ASSERT_DX(g_Sampler.SetState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR));
 
     // ASSERT_DX(g_D3DD->SetTransform(D3DTS_WORLD,&GetIdentityMatrix()));
@@ -2035,7 +2043,7 @@ void CMatrixMap::DrawLandscape(bool all, bool shadow) {
                     continue;
                 }
             }
-            (*md)->Draw(&lastTexture);
+            (*md)->Draw(&lastTexture,shadow);
 
             ///*
 #if DRAW_LANDSCAPE_SETKA == 1
@@ -2192,24 +2200,30 @@ void CMatrixMap::DrawWater(void) {
     m._33 *= GLOBAL_SCALE * (float)(MAP_GROUP_SIZE) / (float)(WATER_SIZE);
     m._43 = WATER_LEVEL;
 
+    auto *plane = m_Water->PlaneMask();
     // A shader pack's water in place of the game's passes: the same parts, the map's mask of each group, all of it
     // outside the map.
     if (ShaderRender::water_begin(m_Water->m_WaterTex1->Tex(), m_Water->m_WaterTex2->Tex())) {
         ASSERT_DX(g_D3DD->SetFVF(MATRIX_WATER_VERTEX_FORMAT));
-        ASSERT_DX(g_D3DD->SetStreamSource(0, GET_VB(m_Water->m_VB), 0, sizeof(SMatrixMapWaterVertex)));
-        ASSERT_DX(g_D3DD->SetIndices(GET_IB(m_Water->m_IB)));
-        int cnt = m_VisibleGroupsCount;
-        CMatrixMapGroup **md = m_VisibleGroups;
-        for (; cnt > 0; --cnt, ++md) {
-            if (!(*md)->HasWater())
-                continue;
-            const D3DXVECTOR2 &p = (*md)->GetPos0();
-            m._41 = p.x;
-            m._42 = p.y;
-            ShaderRender::water_part((*md)->GetWaterAlpha()->Tex(), m);
-            m_Water->Draw(m);
+        if (plane) {
+            ShaderRender::water_part(plane, m);
+            m_Water->DrawPlane(m);
+        } else {
+            ASSERT_DX(g_D3DD->SetStreamSource(0, GET_VB(m_Water->m_VB), 0, sizeof(SMatrixMapWaterVertex)));
+            ASSERT_DX(g_D3DD->SetIndices(GET_IB(m_Water->m_IB)));
+            int cnt = m_VisibleGroupsCount;
+            CMatrixMapGroup **md = m_VisibleGroups;
+            for (; cnt > 0; --cnt, ++md) {
+                if (!(*md)->HasWater())
+                    continue;
+                const D3DXVECTOR2 &p = (*md)->GetPos0();
+                m._41 = p.x;
+                m._42 = p.y;
+                ShaderRender::water_part((*md)->GetWaterAlpha()->Tex(), m);
+                m_Water->Draw(m);
+            }
+            DrawOpenWater(m, [](const D3DXMATRIX &part) { ShaderRender::water_part(nullptr, part); });
         }
-        DrawOpenWater(m, [](const D3DXMATRIX &part) { ShaderRender::water_part(nullptr, part); });
         ShaderRender::water_end();
     }
     else {
@@ -2217,6 +2231,11 @@ void CMatrixMap::DrawWater(void) {
 
         for (curpass = 0; curpass < g_Render->m_WaterPassAlpha; ++curpass) {
             g_Render->m_WaterAlpha(m_Water->m_WaterTex1, m_Water->m_WaterTex2, curpass);
+            if (plane) {
+                if (curpass == 0) ASSERT_DX(g_D3DD->SetTexture(0, plane));
+                m_Water->DrawPlane(m);
+                continue;
+            }
 
             int cnt = m_VisibleGroupsCount;
             CMatrixMapGroup **md = m_VisibleGroups;
@@ -2240,13 +2259,13 @@ void CMatrixMap::DrawWater(void) {
 
         g_Render->m_WaterClearAlpha();
 
-        for (curpass = 0; curpass < g_Render->m_WaterPassSolid; ++curpass) {
+        for (curpass = 0; !plane && curpass < g_Render->m_WaterPassSolid; ++curpass) {
             g_Render->m_WaterSolid(m_Water->m_WaterTex1, m_Water->m_WaterTex2, curpass);
 
             DrawOpenWater(m, [](const D3DXMATRIX &) {});
         }
 
-        g_Render->m_WaterClearSolid();
+        if (!plane) g_Render->m_WaterClearSolid();
     }
 
     // g_D3DD->SetRenderState( D3DRS_NORMALIZENORMALS,  FALSE );
@@ -2257,18 +2276,23 @@ void CMatrixMap::DrawWater(void) {
         ASSERT_DX(g_D3DD->SetFVF(MATRIX_WATER_VERTEX_FORMAT));
         ASSERT_DX(g_D3DD->SetStreamSource(0, GET_VB(m_Water->m_VB), 0, sizeof(SMatrixMapWaterVertex)));
         ASSERT_DX(g_D3DD->SetIndices(GET_IB(m_Water->m_IB)));
-        int left = m_VisibleGroupsCount;
-        for (CMatrixMapGroup **group = m_VisibleGroups; left > 0; --left, ++group) {
-            if (!(*group)->HasWater())
-                continue;
-            const D3DXVECTOR2 &p = (*group)->GetPos0();
-            m._41 = p.x;
-            m._42 = p.y;
-            ASSERT_DX(g_D3DD->SetTexture(0, (*group)->GetWaterAlpha()->Tex()));
-            m_Water->Draw(m);
+        if (plane) {
+            ASSERT_DX(g_D3DD->SetTexture(0, plane));
+            m_Water->DrawPlane(m);
+        } else {
+            int left = m_VisibleGroupsCount;
+            for (CMatrixMapGroup **group = m_VisibleGroups; left > 0; --left, ++group) {
+                if (!(*group)->HasWater())
+                    continue;
+                const D3DXVECTOR2 &p = (*group)->GetPos0();
+                m._41 = p.x;
+                m._42 = p.y;
+                ASSERT_DX(g_D3DD->SetTexture(0, (*group)->GetWaterAlpha()->Tex()));
+                m_Water->Draw(m);
+            }
+            ShaderRender::water_mask_open();
+            DrawOpenWater(m, [](const D3DXMATRIX &) {});
         }
-        ShaderRender::water_mask_open();
-        DrawOpenWater(m, [](const D3DXMATRIX &) {});
         ShaderRender::water_mask_end();
     }
 
@@ -2336,7 +2360,7 @@ void CMatrixMap::DrawShadowsProjFast(void) {
     ASSERT_DX(g_D3DD->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP));
 }
 
-// The far view: the water is drawn without its depth, so the depth buffer kept the sea floor under it. A shadow volume
+// The water is drawn without its depth, so the depth buffer kept the sea floor under it. A shadow volume
 // open at its far end (it reaches the water plane, see BeforeDraw) then shadowed the floor beyond that end, and the
 // floor's shadow showed through the water as dark outlines of buildings and robots, far out on a far zoom. With the
 // surface's depth the volumes end on it. Only where the water is (its alpha mask on the map, all of it outside).
@@ -2373,20 +2397,25 @@ void CMatrixMap::DrawWaterDepth(bool world) {
     m._43 = WATER_LEVEL;
 
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE));
-    int cnt = m_VisibleGroupsCount;
-    CMatrixMapGroup **md = m_VisibleGroups;
-    while ((cnt--) > 0) {
-        if ((*md)->HasWater()) {
-            ASSERT_DX(g_D3DD->SetTexture(0, (*md)->GetWaterAlpha()->Tex()));
-            const D3DXVECTOR2 &p = (*md)->GetPos0();
-            m._41 = p.x;
-            m._42 = p.y;
-            m_Water->Draw(m);
+    if (auto *plane = m_Water->PlaneMask()) {
+        ASSERT_DX(g_D3DD->SetTexture(0, plane));
+        m_Water->DrawPlane(m);
+    } else {
+        int cnt = m_VisibleGroupsCount;
+        CMatrixMapGroup **md = m_VisibleGroups;
+        while ((cnt--) > 0) {
+            if ((*md)->HasWater()) {
+                ASSERT_DX(g_D3DD->SetTexture(0, (*md)->GetWaterAlpha()->Tex()));
+                const D3DXVECTOR2 &p = (*md)->GetPos0();
+                m._41 = p.x;
+                m._42 = p.y;
+                m_Water->Draw(m);
+            }
+            ++md;
         }
-        ++md;
     }
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE));
-    DrawOpenWater(m, [](const D3DXMATRIX &) {});
+    if (!m_Water->PlaneMask()) DrawOpenWater(m, [](const D3DXMATRIX &) {});
 
     g_D3DD->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
     g_D3DD->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
@@ -2523,6 +2552,12 @@ void CMatrixMap::DrawShadows(const ShadowPasses &passes) {
     ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE));
 }
 
+static bool capture_before_water_depth(PCMatrixEffect effect) {
+    constexpr float crest = WATER_WAVE_AMPLITUDE * GLOBAL_SCALE * MAP_GROUP_SIZE / WATER_SIZE;
+    return effect->GetType() == EFFECT_ZAHVAT &&
+           static_cast<CMatrixEffectZahvat *>(effect)->BelowWater(WATER_LEVEL + crest);
+}
+
 void CMatrixMap::DrawEffects(void) {
     DTRACE();
 
@@ -2541,6 +2576,7 @@ void CMatrixMap::DrawEffects(void) {
     const bool marks_later = ShaderRender::solid_taken();
     ShaderRender::effects_begin();  // a shader pack's effects: its shader draws them
     for (PCMatrixEffect e = m_EffectsFirst; e != NULL; e = e->m_Next) {
+        if (capture_before_water_depth(e)) continue;
         if (mark(e->GetType()) && (!marks || marks_later))
             continue;
         e->Draw();
@@ -2796,7 +2832,7 @@ void CMatrixMap::DrawSky(void) {
 float DrawShadowsDistanceSq() {
     const auto &graphics = StandaloneSettings::current();
     const float distance = graphics.shadow_distance ? MAX_VIEW_DISTANCE * graphics.shadow_distance / 100.f :
-                           graphics.far_view_scale > 100 ? MAX_VIEW_DISTANCE * .5f : 1024.f;
+                           MAX_VIEW_DISTANCE * float(FOG_NEAR_K);
     return distance * distance;
 }
 
@@ -2999,8 +3035,25 @@ void CMatrixMap::Draw(void) {
 
     ShaderRender::time_begin(ShaderRender::Part::Water);  // (the pack's or the game's)
     DrawWater();
-    if (StandaloneSettings::current().far_view_scale > 100)
-        DrawWaterDepth();
+    // Keep the factory lights visible through water, still depth-tested
+    // against solid geometry. The water depth below is needed by shadows.
+    bool lights = false;
+    for (auto *e = m_EffectsFirst; e; e = e->m_Next) {
+        if (!capture_before_water_depth(e)) continue;
+        if (!lights) {
+            CMatrixEffect::DrawBegin();
+            ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ZENABLE, TRUE));
+            ASSERT_DX(g_D3DD->SetRenderState(D3DRS_LIGHTING, FALSE));
+            ASSERT_DX(g_D3DD->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE));
+            lights = true;
+        }
+        e->Draw();
+    }
+    if (lights) {
+        CMatrixEffect::DrawEnd();
+        ASSERT_DX(g_D3DD->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW));
+    }
+    DrawWaterDepth();
     ShaderRender::time_end(ShaderRender::Part::Water);
 
     fBias = 0.0f;

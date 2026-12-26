@@ -47,7 +47,7 @@ bool code_name(const std::string &name) {
             "On",           "Off",          "ScreenSize",  "SceneSize",    "Time",         "CameraPos",   "SunDir",
             "SunColor",     "AmbientColor", "FogColor",    "FogRange",     "DepthParams",  "State",       "MapInfo",
             "View",         "Proj",         "ViewProj",    "InvViewProj",  "PrevViewProj", "LightCount",  "LightPos",
-            "LightColor",   "LightInfo",    "ShadowColor", "SkyHorizon",   "MAX_LIGHTS",   "LIGHT_GLOW",  "LIGHT_FIRE",
+            "LightColor",   "LightInfo",    "ShadowColor", "SkyHorizon", "ReflectionSky", "SkyAtlas", "SkyRotation",   "MAX_LIGHTS",   "LIGHT_GLOW",  "LIGHT_FIRE",
             "LIGHT_FLASH",  "LIGHT_SHOT",   "ViewDepth",   "SceneDepth",   "WorldPos",     "Luma",        "ScreenPos",
             "ScenePixel",   "SceneNormal",  "SceneHeight", "ReliefSlope",  "GeneratedNormal", "PrevCameraPos",
             "ReliefTex",    "ShadowTex",    "ShadowViewProj", "ShadowInfo", "ShadowPos",   "ShadowDepth",  "ShadowLit",
@@ -270,6 +270,7 @@ Inputs pass_inputs(const Pack &pack, const Files &files, const Pass &pass) {
     inputs.water = names.contains("WaterMask") || names.contains("WaterSeen");
     inputs.water_lightning = names.contains("WaterLightning");
     inputs.mirror_scene = names.contains("MirrorDepth");
+    inputs.sky = names.contains("ReflectionSky");
     inputs.mirror_history = names.contains("MirrorHistory");
     inputs.effect_coverage = names.contains("EffectCoverage");
     return inputs;
@@ -1096,6 +1097,7 @@ std::string water_wrapper() {
            "    float2 uv : TEXCOORD3;\n"
            "    float2 refl : TEXCOORD4;\n"
            "    float4 light : TEXCOORD5;\n"
+           "    float fogDivisor : TEXCOORD6;\n"
            "    float2 vpos : VPOS;\n"
            "};\n"
            "float4 pbo_water(PBO_WaterIn i) : COLOR {\n"
@@ -1113,7 +1115,7 @@ std::string water_wrapper() {
            "    w.screen = (i.vpos + 0.5) * SceneSize.zw;\n"
            "    w.under = WorldPos(w.screen, SceneDepth(w.screen));\n"
            "    w.depth = max(i.pos.z - w.under.z, 0.0);\n"
-           "    w.fog = i.light.a;\n"
+           "    w.fog = saturate(i.light.a / max(i.fogDivisor, 1e-6));\n"
            "    float4 o = main(w);\n"
            "    o.rgb = lerp(o.rgb, FogColor.rgb, w.fog);\n"
            "    return o;\n"
@@ -1478,6 +1480,25 @@ std::string prelude(const Pack &pack, const Mods::SettingValues &values, const I
         "    return normalize(n - ReliefSlope(uv) * (strength * 6.0));\n"
         "}\n";
     // How much of the game's water shows at a place of the screen (1 everywhere when it is not known).
+    if (inputs.sky) {
+        if (inputs.relief) code += "#define SkyAtlas ReliefTex\n";
+        else code += "sampler2D SkyAtlas : register(s" + std::to_string(slot++) + ");\n";
+        // Undo the map's sky rotation and project onto DrawSky's four walls. The sky has no ceiling.
+        code += R"(
+float4 SkyRotation : register(c157);
+float3 ReflectionSky(float3 ray) {
+    float2 d = float2(dot(ray.xy, SkyRotation.xy), dot(ray.xy, float2(SkyRotation.y, -SkyRotation.x)));
+    float extent = max(max(abs(d.x), abs(d.y)), 0.0001);
+    float face = abs(d.x) > abs(d.y) ? (d.x > 0 ? 3 : 2) : (d.y > 0 ? 0 : 1);
+    float u = abs(d.x) > abs(d.y) ? (d.x > 0 ? -d.y : d.y) : (d.y > 0 ? d.x : -d.x);
+    float2 uv = saturate(0.5 + 0.5 * float2(u, -max(0.0, ray.z)) / extent);
+    uv.x = (face + lerp(SkyRotation.w, 1.0 - SkyRotation.w, uv.x)) * 0.25;
+    float3 sky = tex2Dlod(SkyAtlas, float4(uv, 0, 0)).rgb;
+    return lerp(SkyHorizon.rgb, sky, SkyRotation.z * smoothstep(0.0, 0.3, extent));
+}
+)";
+    }
+    // How much of the game's water shows on the screen (1 everywhere when it is not known).
     if (inputs.water) code += "float WaterSeen(float2 uv) { return tex2Dlod(WaterMask, float4(uv, 0, 0)).r; }\n";
     return code;
 }

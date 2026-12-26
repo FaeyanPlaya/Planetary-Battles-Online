@@ -68,7 +68,7 @@ void start_bridge() {
     if (now_ms() - last < 5000) return;
     last = now_ms();
     std::wstring command = L"\"" + (Startup::ExecutablePath().parent_path() / L"eos-bridge.exe").wstring() +
-                           L"\" --port " + std::to_wstring(bridge_port());
+                           L"\" --port " + std::to_wstring(bridge_port()) + L" --parent " + std::to_wstring(GetCurrentProcessId());
     if (const char *fresh = std::getenv("PBO_EOS_FRESH"); fresh && *fresh == '1') command += L" --fresh-identity";
     STARTUPINFOW si{};
     si.cb = sizeof(si);

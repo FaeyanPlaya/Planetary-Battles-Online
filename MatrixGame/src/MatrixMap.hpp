@@ -313,6 +313,7 @@ public:
     std::vector<CMatrixHint*> m_DialogModeHints;
     const wchar *m_DialogModeName;
 
+    bool m_TerrainFixes = true;
     int m_TexUnionDim;
     int m_TexUnionSize;
 

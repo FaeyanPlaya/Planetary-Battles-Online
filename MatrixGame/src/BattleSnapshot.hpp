@@ -1,7 +1,7 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #pragma once
 
-#include "random.hpp"
+#include "random_snapshot.hpp"
 
 #include <optional>
 #include <string>
@@ -34,7 +34,7 @@ struct Section {
 struct Snapshot {
     Identity identity;
     Boundary boundary;
-    random::ParkMillerState rng;
+    random::SimulationState rng;
     std::uint32_t next_sim_id; // Last allocated ID, as stored by CMatrixMapStatic.
     std::vector<Section> sections;
 };

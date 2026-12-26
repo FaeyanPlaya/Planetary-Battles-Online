@@ -268,7 +268,7 @@ void finish_pairs() {
     auto &stats=RenderStats::frame;
     using Clock=std::chrono::steady_clock;
     const auto deadline=Clock::now()+std::chrono::microseconds(1200);
-    while (!pending.empty() && cache.pairs.size()<Cache::limit && cache.bytes<8*1024*1024) {
+    while (!pending.empty() && cache.size()<Cache::limit && cache.bytes<8*1024*1024) {
         auto [i,j,key]=pending.back();
         pending.pop_back();
         auto *o=prepared_view.poses[i].prop;
@@ -452,6 +452,7 @@ void prepare_interior(bool trim,const std::vector<PCMatrixMapStatic> &objects) {
             auto key=Interior::hash(&b.key,sizeof(b.key),a.key);
             auto it=known.find(key);
             if (it==known.end()) {
+                if (cache.knownEmpty(key)) return;
                 if (hits.missing.size()<Cache::limit) hits.missing.push_back({i,j,key});
                 return;
             }

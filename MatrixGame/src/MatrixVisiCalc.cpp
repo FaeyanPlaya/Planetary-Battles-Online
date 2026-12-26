@@ -697,6 +697,13 @@ void CMatrixMap::CalcMapGroupVisibility(void) {
     int imaxy = (int)(maxy * (1.0 / (MAP_GROUP_SIZE * GLOBAL_SCALE))) + 1;
 
     m_VisWater.clear();
+    const bool plane = m_Water && m_Water->PlaneMask();
+    if (plane) {
+        iminx = std::max(iminx, 0);
+        iminy = std::max(iminy, 0);
+        imaxx = std::min(imaxx, int(m_GroupSize.x) - 1);
+        imaxy = std::min(imaxy, int(m_GroupSize.y) - 1);
+    }
 
     // DM("TIME", "TIME_STEP1 " + CStr(iminx) + " " + CStr(iminy)+ " " + CStr(imaxx)+ " " + CStr(imaxy));
 
@@ -719,6 +726,7 @@ void CMatrixMap::CalcMapGroupVisibility(void) {
             else {
                 // calculate visibility of free water
             water_calc:
+                if (plane) continue;
                 D3DXVECTOR3 p0(float(visRuntime.i * (MAP_GROUP_SIZE * GLOBAL_SCALE)),
                                float(visRuntime.j * (MAP_GROUP_SIZE * GLOBAL_SCALE)), WATER_LEVEL);
                 D3DXVECTOR3 p1(p0.x + float(MAP_GROUP_SIZE * GLOBAL_SCALE), p0.y + float(MAP_GROUP_SIZE * GLOBAL_SCALE),
@@ -734,7 +742,7 @@ void CMatrixMap::CalcMapGroupVisibility(void) {
             }
         }
     }
-    SplitVisWater();
+    if (!plane) SplitVisWater();
 
     // DM("TIME", "TIME_END");
 }

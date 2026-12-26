@@ -56,7 +56,7 @@ struct YieldPlace {
 };
 
 std::optional<YieldPlace> FindYieldPlace(CMatrixRobotAI &robot, const CMatrixRobotAI &requester,
-                                         const D3DXVECTOR2 &direction, bool can_retreat);
+                                         const D3DXVECTOR2 &direction, bool can_retreat, bool retry = false);
 
 } // namespace
 
@@ -861,6 +861,13 @@ void CMatrixRobotAI::LogicTakt(int ms) {
         D3DXVECTOR3 up;
         g_MatrixMap->GetNormal(&up, m_PosX, m_PosY, true);
         *(D3DXVECTOR3 *)&m_Core->m_Matrix._31 = LERPVECTOR(mul, *(D3DXVECTOR3 *)&m_Core->m_Matrix._31, up);
+        // On level ground, residual tilt decays into subnormals that slow every
+        // subsequent matrix operation. Settle before squaring can underflow.
+        if (Mods::switches().local_navigation) {
+            auto &matrix = m_Core->m_Matrix;
+            if (up.x == 0.f && fabsf(matrix._31) < 1.e-18f) matrix._31 = 0.f;
+            if (up.y == 0.f && fabsf(matrix._32) < 1.e-18f) matrix._32 = 0.f;
+        }
     }
     DCP();
 
@@ -1099,6 +1106,11 @@ void CMatrixRobotAI::LogicTakt(int ms) {
         else {
             if (!driver) {
                 StopFire();
+                if (Mods::switches().formations && !m_Environment.m_Target && m_CurrState == ROBOT_SUCCESSFULLY_BUILD &&
+                    g_MatrixMap->IsHumanControlled(m_Side)) {
+                    if (auto *side = g_MatrixMap->GetSideById(m_Side))
+                        side->FormationState().FaceFront(*side, *this);
+                }
                 RotateHull(D3DXVECTOR3(m_PosX + m_Forward.x, m_PosY + m_Forward.y, 0));
             }
         }
@@ -1326,7 +1338,26 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                     m_OrdersList[0].GetParams(&f1, &f2, &f3, &yielded_to);
                     const bool waiting_for_robot = yielded_to > 0 &&
                         (Mods::switches().friendly_yield || Mods::switches().formations);
-                    if (waiting_for_robot) {
+                    // An interrupted move may target a distant occupied cell.
+                    // Retry the normal route instead of waiting here for that
+                    // cell to clear. Keep short parking returns precise.
+                    const bool resume_route = waiting_for_robot && Mods::switches().local_navigation &&
+                        std::abs(f3) != 2.f && g_MatrixMap->GetTime() - m_MoveTestChange >= 900 &&
+                        POW2(m_PosX - (f1 + 2) * GLOBAL_SCALE_MOVE) +
+                        POW2(m_PosY - (f2 + 2) * GLOBAL_SCALE_MOVE) > POW2(COLLIDE_BOT_R * 4);
+                    if (waiting_for_robot && !resume_route) {
+                        // A short sidestep can leave us within one cell of our assigned
+                        // group slot. Avoid waiting for a pass just to drive back into it.
+                        if (Mods::switches().local_navigation && std::abs(f3) == 2.f &&
+                            g_MatrixMap->GetTime() - m_MoveTestChange >= 1800 &&
+                            !IsDriven() && !GetCaptureFactory() && GetEnv()->m_Place < 0 &&
+                            GetEnv()->m_PlaceAdd == CPoint(Float2Int(f1), Float2Int(f2)) &&
+                            POW2(m_PosX - (f1 + 2) * GLOBAL_SCALE_MOVE) +
+                            POW2(m_PosY - (f2 + 2) * GLOBAL_SCALE_MOVE) <= POW2(GLOBAL_SCALE_MOVE)) {
+                            GetEnv()->m_PlaceAdd = CPoint(GetMapPosX(), GetMapPosY());
+                            RemoveOrderFromTop();
+                            continue;
+                        }
                         auto *other = Commands::find(yielded_to);
                         if (other && other->IsLiveRobot() && other->GetSide() == m_Side &&
                             other->AsRobot()->FindOrderLikeThat(ROT_MOVE_TO)) {
@@ -1338,12 +1369,44 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                             // A stalled squadmate cannot complete a pass. Let the yielding robot rejoin.
                             const bool passing = Mods::switches().formations && GetGroupLogic() >= 0 &&
                                 requester->GetGroupLogic() == GetGroupLogic();
+                            // A new order can divert the requester before it passes us.
+                            // Resume only when a clear strip separates both routes.
+                            const auto diverted = [&] {
+                                if (!Mods::switches().local_navigation ||
+                                    g_MatrixMap->GetTime() - m_MoveTestChange < 1800 ||
+                                    (g_MatrixMap->GetTime() / LOGIC_TAKT_PERIOD + GetSimId()) % 10 != 0)
+                                    return false;
+                                CPoint goal;
+                                if (!requester->GetMoveToCoords(goal)) return false;
+                                constexpr float offset = ROBOT_MOVECELLS_PER_SIZE * .5f;
+                                const auto separated = [&](float gap, float end, float pos, int dest, bool x) {
+                                    const float sign = gap < 0 ? -1.f : 1.f;
+                                    const float limit = std::min(sign * pos, sign * (end + offset) * GLOBAL_SCALE_MOVE)
+                                        - COLLIDE_BOT_R * 2.3f;
+                                    if (sign * (pos - gap) >= limit ||
+                                        sign * (dest + offset) * GLOBAL_SCALE_MOVE >= limit) return false;
+                                    for (int i = requester->m_MovePathCur + 1; i < requester->m_MovePathCnt; ++i) {
+                                        const auto &p = requester->m_MovePath[i];
+                                        if (sign * ((x ? p.x : p.y) + offset) * GLOBAL_SCALE_MOVE >= limit)
+                                            return false;
+                                    }
+                                    return true;
+                                };
+                                return separated(delta.x, f1, m_PosX, goal.x, true) ||
+                                       separated(delta.y, f2, m_PosY, goal.y, false);
+                            };
                             if ((!passing || requester->m_Speed > ZERO_VELOCITY) &&
                                 ahead > -COLLIDE_BOT_R * 2.2f && ahead < COLLIDE_BOT_R * 6 &&
-                                beside < COLLIDE_BOT_R * 6) {
-                                if (f3 < 0 && D3DXVec2LengthSq(&delta) < POW2(COLLIDE_BOT_R * 2.8f)) {
-                                    if (const auto next = FindYieldPlace(*this, *requester, dir, true)) {
-                                        m_OrdersList[0].m_Param3 = next->retreat ? -1.0f : 1.0f;
+                                beside < COLLIDE_BOT_R * 6 && !diverted()) {
+                                // A robot waiting to rejoin can itself still block the lane.
+                                // Stagger retries and only look for another pocket at contact.
+                                const bool still_blocking = Mods::switches().local_navigation &&
+                                    D3DXVec2LengthSq(&delta) < POW2(COLLIDE_BOT_R * 2.1f) &&
+                                    g_MatrixMap->GetTime() - requester->m_MoveTestChange >= 500 &&
+                                    (g_MatrixMap->GetTime() / LOGIC_TAKT_PERIOD + GetSimId()) % 25 == 0;
+                                if (still_blocking || (f3 < 0 && D3DXVec2LengthSq(&delta) < POW2(COLLIDE_BOT_R * 2.8f))) {
+                                    if (const auto next = FindYieldPlace(*this, *requester, dir, f3 < 0, still_blocking)) {
+                                        m_OrdersList[0].m_Param3 = next->retreat ? -std::abs(f3) : std::abs(f3);
                                         MoveTo(next->cell.x, next->cell.y);
                                         m_OrdersList[0].m_Param4 = move_after_yield;
                                     }
@@ -1352,11 +1415,18 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                             }
                         }
                     }
-                    if (g_MatrixMap->PlaceIsEmpty(m_Unit[0].u1.s1.m_Kind - 1, 4, Float2Int(f1), Float2Int(f2), this)) {
+                    if (resume_route || g_MatrixMap->PlaceIsEmpty(m_Unit[0].u1.s1.m_Kind - 1, 4, Float2Int(f1), Float2Int(f2), this)) {
                         RemoveOrderFromTop();
                         MoveTo(Float2Int(f1), Float2Int(f2));
-                        if (waiting_for_robot)
+                        if (waiting_for_robot && !resume_route)
                             m_OrdersList[0].m_Param4 = move_after_yield;
+                        continue;
+                    }
+                    // Idle parking is optional. Release its reservation when a different
+                    // unit has taken the spot. Never drop an interrupted destination.
+                    if (waiting_for_robot && Mods::switches().local_navigation && std::abs(f3) == 2.f &&
+                        g_MatrixMap->GetTime() - m_MoveTestChange >= 900) {
+                        RemoveOrderFromTop();
                         continue;
                     }
                 }
@@ -1459,7 +1529,20 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                 const bool at_center = fabs(m_PosX - factory->m_Pos.x) < capture_center_tolerance &&
                                        fabs(m_PosY - factory->m_Pos.y) < capture_center_tolerance;
 
-                if (m_OrdersList[0].GetOrderPhase() == ROP_EMPTY_PHASE) {
+                const auto phase = m_OrdersList[0].GetOrderPhase();
+                if (Mods::switches().group_positions && factory->IsBase() &&
+                    (phase == ROP_EMPTY_PHASE || phase == ROP_CAPTURE_MOVING)) {
+                    // Enter as soon as the gate is reached, even if the free destination was farther away.
+                    const auto &matrix = factory->GetMatrix();
+                    const auto gate = factory->m_Pos + D3DXVECTOR2(matrix._21, matrix._22) * 100.f;
+                    const auto offset = D3DXVECTOR2(m_PosX, m_PosY) - gate;
+                    if (D3DXVec2LengthSq(&offset) <= POW2(30.f)) {
+                        StopMoving();
+                        m_OrdersList[0].SetPhase(ROP_CAPTURE_IN_POSITION);
+                        break;
+                    }
+                }
+                if (phase == ROP_EMPTY_PHASE) {
                     // kshhhhchk "Acknowledge" kshhhhchk
                     if (at_center) {
                         m_OrdersList[0].SetPhase(ROP_CAPTURE_SETTING_UP);
@@ -1500,6 +1583,11 @@ void CMatrixRobotAI::LogicTakt(int ms) {
                         if (!FindOrderLikeThat(ROT_MOVE_TO, ROP_CAPTURE_MOVING) &&
                             D3DXVec3LengthSq(&dist) <= (BASE_DIST + 60) * (BASE_DIST + 60)) {
                             m_OrdersList[0].SetPhase(ROP_CAPTURE_IN_POSITION);
+                        }
+                        else if (Mods::switches().group_positions && !FindOrderLikeThat(ROT_MOVE_TO) &&
+                                 !FindOrderLikeThat(ROT_MOVE_RETURN)) {
+                            // A sidestep or a crowded gate can end the approach outside lift range.
+                            m_OrdersList[0].SetPhase(ROP_EMPTY_PHASE);
                         }
                     }
                     else if (factory_ring_order && !FindOrderLikeThat(ROT_MOVE_TO, ROP_CAPTURE_MOVING)) {
@@ -1902,7 +1990,7 @@ void CMatrixRobotAI::ZonePathCalc() {
     }
 }
 
-void CMatrixRobotAI::ZoneMoveCalc() {
+void CMatrixRobotAI::ZoneMoveCalc(bool bypass) {
     if (m_ZoneCur < 0)
         return;
     ASSERT(m_ZoneCur >= 0);
@@ -1916,20 +2004,34 @@ void CMatrixRobotAI::ZoneMoveCalc() {
     CPoint *other_path_list[other_max];
     int other_path_cnt[other_max];
     CPoint other_des[other_max];
+    CPoint current[other_max];
 
-    m_MoveTestChange = g_MatrixMap->GetTime();
+    const bool local = Mods::switches().local_navigation;
+    const bool direct = local && !bypass && !PreciseMove(m_OrdersList[0].m_Param4);
+    if (!bypass) {
+        m_MoveTestChange = g_MatrixMap->GetTime();
+        if (local) m_MoveTestPos = {m_PosX, m_PosY};
+    }
 
     CMatrixMapStatic *obj = CMatrixMapStatic::GetFirstLogic();
     while (obj && other_cnt < other_max) {
         if (obj->IsLiveRobot() && obj != this) {
             CMatrixRobotAI *r = (CMatrixRobotAI *)obj;
             CPoint tp;
-            if (r->GetMoveToCoords(tp)) {
+            if (!bypass && r->GetMoveToCoords(tp)) {
                 ASSERT(other_cnt < other_max);
                 other_size[other_cnt] = 4;
                 if (r->m_MovePathCur < r->m_MovePathCnt) {
-                    other_path_list[other_cnt] = r->m_MovePath + r->m_MovePathCur;
-                    other_path_cnt[other_cnt] = r->m_MovePathCnt - r->m_MovePathCur;
+                    if (local) {
+                        // The previous waypoint can be many cells behind a moving unit.
+                        current[other_cnt] = CPoint(r->m_MapX, r->m_MapY);
+                        other_path_list[other_cnt] = &current[other_cnt];
+                        other_path_cnt[other_cnt] = 1;
+                    }
+                    else {
+                        other_path_list[other_cnt] = r->m_MovePath + r->m_MovePathCur;
+                        other_path_cnt[other_cnt] = r->m_MovePathCnt - r->m_MovePathCur;
+                    }
                 }
                 else {
                     other_path_list[other_cnt] = NULL;
@@ -1964,12 +2066,12 @@ void CMatrixRobotAI::ZoneMoveCalc() {
         m_MovePathCnt =
                 g_MatrixMap->FindLocalPath(m_Unit[0].u1.s1.m_Kind - 1, 4, m_MapX, m_MapY, m_ZonePath + m_ZonePathNext - 1,
                                            m_ZonePathCnt - (m_ZonePathNext - 1), m_DesX, m_DesY, m_MovePath, other_cnt,
-                                           other_size, other_path_list, other_path_cnt, other_des, g_TestRobot == this);
+                                           other_size, other_path_list, other_path_cnt, other_des, g_TestRobot == this, direct);
     }
     else {
         m_MovePathCnt = g_MatrixMap->FindLocalPath(m_Unit[0].u1.s1.m_Kind - 1, 4, m_MapX, m_MapY, &m_ZoneCur, 1, m_DesX,
                                                    m_DesY, m_MovePath, other_cnt, other_size, other_path_list,
-                                                   other_path_cnt, other_des, g_TestRobot == this);
+                                                   other_path_cnt, other_des, g_TestRobot == this, direct);
     }
 
     // int zonesou1=m_ZoneCur;
@@ -2034,6 +2136,7 @@ void CMatrixRobotAI::MoveByMovePath(int ms) {
     ASSERT(m_MovePathCnt > 0);
     ASSERT(m_MovePathCur >= 0 || m_MovePathCur < m_MovePathCnt - 1);
 
+    const int previous_waypoint = m_MovePathCur;
     float sou_x = GLOBAL_SCALE_MOVE * m_MovePath[m_MovePathCur].x + GLOBAL_SCALE_MOVE * 2.0f;  //+GLOBAL_SCALE;//+5.0f;
     float sou_y = GLOBAL_SCALE_MOVE * m_MovePath[m_MovePathCur].y + GLOBAL_SCALE_MOVE * 2.0f;  //+GLOBAL_SCALE;//+5.0f;
     float des_x =
@@ -2049,6 +2152,9 @@ void CMatrixRobotAI::MoveByMovePath(int ms) {
     const bool precise_turn = PreciseMove(m_OrdersList[0].m_Param4);
     LowLevelMove(ms, D3DXVECTOR3(des_x, des_y, 0), true, true,
                  precise_turn || (globalend && (m_MovePathCur + 1) == (m_MovePathCnt - 1)));
+    // Collision handling can replace an occupied AI destination during this step.
+    if (Mods::switches().local_navigation && m_MovePathCnt == 0)
+        return;
 
     D3DXVECTOR2 vMe = D3DXVECTOR2(m_PosX, m_PosY) - D3DXVECTOR2(sou_x, sou_y);
     D3DXVECTOR2 vPath = D3DXVECTOR2(des_x, des_y) - D3DXVECTOR2(sou_x, sou_y);
@@ -2058,7 +2164,8 @@ void CMatrixRobotAI::MoveByMovePath(int ms) {
     float lengthMeProjSq = D3DXVec3LengthSq(&vMeProj);
     float lengthPathSq = D3DXVec2LengthSq(&vPath);
 
-    if ((!(globalend || precise_turn) && lengthMeProjSq >= lengthPathSq) ||
+    if ((!(globalend || precise_turn) && lengthMeProjSq >= lengthPathSq &&
+         (!Mods::switches().local_navigation || D3DXVec2Dot(&vPath, &vMe) >= 0.f)) ||
         ((globalend || precise_turn) && (POW2(m_PosX - des_x) + POW2(m_PosY - des_y) < 0.2f))) {
         m_MovePathCur++;
         if (m_MovePathCur >= m_MovePathCnt - 1) {
@@ -2076,12 +2183,56 @@ void CMatrixRobotAI::MoveByMovePath(int ms) {
     }
 
     // Если долго стоим на месте, то перерассчитать маршрут
-    if ((POW2(m_MoveTestPos.x - m_PosX) + POW2(m_MoveTestPos.y - m_PosY)) > POW2(5.0f)) {
+    const bool local = Mods::switches().local_navigation && !precise_turn && !IsDriven() &&
+                       m_OrdersList[0].GetOrderType() == ROT_MOVE_TO;
+    const float remaining = POW2(m_PosX - des_x) + POW2(m_PosY - des_y);
+    const int stalled = g_MatrixMap->GetTime() - m_MoveTestChange;
+    const bool advanced = local && (m_MovePathCnt < 2 || m_MovePathCur != previous_waypoint);
+    if (advanced || ((POW2(m_MoveTestPos.x - m_PosX) + POW2(m_MoveTestPos.y - m_PosY)) > POW2(5.0f) &&
+        (!local || remaining < POW2(m_MoveTestPos.x - des_x) + POW2(m_MoveTestPos.y - des_y)))) {
         m_MoveTestPos.x = m_PosX;
         m_MoveTestPos.y = m_PosY;
         m_MoveTestChange = g_MatrixMap->GetTime();
     }
-    else if ((g_MatrixMap->GetTime() - m_MoveTestChange) > 2000) {
+    else if (precise_turn && stalled >= 900 && Mods::switches().local_navigation &&
+             FindOrderLikeThat(ROT_MOVE_RETURN)) {
+        // A temporary passing pocket can fill up after it was chosen. End only
+        // the sidestep. ROT_MOVE_RETURN still owns the original destination.
+        StopMoving();
+    }
+    else if ((precise_turn || local) && stalled >= 1800 && Mods::switches().local_navigation &&
+             remaining <= POW2(GLOBAL_SCALE_MOVE) && !GetCaptureFactory() && !IsDriven() &&
+             (globalend || (m_MovePathCur + 3 == m_MovePathCnt &&
+                 m_MovePath[m_MovePathCnt - 1] == CPoint(m_DesX, m_DesY) &&
+                 m_MovePath[m_MovePathCur + 1].Dist2(m_MovePath[m_MovePathCnt - 1]) == 1 &&
+                 POW2(m_PosX - (m_DesX + 2) * GLOBAL_SCALE_MOVE) +
+                 POW2(m_PosY - (m_DesY + 2) * GLOBAL_SCALE_MOVE) <= POW2(GLOBAL_SCALE_MOVE))) &&
+             (g_MatrixMap->GetTime() / LOGIC_TAKT_PERIOD + GetSimId()) % 10 == 0 &&
+             !g_MatrixMap->PlaceIsEmpty(m_Unit[0].u1.s1.m_Kind - 1, ROBOT_MOVECELLS_PER_SIZE, m_DesX, m_DesY, this)) {
+        // A group can reissue a resumed move as an ordinary move between two allies.
+        // The last grid turn can be blocked too. Finish in place without snapping through allies.
+        // PLIsToPlace checks the assigned cell once the low-level move ends.
+        auto *env = GetEnv();
+        if (env->m_Place < 0 && env->m_PlaceAdd == CPoint(m_DesX, m_DesY))
+            env->m_PlaceAdd = CPoint(GetMapPosX(), GetMapPosY());
+        StopMoving();
+    }
+    else if (precise_turn && stalled >= 1800 && !globalend && Mods::switches().local_navigation &&
+             POW2(m_PosX - (m_DesX + 2) * GLOBAL_SCALE_MOVE) +
+             POW2(m_PosY - (m_DesY + 2) * GLOBAL_SCALE_MOVE) > POW2(GLOBAL_SCALE_MOVE) &&
+             !IsDriven() && !GetCaptureFactory() && m_OrdersList[0].GetOrderType() == ROT_MOVE_TO &&
+             !FindOrderLikeThat(ROT_MOVE_RETURN)) {
+        // The sidestep is over. If a neighbour blocks a precise grid corner,
+        // rejoin the regular route rather than retrying that corner forever.
+        m_OrdersList[0].m_Param4 = 0;
+        m_ZonePathCnt = m_MovePathCur = m_MovePathCnt = 0;
+    }
+    else if (local && stalled >= 900 && stalled - ms < 900 && remaining > POW2(20.f) &&
+             m_ZoneCur >= 0 && m_ZonePathNext < m_ZonePathCnt && !GetCaptureFactory()) {
+        // One local retry against actual positions. Keep the original deadline for a full replan.
+        ZoneMoveCalc(true);
+    }
+    else if (stalled > 2000) {
         m_ZonePathCnt = 0;
         m_MovePathCur = 0;
         m_MovePathCnt = 0;
@@ -2812,6 +2963,17 @@ bool CMatrixRobotAI::Seek(const D3DXVECTOR3 &dest, bool &rotate, bool end_path, 
             t *= std::min(1.0f, (1.0f - rangle / pi_f));
             m_Speed = m_Speed * t;
         }
+        // A short intermediate segment can be smaller than the chassis turning
+        // radius. Turn in place until forward motion closes the gap.
+        if (rotate && Mods::switches().local_navigation && !IsDriven() &&
+            !PreciseMove(m_OrdersList[0].m_Param4) &&
+            m_MovePathCur + 1 < m_MovePathCnt && m_OrdersList[0].GetOrderType() == ROT_MOVE_TO) {
+            const float toward = forward.x * destDir.x + forward.y * destDir.y;
+            if (toward <= 0.f)
+                m_Speed = 0.f;
+            else if (!end_path && toward < destLength * .707107f)
+                m_Speed *= toward / (destLength * .707107f);
+        }
         m_Velocity = forward * m_Speed;
     }
     return true;
@@ -3246,6 +3408,7 @@ struct CollisionData {
     bool stop;
     int ms;
     bool far_col;
+    bool stalled;
 };
 
 namespace {
@@ -3264,9 +3427,42 @@ bool YieldPathIsClear(CMatrixRobotAI &robot, const CPoint &start, const CPoint &
 }
 
 std::optional<YieldPlace> FindYieldPlace(CMatrixRobotAI &robot, const CMatrixRobotAI &requester,
-                                         const D3DXVECTOR2 &direction, bool can_retreat) {
+                                         const D3DXVECTOR2 &direction, bool can_retreat, bool retry) {
     const CPoint start(robot.GetMapPosX(), robot.GetMapPosY());
     const D3DXVECTOR2 origin(requester.m_PosX, requester.m_PosY);
+    // Collect neighbours once on a stalled retry, outside the collision callback.
+    // A free endpoint alone can send the robot back into the same blocked gap.
+    struct Neighbours {
+        D3DXVECTOR2 offsets[32];
+        int count = 0;
+    } parked;
+    const D3DXVECTOR2 here(robot.m_PosX, robot.m_PosY);
+    if (retry) {
+        g_MatrixMap->FindObjects(here, 11 * GLOBAL_SCALE_MOVE + 2 * COLLIDE_BOT_R, 1, TRACE_ROBOT, &robot,
+            [](const D3DXVECTOR2 &center, CMatrixMapStatic *object, uintptr_t context) {
+                auto &list = *reinterpret_cast<Neighbours *>(context);
+                if (object->IsLiveRobot() && !object->AsRobot()->FindOrderLikeThat(ROT_MOVE_TO)) {
+                    const auto *r = object->AsRobot();
+                    list.offsets[list.count++] = D3DXVECTOR2(r->m_PosX, r->m_PosY) - center;
+                }
+                return list.count < 32;
+            }, reinterpret_cast<uintptr_t>(&parked));
+    }
+    const auto clear = [&](const CPoint &candidate) {
+        if (parked.count) {
+            const auto leg = D3DXVECTOR2(candidate.x + 2.f, candidate.y + 2.f) * GLOBAL_SCALE_MOVE - here;
+            const float length2 = D3DXVec2LengthSq(&leg);
+            if (length2 < 1e-6f) return false;
+            for (int i = 0; i < parked.count; ++i) {
+                const auto &offset = parked.offsets[i];
+                const float along = D3DXVec2Dot(&leg, &offset);
+                if (along <= 0.f) continue;
+                const auto gap = offset - leg * std::min(1.f, along / length2);
+                if (D3DXVec2LengthSq(&gap) < POW2(2 * COLLIDE_BOT_R)) return false;
+            }
+        }
+        return YieldPathIsClear(robot, start, candidate);
+    };
     for (int radius = 1; radius <= 7; ++radius) {
         std::optional<CPoint> best;
         int best_distance = std::numeric_limits<int>::max();
@@ -3281,7 +3477,7 @@ std::optional<YieldPlace> FindYieldPlace(CMatrixRobotAI &robot, const CMatrixRob
                 const float along = D3DXVec2Dot(&delta, &direction);
                 const float lateral = delta.x * direction.y - delta.y * direction.x;
                 if (along < -COLLIDE_BOT_R || std::abs(lateral) < COLLIDE_BOT_R * 2.3f ||
-                    dx * dx + dy * dy >= best_distance || !YieldPathIsClear(robot, start, candidate))
+                    dx * dx + dy * dy >= best_distance || !clear(candidate))
                     continue;
                 best = candidate;
                 best_distance = dx * dx + dy * dy;
@@ -3293,7 +3489,7 @@ std::optional<YieldPlace> FindYieldPlace(CMatrixRobotAI &robot, const CMatrixRob
     if (can_retreat) {
         for (const int cells : {5, 4, 3}) {
             const CPoint candidate(start.x + Float2Int(direction.x * cells), start.y + Float2Int(direction.y * cells));
-            if (YieldPathIsClear(robot, start, candidate))
+            if (clear(candidate))
                 return YieldPlace{candidate, true};
         }
     }
@@ -3302,7 +3498,23 @@ std::optional<YieldPlace> FindYieldPlace(CMatrixRobotAI &robot, const CMatrixRob
 
 void RequestFriendlyYield(CollisionData &data, CMatrixRobotAI &other, const D3DXVECTOR2 &delta, float distance) {
     auto &requester = *data.robot;
-    if (distance > COLLIDE_BOT_R * 3.0f || requester.FindOrderLikeThat(ROT_MOVE_RETURN) ||
+    const bool early = distance > COLLIDE_BOT_R * 3.0f;
+    if (early) {
+        // Reuse the collision query. Only preempt a head-on encounter predicted
+        // within half a second, never a parallel column or an idle neighbour.
+        if (!Mods::switches().local_navigation || distance > COLLIDE_BOT_R * 4.f ||
+            (g_MatrixMap->GetTime() / LOGIC_TAKT_PERIOD + requester.GetSimId()) % 5 != 0 ||
+            data.vel.x * other.m_Velocity.x + data.vel.y * other.m_Velocity.y >= 0.f) return;
+        const D3DXVECTOR2 relative(requester.m_Velocity.x - other.m_Velocity.x,
+                                   requester.m_Velocity.y - other.m_Velocity.y);
+        const float speed2 = D3DXVec2LengthSq(&relative);
+        if (speed2 < 1e-6f) return;
+        const float ticks = std::clamp(-D3DXVec2Dot(&delta, &relative) / speed2, 0.f,
+                                       500.f / LOGIC_TAKT_PERIOD);
+        const auto closest = delta + relative * ticks;
+        if (D3DXVec2LengthSq(&closest) >= POW2(COLLIDE_BOT_R * 2.f)) return;
+    }
+    if (requester.FindOrderLikeThat(ROT_MOVE_RETURN) ||
         requester.IsDriven() || !requester.FindOrderLikeThat(ROT_MOVE_TO) || !other.CanBreakOrder())
         return;
     const D3DXVECTOR2 travel(data.vel.x, data.vel.y);
@@ -3322,10 +3534,44 @@ void RequestFriendlyYield(CollisionData &data, CMatrixRobotAI &other, const D3DX
                            cell.y + ROBOT_MOVECELLS_PER_SIZE * .5f) * GLOBAL_SCALE_MOVE;
     };
     const auto requester_goal = center(requester_destination) - D3DXVECTOR2(other.m_PosX, other.m_PosY);
-    if (D3DXVec2Dot(&requester_goal, &direction) < COLLIDE_BOT_R)
+    // At an occupied destination there is no remaining lane beyond the blocker.
+    // Only ask an idle ally to vacate it after sustained contact.
+    const bool near_goal = data.stalled && distance < COLLIDE_BOT_R * 2.1f &&
+        D3DXVec2LengthSq(&requester_goal) < POW2(COLLIDE_BOT_R * 2) &&
+        (g_MatrixMap->GetTime() / LOGIC_TAKT_PERIOD + requester.GetSimId()) % 25 == 0;
+    CPoint other_destination;
+    if (near_goal && !g_MatrixMap->IsHumanControlled(requester.GetSide()) &&
+        !requester.IsDisableManual() && !requester.GetCaptureFactory() &&
+        other.FindOrderLikeThat(ROT_FIRE) && !other.FindOrderLikeThat(ROT_MOVE_TO) &&
+        !other.FindOrderLikeThat(ROT_MOVE_RETURN) && !other.IsDriven() && !other.IsDisableManual() &&
+        D3DXVec2LengthSq(&requester_goal) < POW2(COLLIDE_BOT_R)) {
+        // Keep the gun in position. Park the arriving AI on its own side of the blocker.
+        if (const auto place = FindYieldPlace(requester, other, -direction, false)) {
+            requester.GetEnv()->m_Place = -1;
+            requester.GetEnv()->m_PlaceAdd = place->cell;
+            requester.MoveTo(place->cell.x, place->cell.y);
+        }
+        return;
+    }
+    if (near_goal && requester.GetSimId() < other.GetSimId() &&
+        !g_MatrixMap->IsHumanControlled(requester.GetSide()) && !requester.GetCaptureFactory() &&
+        !other.GetCaptureFactory() && !other.IsDriven() && !other.IsDisableManual() &&
+        !other.FindOrderLikeThat(ROT_MOVE_RETURN) && other.GetMoveToCoords(other_destination) &&
+        other_destination == requester_destination) {
+        // Two AI units cannot park on the same cell. The lower ID keeps it.
+        // Move only the duplicate to a verified free pocket, without reserving the shared cell again.
+        if (const auto place = FindYieldPlace(other, requester, direction, false)) {
+            other.GetEnv()->m_Place = -1;
+            other.GetEnv()->m_PlaceAdd = place->cell;
+            other.MoveTo(place->cell.x, place->cell.y);
+        }
+        return;
+    }
+    const bool occupied_goal = near_goal && !other.GetOrdersInPool() &&
+        D3DXVec2LengthSq(&requester_goal) < POW2(COLLIDE_BOT_R);
+    if (!occupied_goal && D3DXVec2Dot(&requester_goal, &direction) < COLLIDE_BOT_R)
         return;
 
-    CPoint other_destination;
     if (other.GetMoveToCoords(other_destination)) {
         if (requester.GetGroupLogic() >= 0 && requester.GetGroupLogic() == other.GetGroupLogic())
             return; // Local collision avoidance keeps the squad moving while it turns or parks.
@@ -3337,24 +3583,46 @@ void RequestFriendlyYield(CollisionData &data, CMatrixRobotAI &other, const D3DX
         if (D3DXVec2Dot(&other_goal, &direction) > 0)
             return;
     }
-    other.YieldToRobot(requester, direction, true);
+    else if (early) return;
+    other.YieldToRobot(requester, direction, !early);
 }
 
 } // namespace
 
 bool CMatrixRobotAI::YieldToRobot(const CMatrixRobotAI &requester, const D3DXVECTOR2 &direction, bool retreat) {
-    if (GetMaxSpeed() <= 0 || IsDriven() || GetCaptureFactory() || IsDisableManual() ||
-        FindOrderLikeThat(ROT_MOVE_RETURN) || m_OrdersInPool + (FindOrderLikeThat(ROT_MOVE_TO) ? 1 : 2) > MAX_ORDERS)
+    if (GetMaxSpeed() <= 0 || IsDriven() || GetCaptureFactory() || IsDisableManual())
+        return false;
+    if (FindOrderLikeThat(ROT_MOVE_RETURN)) {
+        // A second lane may cross the waiting pocket. Allow one lateral correction
+        // while keeping the original destination and without stacking return orders.
+        auto &pending = m_OrdersList[0];
+        if (!Mods::switches().local_navigation || pending.GetOrderType() != ROT_MOVE_RETURN ||
+            std::abs(pending.m_Param3) != 1.f || pending.m_Param4 <= 0 ||
+            pending.m_Param4 == requester.GetSimId() || m_OrdersInPool >= MAX_ORDERS ||
+            FindOrderLikeThat(ROT_MOVE_TO) || g_MatrixMap->GetTime() - m_MoveTestChange < 1800 ||
+            (g_MatrixMap->GetTime() / LOGIC_TAKT_PERIOD + GetSimId()) % 25 != 0 ||
+            POW2(m_PosX - requester.m_PosX) + POW2(m_PosY - requester.m_PosY) > POW2(COLLIDE_BOT_R * 2.1f))
+            return false;
+        const auto pocket = FindYieldPlace(*this, requester, direction, false);
+        if (!pocket) return false;
+        pending.m_Param3 = 3.f;
+        pending.m_Param4 = requester.GetSimId();
+        MoveTo(pocket->cell.x, pocket->cell.y);
+        m_OrdersList[0].m_Param4 = move_after_yield;
+        return true;
+    }
+    if (m_OrdersInPool + (FindOrderLikeThat(ROT_MOVE_TO) ? 1 : 2) > MAX_ORDERS)
         return false;
     const auto place = FindYieldPlace(*this, requester, direction, retreat);
     if (!place)
         return false;
     CPoint resume(GetMapPosX(), GetMapPosY());
-    GetMoveToCoords(resume);
+    const bool interrupted = GetMoveToCoords(resume);
     auto *order = AllocPlaceForOrderOnTop();
     if (!order)
         return false;
-    order->SetOrder(ROT_MOVE_RETURN, float(resume.x), float(resume.y), place->retreat ? -1.0f : 1.0f,
+    const float mode = !interrupted && Mods::switches().local_navigation ? 2.f : 1.f;
+    order->SetOrder(ROT_MOVE_RETURN, float(resume.x), float(resume.y), place->retreat ? -mode : mode,
                     requester.GetSimId());
     MoveTo(place->cell.x, place->cell.y);
     m_OrdersList[0].m_Param4 = move_after_yield;
@@ -3548,15 +3816,13 @@ static bool CollisionCallback(
                                     pCurrBot->CollisionId() < data->robot->CollisionId())
                                     ;  // Только один из двух роботов моежт двигатся
                                 else {
-                                    data->far_col = true;
-                                    // Before contact, match a moving squad mate instead of halving
-                                    // its pace. The close collision branch still stops overlaps.
-                                    const bool together = friendly && Mods::switches().formations &&
-                                        data->robot->GetGroupLogic() >= 0 &&
+                                    // Formation members keep their own speed up to physical contact.
+                                    if (friendly && Mods::switches().formations && data->robot->GetGroupLogic() >= 0 &&
                                         data->robot->GetGroupLogic() == pCurrBot->GetGroupLogic() &&
-                                        g_MatrixMap->IsHumanControlled(pCurrBot->GetSide());
-                                    data->robot->m_ColSpeed = std::min(data->robot->m_GroupSpeed,
-                                        pCurrBot->m_GroupSpeed * (together ? 1.f : .5f));
+                                        g_MatrixMap->GetSideById(pCurrBot->GetSide())->FormationState().Active(pCurrBot->GetGroupLogic()))
+                                        break;
+                                    data->far_col = true;
+                                    data->robot->m_ColSpeed = std::min(data->robot->m_GroupSpeed, pCurrBot->m_GroupSpeed * .5f);
                                 }
                             }
                         }
@@ -3602,6 +3868,7 @@ D3DXVECTOR3 CMatrixRobotAI::RobotToObjectCollision(const D3DXVECTOR3 &vel, int m
     data.stop = false;
     data.ms = ms;
     data.far_col = false;
+    data.stalled = Mods::switches().local_navigation && g_MatrixMap->GetTime() - m_MoveTestChange >= 500;
     g_MatrixMap->FindObjects(D3DXVECTOR3(m_PosX, m_PosY, m_Core->m_GeoCenter.z), COLLIDE_BOT_R * 3, 1,
                              TRACE_ROBOT | TRACE_CANNON, this, CollisionCallback, (uintptr_t)&data);
 
@@ -5485,7 +5752,7 @@ RobotMotionState CMatrixRobotAI::CaptureMotion() const {
         m_MoveTestPos, m_MoveTestChange, {m_PosX, m_PosY}, m_Forward, m_Velocity, m_CollAvoid,
         m_Speed, m_GroupSpeed, m_ColSpeed, m_SyncMul, m_Cols, m_ColsWeight, m_ColsWeight2
     };
-    if (m_ZonePathCnt > 0) motion.zones.assign(m_ZonePath, m_ZonePath + m_ZonePathCnt);
+    if (m_ZonePath && m_ZonePathCnt > 0) motion.zones.assign(m_ZonePath, m_ZonePath + m_ZonePathCnt);
     return motion;
 }
 
@@ -6194,6 +6461,9 @@ void CMatrixRobotAI::ReleaseMe(void) {
         HFree(m_ZonePath, g_MatrixHeap);
         m_ZonePath = NULL;
     }
+    // A snapshot can still visit a dying robot before it leaves the scene.
+    m_ZonePathCnt = 0;
+    m_ZonePathNext = -1;
 
     if (CMatrixSideUnit *side = Driver()) {
         side->ForgetDrivenObject(*this);

@@ -42,6 +42,10 @@ EffectDistance=0
 TrimHidden=On
 ModelDetail=1
 SceneThreads=On
+TerrainFixes=On
+SmoothNormals=On
+SmoothLighting=On
+SimpleWater=Off
 // Camera scroll speed as a percentage of the configured speed, 25-300.
 CameraSpeed=100
 // On or Off. Display the pilot's nickname above a manually controlled robot or turret in a network battle.

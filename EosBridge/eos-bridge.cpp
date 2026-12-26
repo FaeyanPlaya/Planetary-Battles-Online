@@ -17,6 +17,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <thread>
+#include <iphlpapi.h>
+#include <icmpapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +46,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-enum Kind : std::uint8_t { Open = 1, Accepted, Refused, Data, Close };
+enum Kind : std::uint8_t { Open = 1, Accepted, Refused, Data, Close, Probe, Echo };
 constexpr std::uint8_t opener_bit = 0x80;
 constexpr std::size_t header = 5, max_payload = EOS_P2P_MAX_PACKET_SIZE - header;
 constexpr std::size_t read_limit = 256 * 1024;  // a stream's bytes waiting for EOS before its socket is read again
@@ -89,7 +92,12 @@ struct Local {
     std::string peer;
     std::uint32_t id = 0;
     bool mine = false;  // this side opened it
-    std::string to_peer;
+    std::string to_peer, inbound, outbound;
+    Clock::time_point next_probe{}, next_echo{};
+    Clock::time_point last_data{}, last_ping_sent{};
+    std::map<unsigned, Clock::time_point> probes;
+    unsigned serial = 0, answered = 0, expired = 0, failed = 0;
+    int peak_ms = 0;
     Clock::time_point until{};
 };
 
@@ -124,6 +132,7 @@ struct Bridge {
     EOS_NotificationId auth_expiration = EOS_INVALID_NOTIFICATIONID;
     EOS_NotificationId login_status = EOS_INVALID_NOTIFICATIONID;
     EOS_NotificationId peer_request = EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId established = EOS_INVALID_NOTIFICATIONID;
     EOS_NotificationId peer_closed = EOS_INVALID_NOTIFICATIONID;
     bool auth_lost = false;
     EOS_P2P_SocketId socket_id{};
@@ -155,11 +164,13 @@ bool send_packet(const std::string &peer, std::uint8_t kind, std::uint32_t id, b
     o.LocalUserId = b.me;
     o.RemoteUserId = EOS_ProductUserId_FromString(peer.c_str());
     o.SocketId = &b.socket_id;
-    o.Channel = 0;
+    const bool diagnostic = kind == Probe || kind == Echo;
+    o.Channel = diagnostic ? 1 : 0;
     o.DataLengthBytes = std::uint32_t(header + size);
     o.Data = packet;
-    o.bAllowDelayedDelivery = EOS_TRUE;
-    o.Reliability = EOS_EPacketReliability::EOS_PR_ReliableOrdered;
+    o.bAllowDelayedDelivery = diagnostic ? EOS_FALSE : EOS_TRUE;
+    o.Reliability = diagnostic ? EOS_EPacketReliability::EOS_PR_UnreliableUnordered
+                               : EOS_EPacketReliability::EOS_PR_ReliableOrdered;
     const EOS_EResult r = EOS_P2P_SendPacket(b.p2p, &o);
     if (r == EOS_EResult::EOS_InvalidAuth) {
         b.auth_lost = true;
@@ -439,6 +450,45 @@ void command(Local &l, const std::string &line) {
     }
 }
 
+long long tick_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+// Lines may straddle TCP reads or EOS packets. Record only numeric ping/pong IDs.
+void markers(Local &l, bool outgoing, const char *data, size_t length) {
+    auto &prefix = outgoing ? l.outbound : l.inbound;
+    while (length) {
+        const auto *nl = static_cast<const char *>(std::memchr(data, '\n', length));
+        const size_t n = nl ? size_t(nl - data) : length;
+        prefix.append(data, std::min(n, 16 - prefix.size()));
+        if (!nl) return;
+        if ((prefix.starts_with("ping ") || prefix.starts_with("pong ")) && prefix.size() > 5 &&
+            prefix[5] >= '0' && prefix[5] <= '9') {
+            if (outgoing && prefix[1] == 'i') l.last_ping_sent = Clock::now();
+            say("marker stream=%u local=%u tick=%lld %s %s=%lu", l.id, l.key, tick_ms(),
+                outgoing ? "from_game" : "to_game", prefix[1] == 'i' ? "ping" : "pong",
+                std::strtoul(prefix.c_str() + 5, nullptr, 10));
+        }
+        prefix.clear();
+        data = nl + 1;
+        length -= n + 1;
+    }
+}
+
+void probe(Local &l, Clock::time_point now) {
+    if (l.role != Local::Role::Stream || l.closing || now < l.next_probe) return;
+    l.next_probe = now + std::chrono::milliseconds(500);
+    while (!l.probes.empty() && now - l.probes.begin()->second >= std::chrono::seconds(3)) {
+        say("probe local=%u tick=%lld timeout=%u", l.key, tick_ms(), l.probes.begin()->first);
+        l.probes.erase(l.probes.begin());
+        ++l.expired;
+    }
+    const unsigned seq = ++l.serial;
+    if (send_packet(l.peer, Probe, l.id, l.mine, reinterpret_cast<const char *>(&seq), sizeof(seq)))
+        l.probes.emplace(seq, now);
+    else ++l.failed;
+}
+
 void packet(const std::string &peer, const std::uint8_t *data, std::uint32_t size) {
     if (size < header) return;
     const std::uint8_t kind = data[0] & ~opener_bit;
@@ -467,6 +517,27 @@ void packet(const std::string &peer, const std::uint8_t *data, std::uint32_t siz
         return;
     }
     Local *l = stream(peer, id, !from_opener);
+    if (kind == Probe || kind == Echo) {
+        if (!l || l->role != Local::Role::Stream || length != sizeof(unsigned)) return;
+        const auto now = Clock::now();
+        if (kind == Probe) {
+            if (now >= l->next_echo) {
+                l->next_echo = now + std::chrono::milliseconds(50);
+                send_packet(peer, Echo, id, l->mine, payload, length);
+            }
+        } else {
+            unsigned seq;
+            std::memcpy(&seq, payload, sizeof(seq));
+            const auto sent = l->probes.find(seq);
+            if (sent == l->probes.end()) return;
+            const int ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(now - sent->second).count());
+            l->peak_ms = std::max(l->peak_ms, ms);
+            ++l->answered;
+            say("probe local=%u tick=%lld seq=%u rtt_ms=%d", l->key, tick_ms(), seq, ms);
+            l->probes.erase(sent);
+        }
+        return;
+    }
     if (!l) {
         if (kind != Close) send_packet(peer, Close, id, !from_opener);  // a stream this side no longer has
         return;
@@ -479,6 +550,8 @@ void packet(const std::string &peer, const std::uint8_t *data, std::uint32_t siz
         reply(*l, "FAIL refused");
         drop(*l, "refused");
     } else if (kind == Data && l->role == Local::Role::Stream) {
+        l->last_data = Clock::now();
+        markers(*l, false, payload, length);
         l->out.append(payload, length);
         // The game reads its socket every frame: so much waiting for it is a peer filling this PC's memory.
         if (l->out.size() > write_limit) {
@@ -501,6 +574,12 @@ void EOS_CALL on_request(const EOS_P2P_OnIncomingConnectionRequestInfo *info) {
     o.RemoteUserId = info->RemoteUserId;
     o.SocketId = &b.socket_id;
     EOS_P2P_AcceptConnection(b.p2p, &o);
+}
+
+void EOS_CALL on_established(const EOS_P2P_OnPeerConnectionEstablishedInfo *info) {
+    say("network peer=%s tick=%lld path=%s", puid_text(info->RemoteUserId).c_str(), tick_ms(),
+        info->NetworkType == EOS_ENetworkConnectionType::EOS_NCT_DirectConnection ? "direct" :
+        info->NetworkType == EOS_ENetworkConnectionType::EOS_NCT_RelayedConnection ? "relay" : "unknown");
 }
 
 void EOS_CALL on_closed(const EOS_P2P_OnRemoteConnectionClosedInfo *info) {
@@ -539,6 +618,11 @@ void logged_in(EOS_ProductUserId user) {
     c.LocalUserId = b.me;
     c.SocketId = &b.socket_id;
     b.peer_closed = EOS_P2P_AddNotifyPeerConnectionClosed(b.p2p, &c, nullptr, on_closed);
+    EOS_P2P_AddNotifyPeerConnectionEstablishedOptions established{};
+    established.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONESTABLISHED_API_LATEST;
+    established.LocalUserId = b.me;
+    established.SocketId = &b.socket_id;
+    b.established = EOS_P2P_AddNotifyPeerConnectionEstablished(b.p2p, &established, nullptr, on_established);
     EOS_P2P_SetPacketQueueSizeOptions q{};
     q.ApiVersion = EOS_P2P_SETPACKETQUEUESIZE_API_LATEST;
     q.IncomingPacketQueueMaxSizeBytes = 16 * 1024 * 1024;
@@ -677,11 +761,12 @@ bool start_eos(const std::filesystem::path &ids_file) {
     return true;
 }
 
-void receive() {
+void receive(const std::uint8_t *requested = nullptr) {
     if (!b.me) return;
     EOS_P2P_ReceivePacketOptions o{};
     o.ApiVersion = EOS_P2P_RECEIVEPACKET_API_LATEST;
     o.LocalUserId = b.me;
+    o.RequestedChannel = requested;
     o.MaxDataSizeBytes = EOS_P2P_MAX_PACKET_SIZE;
     std::uint8_t data[EOS_P2P_MAX_PACKET_SIZE];
     for (int n = 0; n < 4096; ++n) {
@@ -689,9 +774,75 @@ void receive() {
         EOS_P2P_SocketId socket{};
         std::uint8_t channel = 0;
         std::uint32_t size = 0;
-        if (EOS_P2P_ReceivePacket(b.p2p, &o, &from, &socket, &channel, data, &size) != EOS_EResult::EOS_Success) break;
+        const auto result = EOS_P2P_ReceivePacket(b.p2p, &o, &from, &socket, &channel, data, &size);
+        if (result != EOS_EResult::EOS_NotFound && result != EOS_EResult::EOS_Success) {
+            static Clock::time_point next[3]{};
+            auto &limit = next[requested ? *requested : 2];
+            if (Clock::now() >= limit) {
+                say("receive tick=%lld channel=%d error=%s", tick_ms(), requested ? int(*requested) : -1,
+                    EOS_EResult_ToString(result));
+                limit = Clock::now() + std::chrono::seconds(1);
+            }
+        }
+        if (result != EOS_EResult::EOS_Success) break;
+        if (size < header) continue;
+        const auto kind = data[0] & ~opener_bit;
+        if (channel != (kind == Probe || kind == Echo ? 1 : 0)) continue;
         packet(puid_text(from), data, size);
     }
+}
+
+// Keep the event and reply storage alive until the asynchronous request completes.
+// ICMP is only a comparison signal. It never changes lockstep timing or connectivity.
+struct ReferencePing {
+    HANDLE handle = INVALID_HANDLE_VALUE, event = nullptr;
+    alignas(ICMP_ECHO_REPLY) unsigned char reply[sizeof(ICMP_ECHO_REPLY) + 64]{};
+    char payload[4] = {'P','B','O',0};
+    bool pending = false;
+    void poll(const char *label, DWORD address) {
+        if (pending) {
+            if (WaitForSingleObject(event, 0) != WAIT_OBJECT_0) return;
+            pending = false;
+            report(label, IcmpParseReplies(reply, sizeof reply));
+        }
+        if (!address) return;
+        if (handle == INVALID_HANDLE_VALUE) handle = IcmpCreateFile();
+        if (!event) event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event || handle == INVALID_HANDLE_VALUE) return;
+        ResetEvent(event);
+        const DWORD count = IcmpSendEcho2(handle, event, nullptr, nullptr, address, payload, sizeof payload,
+                                          nullptr, reply, sizeof reply, 1500);
+        if (!count && GetLastError() == ERROR_IO_PENDING) pending = true;
+        else report(label, count);
+    }
+    void report(const char *label, DWORD count) {
+        auto *r = reinterpret_cast<ICMP_ECHO_REPLY *>(reply);
+        if (count && r->Status == IP_SUCCESS)
+            say("reference tick=%lld target=%s ms=%lu", tick_ms(), label, r->RoundTripTime);
+        else say("reference tick=%lld target=%s status=%lu", tick_ms(), label, count ? r->Status : GetLastError());
+    }
+};
+
+void references(bool active) {
+    static ReferencePing gateway, internet;
+    static Clock::time_point next{};
+    static const bool enabled = !std::getenv("PBO_NO_ICMP");
+    if (!enabled) return;
+    DWORD external = 0, hop = 0;
+    if (active && Clock::now() >= next) {
+        next = Clock::now() + std::chrono::seconds(2);
+        external = htonl(0x01010101);  // 1.1.1.1
+        MIB_IPFORWARDROW route{};
+        if (GetBestRoute(external, 0, &route) == NO_ERROR) hop = route.dwForwardNextHop;
+    }
+    gateway.poll("gateway", hop);
+    internet.poll("internet", external);
+}
+
+bool silent_peer(const Local &l, Clock::time_point now) {
+    return l.role == Local::Role::Stream && !l.closing && l.last_data != Clock::time_point{} &&
+        l.last_ping_sent != Clock::time_point{} && now - l.last_ping_sent < std::chrono::seconds(2) &&
+        now - l.last_data >= std::chrono::seconds(25);
 }
 
 // Queue sizes and loop gaps distinguish bridge congestion from a game loop that stopped reading.
@@ -701,19 +852,36 @@ void diagnostics() {
     const auto now = Clock::now();
     longest = std::max(longest, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - previous).count()));
     previous = now;
-    if (now - reported < std::chrono::seconds(10)) return;
+    bool active = false;
+    for (auto &l : b.locals) {
+        if (silent_peer(*l, now)) drop(*l, "no battle data for 25s despite ongoing pings");
+        probe(*l, now);
+        active |= l->role == Local::Role::Stream && !l->closing;
+    }
+    references(active);
+    if (now - reported < std::chrono::seconds(1)) return;
     reported = now;
-    if (b.p2p && !b.locals.empty()) {
+    if (b.p2p && std::any_of(b.locals.begin(), b.locals.end(), [](const auto &l) { return l->role == Local::Role::Stream; })) {
         std::size_t to_eos = 0, to_game = 0;
         for (const auto &l : b.locals) { to_eos += l->to_peer.size(); to_game += l->out.size(); }
         EOS_P2P_GetPacketQueueInfoOptions options{};
         options.ApiVersion = EOS_P2P_GETPACKETQUEUEINFO_API_LATEST;
         EOS_P2P_PacketQueueInfo queues{};
-        if (EOS_P2P_GetPacketQueueInfo(b.p2p, &options, &queues) == EOS_EResult::EOS_Success)
-            say("queues: game->EOS=%llu EOS->game=%llu EOS outgoing=%llu incoming=%llu bytes, longest bridge loop=%lld ms, auth=%d lost=%d",
+        if (EOS_P2P_GetPacketQueueInfo(b.p2p, &options, &queues) == EOS_EResult::EOS_Success) {
+            say("queues: tick=%lld game->EOS=%llu EOS->game=%llu EOS outgoing=%llu incoming=%llu bytes, longest bridge loop=%lld ms, auth=%d auth_lost=%d", tick_ms(),
                 static_cast<unsigned long long>(to_eos), static_cast<unsigned long long>(to_game),
                 static_cast<unsigned long long>(queues.OutgoingPacketQueueCurrentSizeBytes),
                 static_cast<unsigned long long>(queues.IncomingPacketQueueCurrentSizeBytes), longest, int(b.login), int(b.auth_lost));
+            if (queues.IncomingPacketQueueCurrentSizeBytes) {
+                // Retry channels separately without discarding reliable data.
+                for (std::uint8_t channel : {0, 1}) receive(&channel);
+                EOS_P2P_PacketQueueInfo after{};
+                if (EOS_P2P_GetPacketQueueInfo(b.p2p, &options, &after) == EOS_EResult::EOS_Success &&
+                    after.IncomingPacketQueueCurrentSizeBytes)
+                    say("receive tick=%lld still queued=%llu", tick_ms(),
+                        static_cast<unsigned long long>(after.IncomingPacketQueueCurrentSizeBytes));
+            }
+        }
     }
     longest = 0;
 }
@@ -737,6 +905,7 @@ bool pump(Local &l) {
         }
         if (n < 0) break;
         if (l.role == Local::Role::Stream) {
+            markers(l, true, buffer, n);
             l.to_peer.append(buffer, n);
             continue;
         }
@@ -801,6 +970,16 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (a == "--parent" && i + 1 < argc) {
+            // Keep a handle to this exact game process even if its PID is reused.
+            // Independent of the EOS pump, including a blocked SDK call or a game crash.
+            HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, std::strtoul(argv[++i], nullptr, 10));
+            if (!game) return 2;
+            std::thread([game] {
+                WaitForSingleObject(game, INFINITE);
+                TerminateProcess(GetCurrentProcess(), 0);
+            }).detach();
+        }
         else if (a == "--ids" && i + 1 < argc) ids = argv[++i];
         else if (a == "--fresh-identity") b.fresh = true;
     }
@@ -843,16 +1022,19 @@ int main(int argc, char **argv) {
             b.locals.push_back(std::move(l));
         }
         if (b.platform) EOS_Platform_Tick(b.platform);
-        diagnostics();
         retry_login();
         receive();
+        diagnostics();
         rooms_tick();
         for (auto it = b.locals.begin(); it != b.locals.end();) {
             if (pump(**it)) {
                 ++it;
                 continue;
             }
-            closesocket((*it)->socket);
+            const auto &l = **it;
+            if (l.serial) say("probe summary local=%u sent_attempts=%u replies=%u timeout=%u failed=%u pending=%zu peak_ms=%d",
+                              l.key, l.serial, l.answered, l.expired, l.failed, l.probes.size(), l.peak_ms);
+            closesocket(l.socket);
             it = b.locals.erase(it);
         }
         for (auto it = b.incoming.begin(); it != b.incoming.end();) {
@@ -870,6 +1052,7 @@ int main(int argc, char **argv) {
     if (b.auth_expiration != EOS_INVALID_NOTIFICATIONID) EOS_Connect_RemoveNotifyAuthExpiration(b.connect, b.auth_expiration);
     if (b.login_status != EOS_INVALID_NOTIFICATIONID) EOS_Connect_RemoveNotifyLoginStatusChanged(b.connect, b.login_status);
     if (b.peer_request != EOS_INVALID_NOTIFICATIONID) EOS_P2P_RemoveNotifyPeerConnectionRequest(b.p2p, b.peer_request);
+    if (b.established != EOS_INVALID_NOTIFICATIONID) EOS_P2P_RemoveNotifyPeerConnectionEstablished(b.p2p, b.established);
     if (b.peer_closed != EOS_INVALID_NOTIFICATIONID) EOS_P2P_RemoveNotifyPeerConnectionClosed(b.p2p, b.peer_closed);
     if (b.platform) EOS_Platform_Release(b.platform);
     EOS_Shutdown();

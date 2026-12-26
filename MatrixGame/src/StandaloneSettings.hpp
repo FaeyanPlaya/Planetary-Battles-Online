@@ -47,6 +47,10 @@ struct Values {
     bool render_stats = false;
     bool static_batch = true;
     bool scene_threads = true;
+    bool terrain_fixes = true;
+    bool smooth_normals = true;
+    bool smooth_lighting = true;
+    bool simple_water = false;
     bool instancing = true;
     bool occlusion = true;
     bool vsync = false;

@@ -107,10 +107,11 @@ std::string to_line(const State &state, int you) {
         pings += (pings.empty() ? "" : ",") + (p.ping >= 0 ? std::to_string(p.ping) : std::string("-"));
         personal += (personal.empty() ? "" : "|") + mods_text(p.personal, ';');
     }
-    return std::format("lobby you={} ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} auto={} limit={} coop={} people={} pings={} maphash={} mods={} mappack={} verified={} personal={} map={}",
+    return std::format("lobby you={} ai={} manual={} manual_bonus={} delay={} dropped={} resync={} follow={} auto={} limit={} coop={} legacy_rng={} original_damage={} people={} pings={} maphash={} mods={} mappack={} verified={} personal={} map={}",
                        you, state.ai_resources, state.manual_control ? 1 : 0, state.manual_bonus ? 1 : 0, state.delay,
                        state.dropped_ai ? "ai" : "idle", state.auto_resync ? "on" : "off", state.delay_follows ? "on" : "off", state.auto_delay,
-                       std::clamp(state.player_limit, 2, max_people), state.cooperative ? 1 : 0, people, pings,
+                       std::clamp(state.player_limit, 2, max_people), state.cooperative ? 1 : 0,
+                       int(state.legacy_rng), int(state.original_damage), people, pings,
                        state.map_hash.empty() ? "-" : state.map_hash, mods_text(state.mods, ','),
                        state.map_pack.empty() ? "-" : state.map_pack, state.verified_only ? 1 : 0,
                        personal.empty() ? "-" : personal, utils::from_wstring(state.map));
@@ -204,6 +205,12 @@ std::optional<Received> from_line(std::string_view line) {
             if (value != "ai" && value != "idle") return std::nullopt;
             r.state.dropped_ai = value == "ai";
             continue;  // optional
+        }
+        else if (key == "legacy_rng" || key == "original_damage") {
+            if (value != "0" && value != "1") return std::nullopt;
+            if (key == "legacy_rng") r.state.legacy_rng = value == "1";
+            else r.state.original_damage = value == "1";
+            continue;
         }
         else if (key == "resync") {
             if (value != "on" && value != "off") return std::nullopt;

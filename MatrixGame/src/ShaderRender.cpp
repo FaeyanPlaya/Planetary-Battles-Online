@@ -1,5 +1,6 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #include "ShaderRender.hpp"
+#include "TerrainSmoothing.hpp"
 #include "MapDraw.hpp"
 #include <bit>
 #include "RenderStats.hpp"
@@ -112,6 +113,7 @@ constexpr const char *water_vs =
     "    float2 uv : TEXCOORD3;\n"
     "    float2 refl : TEXCOORD4;\n"
     "    float4 light : TEXCOORD5;\n"
+    "    float fogDivisor : TEXCOORD6;\n"
     "};\n"
     "Out main(In i) {\n"
     "    Out o;\n"
@@ -123,7 +125,12 @@ constexpr const char *water_vs =
     "    o.refl = mul(n, (float3x3)ViewM).xy;\n"
     "    o.light.rgb = saturate(LightAmbient.rgb + LightDiffuse.rgb * max(dot(n, LightDir.xyz), 0));\n"
     "    float z = Fog.w > 0.5 ? o.hpos.w : o.hpos.z / o.hpos.w;\n"
-    "    o.light.a = Fog.z * (1 - saturate((Fog.y - z) / max(Fog.y - Fog.x, 1e-6)));\n"
+    // On the large plane, clamp after interpolation. Carry clip z and w separately for Z fog.
+    "    o.fogDivisor = 1;\n"
+    "    if (Fog.z > 1.5) {\n"
+    "        o.fogDivisor = Fog.w > 0.5 ? 1 : o.hpos.w;\n"
+    "        o.light.a = ((Fog.w > 0.5 ? o.hpos.w : o.hpos.z) - Fog.x * o.fogDivisor) / max(Fog.y - Fog.x, 1e-6);\n"
+    "    } else o.light.a = Fog.z * (1 - saturate((Fog.y - z) / max(Fog.y - Fog.x, 1e-6)));\n"
     "    o.mask = i.mask;\n"
     "    o.uv = i.uv;\n"
     "    return o;\n"
@@ -254,6 +261,7 @@ struct State {
     IDirect3DTexture9 *land = nullptr;
     const void *land_map = nullptr;
     std::uintptr_t land_generation = 0;
+    bool smooth_land = false;
     int land_width = 0, land_height = 0;
     // A resource pack's maps of the textures the world pass draws (_n, _s, _e, _e_s; only the packs', and only while
     // the world shader reads them: the game itself never does): by the picture's name (TextureName), each read once
@@ -323,6 +331,10 @@ struct State {
     unsigned mirror_survey_cooldown = 0;
     bool mirror_survey_pending = false;
     bool mirror_water = false, mirror_materials = false;
+    bool sky_wanted = false;
+    bool lab_sky = false;
+    IDirect3DTexture9 *sky_atlas = nullptr;
+    IDirect3DTexture9 *sky_gloss = nullptr;
     bool mirrored_reflections = false;
     D3DXMATRIX reflection_frustum{};
     float reflection_clip_z = WATER_LEVEL;
@@ -575,6 +587,8 @@ void release_code() {
     for (auto *&texture : g_state.textures) drop(texture);
     g_state.textures.clear();
     drop(g_state.vertex);
+    drop(g_state.sky_gloss);
+    drop(g_state.sky_atlas);
     drop(g_state.white);
     drop(g_state.black);
     g_state.world_shine = false;
@@ -761,6 +775,8 @@ bool build() {
     const bool water_reflections = number("REFLECT") > 0;
     const bool lab_pbr = setting("MATERIALS") == L"2" || setting("PBR") == L"2";
     const bool metal_reflections = lab_pbr && number("SURFREFL") > 0;
+    g_state.lab_sky = metal_reflections;
+    g_state.sky_wanted = (water_lightning || metal_reflections) && setting("SKYREFL") == L"On";
     g_state.mirrored_reflections = water_lightning && setting("REFLSYSTEM") == L"Mirrored";
     g_state.mirror_water = g_state.mirrored_reflections && water_reflections;
     g_state.mirror_materials = g_state.mirrored_reflections && metal_reflections;
@@ -1203,21 +1219,77 @@ struct Horizon {
     int tries = 0;  // frames its skybox could not be read (a texture lost just then): tried again for a while
 };
 Horizon g_horizon;
+constexpr int sky_side = 256;
+
+// Reuse the CPU copy already read for the horizon. Each wall can be a flipped subrectangle.
+bool copy_sky_wall(int index, const SSkyTex &side, const D3DLOCKED_RECT &src, const D3DSURFACE_DESC &desc) {
+    RECT rect{index * sky_side, 0, (index + 1) * sky_side, sky_side};
+    D3DLOCKED_RECT dst{};
+    if (FAILED(g_state.sky_atlas->LockRect(0, &dst, &rect, 0))) return false;
+    const auto pixel = [](float a, float b, int i, UINT size) {
+        return std::clamp(int((a + (b - a) * ((float(i) + 0.5f) / sky_side)) * float(size)), 0, int(size) - 1);
+    };
+    for (int y = 0; y < sky_side; ++y) {
+        const int row = pixel(side.v0, side.v1, y, desc.Height);
+        const auto *in = reinterpret_cast<const DWORD *>(static_cast<const BYTE *>(src.pBits) + row * src.Pitch);
+        auto *out = reinterpret_cast<DWORD *>(static_cast<BYTE *>(dst.pBits) + y * dst.Pitch);
+        for (int x = 0; x < sky_side; ++x) out[x] = in[pixel(side.u0, side.u1, x, desc.Width)];
+    }
+    return SUCCEEDED(g_state.sky_atlas->UnlockRect(0));
+}
+
+// Legacy gloss stages accept two coordinates. Project the sky hemisphere onto a disk once per sky.
+void build_gloss_sky() {
+    constexpr int size = 2 * sky_side;
+    IDirect3DTexture9 *disk = nullptr;
+    if (FAILED(g_D3DD->CreateTexture(size, size, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &disk, nullptr))) return;
+    D3DLOCKED_RECT src{}, dst{};
+    if (FAILED(g_state.sky_atlas->LockRect(0, &src, nullptr, D3DLOCK_READONLY)) ||
+        FAILED(disk->LockRect(0, &dst, nullptr, 0))) {
+        if (src.pBits) g_state.sky_atlas->UnlockRect(0);
+        drop(disk);
+        return;
+    }
+    for (int j = 0; j < size; ++j) {
+        auto *row = reinterpret_cast<DWORD *>(static_cast<BYTE *>(dst.pBits) + j * dst.Pitch);
+        for (int i = 0; i < size; ++i) {
+            const float x = (float(i) + 0.5f) / sky_side - 1, y = (float(j) + 0.5f) / sky_side - 1;
+            const float z = std::sqrt(std::max(0.f, 1 - x*x - y*y));
+            const bool side = std::abs(x) > std::abs(y);
+            const int face = side ? (x > 0 ? SKY_RITE : SKY_LEFT) : (y > 0 ? SKY_FORE : SKY_BACK);
+            const float u = side ? -y / x : x / y;
+            const float v = -z / std::max(std::abs(x), std::abs(y));
+            const auto pixel = [](float t) { return std::clamp(int((1 + t) * (sky_side / 2)), 0, sky_side - 1); };
+            const auto *wall = reinterpret_cast<const DWORD *>(static_cast<const BYTE *>(src.pBits) + pixel(v) * src.Pitch);
+            row[i] = wall[face * sky_side + pixel(u)];
+        }
+    }
+    g_state.sky_atlas->UnlockRect(0);
+    disk->UnlockRect(0);
+    g_state.sky_gloss = disk;
+}
 
 void update_horizon(CMatrixMap &map) {
     const void *key[7] = {reinterpret_cast<const void *>(g_map_generation), &map, map.m_SkyTex[0].tex, map.m_SkyTex[1].tex, map.m_SkyTex[2].tex, map.m_SkyTex[3].tex,
                           reinterpret_cast<const void *>(std::uintptr_t(map.m_SkyColor) ^
                                                          (std::uintptr_t(g_Config.m_SkyBox) << 24))};
-    if (std::equal(std::begin(key), std::end(key), std::begin(g_horizon.key))) {
-        if (g_horizon.tries <= 0 || g_horizon.tries > 120) return;
-    }
-    else g_horizon.tries = 0;
+    const bool need_sky = g_state.sky_wanted && g_Config.m_SkyBox && map.m_SkyTex[0].tex;
+    const bool same_sky = std::equal(std::begin(key), std::end(key), std::begin(g_horizon.key));
+    if (!same_sky) g_horizon.tries = 0;
+    else if (g_horizon.tries > 120 || (g_horizon.tries == 0 && (!need_sky || g_state.sky_atlas))) return;
+    drop(g_state.sky_gloss);
+    drop(g_state.sky_atlas);
+    if (need_sky)
+        g_D3DD->CreateTexture(4 * sky_side, sky_side, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
+                              &g_state.sky_atlas, nullptr);
+    int walls = 0;
     std::copy(std::begin(key), std::end(key), std::begin(g_horizon.key));
     g_horizon.color = color(map.m_SkyColor, 0);
     D3DXVECTOR3 sum{0, 0, 0};
     float weight = 0;
     bool sides = false;
-    for (const SSkyTex &side : map.m_SkyTex) {
+    for (int index = 0; index < 4; ++index) {
+        const SSkyTex &side = map.m_SkyTex[index];
         if (g_Config.m_SkyBox == 0 || !side.tex) continue;
         sides = true;
         IDirect3DTexture9 *texture = side.tex->Tex();
@@ -1235,6 +1307,7 @@ void update_horizon(CMatrixMap &map) {
         drop(source);
         D3DLOCKED_RECT locked{};
         if (SUCCEEDED(copy->LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
+            if (g_state.sky_atlas && copy_sky_wall(index, side, locked, desc)) ++walls;
             for (int j = 0; j < 16; ++j) {
                 const float down = 0.40f + 0.16f * (float(j) + 0.5f) / 16.0f;  // of the side's height, from its top
                 const float v = side.v0 + (side.v1 - side.v0) * down;
@@ -1258,8 +1331,12 @@ void update_horizon(CMatrixMap &map) {
         g_horizon.color = {average.x, average.y, average.z, 1};
     }
     // A skybox there but none of it read: again on the next frames (said once it is read, or given up).
-    if (sides && weight <= 0 && ++g_horizon.tries <= 120) return;
-    g_horizon.tries = weight > 0 ? 0 : 121;
+    if (walls != 4) drop(g_state.sky_atlas);
+    else build_gloss_sky();
+    if ((sides && weight <= 0) || (need_sky && !g_state.sky_atlas)) {
+        if (++g_horizon.tries <= 120) return;
+    }
+    else g_horizon.tries = 0;
     lgr.notice("Shaders: the sky at the horizon {:.2f} {:.2f} {:.2f} ({})")(
             g_horizon.color.x, g_horizon.color.y, g_horizon.color.z, weight > 0 ? "its skybox" : "its sky colour");
 }
@@ -1877,10 +1954,12 @@ IDirect3DVertexShader9 *world_vertex(DWORD format, bool instances = false) {
 // shows the mesh.
 void make_land(CMatrixMap &map) {
     const int width = map.m_Size.x + 1, height = map.m_Size.y + 1;
-    if (g_state.land_map == &map && g_state.land_generation == g_map_generation && g_state.land_width == width &&
+    const bool smooth = StandaloneSettings::current().smooth_normals;
+    if (g_state.smooth_land == smooth && g_state.land_map == &map && g_state.land_generation == g_map_generation && g_state.land_width == width &&
         g_state.land_height == height)
         return;
     drop(g_state.land);
+    g_state.smooth_land = smooth;
     g_state.land_map = &map;
     g_state.land_generation = g_map_generation;
     g_state.land_width = width;
@@ -1899,7 +1978,7 @@ void make_land(CMatrixMap &map) {
     for (int y = 0; y < height; ++y) {
         DWORD *row = reinterpret_cast<DWORD *>(static_cast<BYTE *>(locked.pBits) + y * locked.Pitch);
         for (int x = 0; x < width; ++x) {
-            D3DXVECTOR3 n = map.PointGet(x, y)->n;
+            D3DXVECTOR3 n = smooth ? TerrainSmoothing::normal(map, x, y) : map.PointGet(x, y)->n;
             if (D3DXVec3LengthSq(&n) < 1e-6f) n = D3DXVECTOR3(0, 0, 1);
             D3DXVec3Normalize(&n, &n);
             const auto byte = [](float v) { return DWORD(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f); };
@@ -1985,7 +2064,7 @@ void bind_maps() {
         g_D3DD->GetTexture(stage, &texture);
         if (!texture) continue;
         texture->Release();  // (the game's stage keeps it)
-        if (texture == reflection) continue;
+        if (texture == reflection || texture == g_state.sky_gloss) continue;
         texture = g_state.overlay_material.resolve(texture);
         auto seen = g_state.maps_seen.find(texture);
         if (seen == g_state.maps_seen.end()) {
@@ -2205,6 +2284,34 @@ void end_instances() {
 
 // Match the ordinary object stages, including linear table fog.
 // Affine matrices leave the last column free for terrain RGB and the normal multiplier.
+// Camera-space reflection vector to sky disk. Fixed-function and instanced models share this transform.
+static D3DXMATRIX gloss_transform() {
+    D3DXMATRIX m;
+    D3DXMatrixIdentity(&m);
+    if (!g_state.taken || !g_state.sky_gloss || !g_MatrixMap) return m;
+    const auto &inverse = g_MatrixMap->m_Camera.GetViewInversedMatrix();
+    const float c = std::cos(g_MatrixMap->m_SkyAngle), s = std::sin(g_MatrixMap->m_SkyAngle);
+    for (int i = 0; i < 3; ++i) {
+        m(i, 0) = 0.499f * (inverse(i, 0) * c + inverse(i, 1) * s);
+        m(i, 1) = 0.499f * (inverse(i, 0) * s - inverse(i, 1) * c);
+    }
+    m._41 = m._42 = 0.5f;
+    return m;
+}
+
+void bind_gloss_reflection() {
+    if (g_state.taken && g_state.sky_gloss) {
+        const auto transform = gloss_transform();
+        g_D3DD->SetTransform(D3DTS_TEXTURE1, &transform);
+        g_D3DD->SetTexture(1, g_state.sky_gloss);
+    }
+    else g_D3DD->SetTexture(1, g_MatrixMap->GetReflectionTexture()->Tex());
+}
+
+void clear_gloss_reflection() {
+    if (g_state.taken && g_state.sky_gloss) g_D3DD->SetTransform(D3DTS_TEXTURE1, &g_MatrixMap->GetIdentityMatrix());
+}
+
 static IDirect3DVertexShader9 *plain_vertex(bool gloss, bool team) {
     const DWORD key = 16 + unsigned(gloss) + 2*unsigned(team); // world_vertex uses four flag bits
     auto &cache = g_state.world_vertices;
@@ -2215,6 +2322,7 @@ static IDirect3DVertexShader9 *plain_vertex(bool gloss, bool team) {
         float4 diffuse : register(c5);
         float4 ambient : register(c6);
         row_major float4x4 view : register(c7);
+        row_major float4x4 environment : register(c11);
         struct Out { float4 pos:POSITION; float2 uv:TEXCOORD0; float4 color:COLOR0; float2 depth:TEXCOORD1;
 #ifdef TEAM
             float3 tint:TEXCOORD3;
@@ -2232,7 +2340,7 @@ static IDirect3DVertexShader9 *plain_vertex(bool gloss, bool team) {
             float3 n = mul(normal,basis)*d.w;
 #ifdef GLOSS
             float3 eye = mul(float4(mul(pos,basis)+d.xyz,1),view).xyz;
-            o.reflection = reflect(normalize(eye),mul(n,(float3x3)view)).xy;
+            o.reflection = mul(float4(reflect(normalize(eye),mul(n,(float3x3)view)),1),environment).xy;
 #endif
             float3 lit = saturate(ambient.rgb + diffuse.rgb * max(0,dot(n,-sun.xyz)));
 #ifdef TEAM
@@ -2323,12 +2431,14 @@ static bool upload_instance_constants() {
     D3DXVECTOR3 dir(light.Direction);
     D3DXVec3Normalize(&dir, &dir);
     D3DXVECTOR4 sun(dir.x, dir.y, dir.z, 0), ambient(GetColorR(color), GetColorG(color), GetColorB(color), 1);
+    const auto environment = gloss_transform();
     // The next batch may need gloss even when the first one does not.
     const D3DXVECTOR4 lighting[] = {sun, D3DXVECTOR4(light.Diffuse.r, light.Diffuse.g,
                                                     light.Diffuse.b, light.Diffuse.a), ambient};
     return SUCCEEDED(g_D3DD->SetVertexShaderConstantF(0, &vp._11, 4)) &&
            SUCCEEDED(g_D3DD->SetVertexShaderConstantF(4, &lighting[0].x, 3)) &&
-           SUCCEEDED(g_D3DD->SetVertexShaderConstantF(7, &view._11, 4));
+           SUCCEEDED(g_D3DD->SetVertexShaderConstantF(7, &view._11, 4)) &&
+           SUCCEEDED(g_D3DD->SetVertexShaderConstantF(11, &environment._11, 4));
 }
 
 bool begin_instances(const D3DXMATRIX *matrices, unsigned count, bool depth, bool cutout, bool plain,
@@ -2661,7 +2771,7 @@ bool water_begin(IDirect3DTexture9 *texture, IDirect3DTexture9 *reflection) {
     g_D3DD->SetVertexShaderConstantF(8, &view._11, 4);
     g_D3DD->SetVertexShaderConstantF(13, &diffuse.x, 1);
     g_D3DD->SetVertexShaderConstantF(14, &ambient.x, 1);
-    const D3DXVECTOR4 fog_info{fog_start, fog_end, fog ? 1.0f : 0.0f,
+    const D3DXVECTOR4 fog_info{fog_start, fog_end, fog ? (map.m_Water->PlaneMask() ? 2.0f : 1.0f) : 0.0f,
                                (g_D3DDCaps.RasterCaps & D3DPRASTERCAPS_WFOG) ? 1.0f : 0.0f};
     g_D3DD->SetVertexShaderConstantF(15, &fog_info.x, 1);
     view_constants(map);
@@ -3493,7 +3603,7 @@ void draw_passes(std::size_t first, std::size_t last, IDirect3DTexture9 *scene, 
             IDirect3DBaseTexture9 *bare = g_state.relief_taken ? g_state.relief
                                           : g_state.solid_taken ? g_state.solid
                                                                 : g_state.scene;
-            sampler(slot++, bare, true, false);
+            sampler(slot++, pass.inputs.sky && g_state.sky_atlas && g_state.lab_sky ? g_state.sky_atlas : bare, true, false);
         }
         if (pass.inputs.water)  // (not drawn this frame: all water, as before)
             sampler(slot++,
@@ -3539,6 +3649,13 @@ void draw_passes(std::size_t first, std::size_t last, IDirect3DTexture9 *scene, 
             sampler(slot++, history_available ? g_state.mirror_history : nullptr, true, false);
             const D3DXVECTOR4 control{float(history_available), 0, 0, 0};
             g_D3DD->SetPixelShaderConstantF(156, &control.x, 1);
+        }
+        if (pass.inputs.sky) {
+            if (!pass.inputs.relief) sampler(slot++, g_state.sky_atlas ? g_state.sky_atlas : g_state.black, true, false);
+            const float angle = g_MatrixMap ? g_MatrixMap->m_SkyAngle : 0.0f;
+            const D3DXVECTOR4 rotation{std::cos(angle), std::sin(angle), float(g_state.sky_atlas != nullptr),
+                                       0.5f / sky_side};
+            g_D3DD->SetPixelShaderConstantF(157, &rotation.x, 1);
         }
         const int now = slot - picture_sampler;
         for (; slot < picture_sampler + bound; ++slot) g_D3DD->SetTexture(slot, nullptr);

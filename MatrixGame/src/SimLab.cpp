@@ -632,6 +632,47 @@ std::uint64_t world_hash(std::string *dump) {
                                      bits(r->m_HullForward.y), bits(r->GetWeaponDir().x), bits(r->GetWeaponDir().y),
                                      bits(r->GetWeaponDir().z), target, r->GetOrdersInPool(),
                                      r->GetOrdersInPool() ? int(r->GetOrder(0)->GetOrderType()) : -1);
+                CPoint goal;
+                if (r->GetMoveToCoords(goal))
+                    *dump += std::format(" goal={},{} return={}", goal.x, goal.y, r->FindOrderLikeThat(ROT_MOVE_RETURN) ? 1 : 0);
+                // Dump only. The local path and the parent order are deliberately outside the world hash.
+                const int group = r->GetGroupLogic();
+                if (auto *side = g_MatrixMap->GetSideById(r->GetSide()); side && group >= 0 && group < MAX_LOGIC_GROUP) {
+                    if (g_MatrixMap->IsHumanSide(r->GetSide())) {
+                        const auto &pg = side->m_PlayerGroup[group];
+                        int object_id = 0;
+                        if (pg.m_Obj) {
+                            for (auto *obj = CMatrixMapStatic::GetFirstLogic(); obj; obj = obj->GetNextLogic())
+                                if (obj == pg.m_Obj) { object_id = obj->GetSimId(); break; }
+                        }
+                        *dump += std::format(" parent=p{},{},{},{}", int(pg.Order()), pg.m_To.x, pg.m_To.y, object_id);
+                    }
+                    else {
+                        const auto &action = side->m_LogicGroup[group].m_Action;
+                        *dump += std::format(" parent=a{},{}", int(action.m_Type), action.m_Region);
+                    }
+                }
+                if (r->GetOrdersInPool()) {
+                    const auto motion = r->CaptureMotion();
+                    *dump += std::format(" progress={} zone={}/{} next={} waypoint={} travelled={:08x}/{:08x} path=",
+                                         motion.last_progress_time, motion.current_zone, motion.destination_zone,
+                                         motion.next_zone_index, motion.waypoint_index,
+                                         bits(motion.path_progress), bits(motion.path_length));
+                    for (int j = motion.waypoint_index + 1; j > 0 && j < int(motion.waypoints.size()); ++j)
+                        *dump += std::format("{},{}/", motion.waypoints[j].x, motion.waypoints[j].y);
+                    *dump += std::format(" dest={},{} mode={} pool=", motion.destination.x,
+                                         motion.destination.y, r->GetOrder(0)->m_Param4);
+                    for (int j = 0; j < r->GetOrdersInPool(); ++j) {
+                        auto *order = r->GetOrder(j);
+                        *dump += std::format("{}/", int(order->GetOrderType()));
+                        if (order->GetOrderType() == ROT_MOVE_RETURN) {
+                            float x, y;
+                            int requester;
+                            order->GetParams(&x, &y, nullptr, &requester);
+                            *dump += std::format(" resume={},{},{}", x, y, requester);
+                        }
+                    }
+                }
                 for (int w = 0; w < r->GetWeaponsCnt(); ++w)
                     if (r->GetWeapon(w).IsEffectPresent())
                         *dump += std::format(" w{}={}/{}/{}/{}", w, int(r->GetWeapon(w).GetWeaponType()),

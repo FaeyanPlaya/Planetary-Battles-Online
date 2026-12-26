@@ -216,7 +216,7 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
 
     // A device can be lost for a moment (the game starting again after a battle, the previous device just let go,
     // the desktop busy): try again for up to 30 seconds before giving up.
-    const D3DPRESENT_PARAMETERS asked = d3dpp;
+    D3DPRESENT_PARAMETERS asked = d3dpp;
     auto create = [&] {
         d3dpp = asked;
         return g_D3D->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, g_Wnd,
@@ -236,7 +236,18 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
+        if (quit) break;
+        if (lost_tries == 0 || lost_tries == 29)
+            lgr.warning("CreateDevice lost pid={} mode={} foreground={} minimized={} retry={}")(
+                GetCurrentProcessId(), Display::name(Display::current_mode()), GetForegroundWindow() == g_Wnd,
+                IsIconic(g_Wnd) != FALSE, lost_tries + 1);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (lost_tries == 29 && !asked.Windowed) {
+            // Recover this launch only. Leave the saved fullscreen choice intact.
+            lgr.warning("Exclusive device still unavailable after 3s, retrying Borderless");
+            Display::apply_window(Display::Mode::Borderless);
+            Display::configure_parameters(asked);
+        }
         cd_res = create();
     }
     if (lost_tries > 0)
@@ -421,6 +432,16 @@ int L3GRun(const Loop::Platform &platform)
     fps_counter fps;
     MSG msg;
 
+    using Clock = std::chrono::steady_clock;
+    const auto slow_stage = [](const char *name, Clock::time_point start) {
+        const auto end = Clock::now();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+        if (ms >= 75)
+            lgr.warning("Frame stage={} ms={} tick={}")(name, ms,
+                std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count());
+        return end;
+    };
+    auto loop_start = Clock::now();
     auto prev_takt = platform.now(platform.context);
 
     while (true)
@@ -451,8 +472,12 @@ int L3GRun(const Loop::Platform &platform)
 
         if (platform.advance)
         {
-            while (platform.advance(platform.context))
+            auto stage = slow_stage("window_events_or_inactive", loop_start);
+            for (;;)
             {
+                const bool advance = platform.advance(platform.context);
+                stage = slow_stage("advance", stage);
+                if (!advance) break;
                 rethrow_callback_failure();
 #ifdef _DEBUG
                 SETFLAG(g_Flags, GFLAG_TAKTINPROGRESS);
@@ -461,6 +486,7 @@ int L3GRun(const Loop::Platform &platform)
                 SRemindCore::Takt(platform.step_ms);
                 rethrow_callback_failure();
                 g_FormCur->Takt(platform.step_ms);
+                stage = slow_stage("simulation", stage);
 #ifdef _DEBUG
                 RESETFLAG(g_Flags, GFLAG_TAKTINPROGRESS);
 #endif
@@ -468,6 +494,7 @@ int L3GRun(const Loop::Platform &platform)
             }
             rethrow_callback_failure();
             g_FormCur->Draw();
+            stage = slow_stage("draw_total", stage);
             rethrow_callback_failure();
 #if (defined _DEBUG) && !(defined _RELDEBUG)
             CHelper::AfterDraw();
@@ -475,6 +502,7 @@ int L3GRun(const Loop::Platform &platform)
             fps.record();
             g_DrawFPS = fps.count();
             g_AvailableTexMem = g_D3DD->GetAvailableTextureMem() / (1024 * 1024);
+            loop_start = slow_stage("frame_end", stage);
             continue;
         }
 

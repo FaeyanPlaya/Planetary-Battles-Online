@@ -2,7 +2,6 @@
 #include "SettingsModel.hpp"
 #include "UiTheme.hpp"
 #include "ModInfo.hpp"
-#include "RandomConfiguration.hpp"
 
 #include "utils.hpp"
 
@@ -83,15 +82,13 @@ bool opener(int row) {
 }
 
 namespace {
-bool g_battle_rules_locked = false;
 bool g_shared_battle = false;
 }
 
 std::vector<int> main_page() {
     return {int(Row::GeneralGroup), int(Row::Graphics), int(Row::Theme), int(Row::Language), -1,
             int(Row::SoundGroup), int(Row::SoundVolume), int(Row::MusicVolume), -1,
-            int(Row::GameplayGroup), int(Row::CameraSpeed), int(Row::PilotNames), int(Row::RandomGenerator),
-            int(Row::DelayedDamage), int(Row::Keys), int(Row::Mods)};
+            int(Row::GameplayGroup), int(Row::CameraSpeed), int(Row::PilotNames), int(Row::Keys), int(Row::Mods)};
 }
 
 int rows_for_screen(int screen_height) {
@@ -100,17 +97,16 @@ int rows_for_screen(int screen_height) {
     return std::clamp((screen_height - around) / Layout::row_height, least_rows, tall_rows);
 }
 
-void lock_battle_rules(bool locked, bool shared) {
-    g_battle_rules_locked = locked;
+void lock_battle_rules(bool, bool shared) {
     g_shared_battle = shared;
 }
 
 bool needs_restart(int row) {
     const auto value = static_cast<Row>(row);
     // NewSky: the sky is loaded with the map, so from the next battle; SavedDesigns: a battle loads that many.
-    return value == Row::Skybox || value == Row::Language || value == Row::RobotShadows || value == Row::RandomGenerator || value == Row::NewSky ||
+    return value == Row::TerrainFixes || value == Row::Skybox || value == Row::Language || value == Row::RobotShadows || value == Row::NewSky ||
            value == Row::ResourcePacks ||
-           value == Row::SavedDesigns || (g_battle_rules_locked && value == Row::DelayedDamage) ||
+           value == Row::SavedDesigns ||
            (g_shared_battle && (value == Row::VSync || value == Row::Resolution ||
                                 value == Row::WindowMode || value == Row::FullscreenMode));
 }
@@ -223,6 +219,18 @@ static const wchar_t *graphics_help(int row, bool russian) {
         case Row::VSync:
             return russian ? L"Согласует вывод кадров с частотой монитора и устраняет разрывы изображения. Может увеличить задержку управления."
                            : L"Synchronizes frames with the monitor to prevent tearing. May increase input latency.";
+        case Row::TerrainFixes:
+            return russian ? L"Уменьшает видимые швы между текстурами ландшафта. Изменение вступит в силу при следующей загрузке карты."
+                           : L"Reduces seams between terrain textures. Takes effect the next time a map loads.";
+        case Row::SmoothNormals:
+            return russian ? L"Сглаживает переходы между гранями склонов без изменения формы рельефа."
+                           : L"Smooths shading across adjacent slopes without changing the terrain shape.";
+        case Row::SmoothLighting:
+            return russian ? L"Смягчает резкие перепады яркости между соседними участками ландшафта."
+                           : L"Softens abrupt changes in brightness between nearby terrain vertices.";
+        case Row::SimpleWater:
+            return russian ? L"Заменяет подвижную сетку воды плоскостью из двух треугольников. Сохраняет масштаб текстуры, береговые волны и эффекты шейдеров."
+                           : L"Draws water as two flat triangles. Keeps the texture scale, shoreline waves and shader effects.";
         case Row::SceneThreads:
             return russian ? L"Распределяет подготовку сцены между ядрами процессора. На расчёт боя не влияет."
                            : L"Distributes scene preparation across CPU cores. The battle simulation stays unchanged.";
@@ -273,6 +281,10 @@ std::optional<bool> Window::builtin_switch(int row) const {
         case Row::RobotShadows: return values.robot_shadows;
         case Row::ShowFps: return values.show_fps;
         case Row::RenderStats: return values.render_stats;
+        case Row::TerrainFixes: return values.terrain_fixes;
+        case Row::SmoothNormals: return values.smooth_normals;
+        case Row::SmoothLighting: return values.smooth_lighting;
+        case Row::SimpleWater: return values.simple_water;
         case Row::SceneThreads: return values.scene_threads;
         case Row::StaticBatch: return values.static_batch;
         case Row::Instancing: return values.instancing;
@@ -579,6 +591,10 @@ bool Window::change(int row, int direction) {
         case Row::MaxFps: values.max_fps = cycle(StandaloneSettings::fps_limits, values.max_fps, direction); break;
         case Row::ShowFps: values.show_fps = !values.show_fps; break;
         case Row::RenderStats: values.render_stats = !values.render_stats; break;
+        case Row::TerrainFixes: values.terrain_fixes = !values.terrain_fixes; break;
+        case Row::SmoothNormals: values.smooth_normals = !values.smooth_normals; break;
+        case Row::SmoothLighting: values.smooth_lighting = !values.smooth_lighting; break;
+        case Row::SimpleWater: values.simple_water = !values.simple_water; break;
         case Row::SceneThreads: values.scene_threads = !values.scene_threads; break;
         case Row::StaticBatch: values.static_batch = !values.static_batch; break;
         case Row::Instancing: values.instancing = !values.instancing; break;
@@ -610,15 +626,6 @@ bool Window::change(int row, int direction) {
         case Row::CameraSpeed:
             values.camera_speed = step(values.camera_speed, direction, 25, StandaloneSettings::min_camera_speed,
                                        StandaloneSettings::max_camera_speed);
-            break;
-        case Row::RandomGenerator:
-            values.random = values.random == random::Mode::ParkMiller ? random::Mode::LegacyCRT
-                                                                      : random::Mode::ParkMiller;
-            break;
-        case Row::DelayedDamage:
-            values.delayed_damage = values.delayed_damage == StandaloneSettings::DamageAttribution::Corrected
-                                            ? StandaloneSettings::DamageAttribution::Original
-                                            : StandaloneSettings::DamageAttribution::Corrected;
             break;
         default: break;
     }
@@ -700,6 +707,10 @@ std::wstring Window::label(int row) const {
         case Row::PerformanceGroup: result = text(L"Performance", L"Производительность"); break;
         case Row::MaxFps: result = text(L"Maximum FPS", L"Максимальный FPS"); break;
         case Row::RenderStats: result = text(L"Frame statistics", L"Статистика кадра"); break;
+        case Row::TerrainFixes: result = text(L"Terrain fixes", L"Исправления ландшафта"); break;
+        case Row::SmoothNormals: result = text(L"Smooth normals", L"Сглаживание нормалей"); break;
+        case Row::SmoothLighting: result = text(L"Smooth lighting", L"Сглаживание освещения"); break;
+        case Row::SimpleWater: result = text(L"Simplified water", L"Упрощение воды"); break;
         case Row::SceneThreads: result = text(L"Multithreaded rendering", L"Многопоточная обработка"); break;
         case Row::StaticBatch: result = text(L"Batch static objects", L"Группировка объектов"); break;
         case Row::Instancing: result = text(L"GPU instancing", L"Инстансинг GPU"); break;
@@ -761,14 +772,6 @@ std::wstring Window::label(int row) const {
         case Row::CameraSpeed:
             result = text(L"Camera speed", L"\u0421\u043a\u043e\u0440\u043e\u0441\u0442\u044c \u043a\u0430\u043c"
                                            L"\u0435\u0440\u044b");
-            break;
-        case Row::RandomGenerator:
-            result = text(L"Random generator", L"\u0421\u043b\u0443\u0447\u0430\u0439\u043d\u044b\u0435 \u0447"
-                                               L"\u0438\u0441\u043b\u0430");
-            break;
-        case Row::DelayedDamage:
-            result = text(L"Status damage",
-                          L"\u0423\u0440\u043e\u043d \u0441\u0442\u0430\u0442\u0443\u0441\u043e\u0432");
             break;
         default: break;
     }
@@ -856,11 +859,6 @@ std::wstring Window::value(int row) const {
             return on_off(false);
         }
         case Row::CameraSpeed: return std::to_wstring(values.camera_speed) + L"%";
-        case Row::RandomGenerator: return utils::to_wstring(RandomConfiguration::name(values.random));
-        case Row::DelayedDamage:
-            return values.delayed_damage == StandaloneSettings::DamageAttribution::Original
-                           ? text(L"Original", L"\u041e\u0440\u0438\u0433\u0438\u043d\u0430\u043b")
-                           : text(L"Corrected", L"\u0418\u0441\u043f\u0440\u0430\u0432\u043b\u0435\u043d");
         default: return {};
     }
 }
@@ -874,6 +872,8 @@ std::wstring Window::legend() const {
         bool error = false;
         return m_PackMenu.legend(error);
     }
+    if (graphics_page() && selected() == int(Row::TerrainFixes))
+        return text(L"* Applies on next map load", L"* При следующей загрузке карты");
     return text(L"* Applies after restart", L"* \u041f\u0440\u0438\u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f "
                                             L"\u043f\u043e\u0441\u043b\u0435 \u043f\u0435\u0440\u0435\u0437\u0430"
                                             L"\u043f\u0443\u0441\u043a\u0430");

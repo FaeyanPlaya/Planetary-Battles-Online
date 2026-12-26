@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include "MatrixMap.hpp"
+#include "TickProgress.hpp"
 
 #include "CFile.hpp"
 #include "InterfaceHide.hpp"
@@ -261,30 +262,8 @@ void CMatrixCursor::Takt(int ms) {
     if (m_FramesCnt < 2)
         return;
     int oldframe = m_Frame;
-    while (m_Time > m_NextCursorTime) {
-        m_NextCursorTime += m_CursorTimePeriod;
-
-        if (!FLAG(m_CursorFlags, CURSOR_REVERSEANIM)) {
-            ++m_Frame;
-            if (m_Frame >= m_FramesCnt)
-                m_Frame = 0;
-        }
-        else {
-            m_Frame += m_FrameInc;
-            if (m_FrameInc > 0) {
-                if (m_Frame >= m_FramesCnt) {
-                    m_Frame -= 2;
-                    m_FrameInc = -m_FrameInc;
-                }
-            }
-            else {
-                if (m_Frame < 0) {
-                    m_Frame += 2;
-                    m_FrameInc = -m_FrameInc;
-                }
-            }
-        }
-    }
+    TickProgress::cursor(m_Time, m_NextCursorTime, m_CursorTimePeriod, m_FramesCnt,
+                         FLAG(m_CursorFlags, CURSOR_REVERSEANIM), m_Frame, m_FrameInc);
     if (oldframe != m_Frame && FLAG(m_CursorFlags, CURSOR_VISIBLE)) {
         if (!g_Config.m_SoftwareCursor && !m_Pinned) {
             // switch hardware icon

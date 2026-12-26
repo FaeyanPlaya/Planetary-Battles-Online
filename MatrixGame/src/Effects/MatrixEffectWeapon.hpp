@@ -335,7 +335,7 @@ public:
     bool CanRestoreTiming(const BattleSnapshot::WeaponTiming &state) const;
     void RestoreTiming(const BattleSnapshot::WeaponTiming &state);
 
-    void ModifyCoolDown(float addk) { m_CoolDown += m_CoolDown * addk; }
+    void ModifyCoolDown(float addk);
     void ModifyDist(float addk) { m_WeaponDist += m_WeaponDist * addk; }
 
     void FireBegin(const D3DXVECTOR3 &speed, CMatrixMapStatic *skip) {

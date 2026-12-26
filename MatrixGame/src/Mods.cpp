@@ -42,6 +42,7 @@ constexpr SwitchName battle_switches[] = {
     {"parallelrepair", &Switches::parallel_repair},
     {"grouppositions", &Switches::group_positions},
     {"pathrecovery", &Switches::path_recovery},
+    {"localnavigation", &Switches::local_navigation},
     {"friendlyyield", &Switches::friendly_yield},
     {"orderqueue", &Switches::order_queue},
     {"formations", &Switches::formations},

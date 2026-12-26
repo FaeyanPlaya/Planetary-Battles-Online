@@ -19,6 +19,7 @@ class CMatrixEffectZahvat : public CMatrixEffect
 public:
     friend class CMatrixEffect;
 
+    bool BelowWater(float level) const { return m_Count > 0 && m_BBoards[0].m_Mat._43 <= level; }
     void UpdateData(DWORD color, int count);
 
     virtual void BeforeDraw(void);

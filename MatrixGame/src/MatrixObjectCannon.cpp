@@ -1853,11 +1853,12 @@ void CMatrixCannon::ReleaseMe(void) {
                 if (!(Mods::switches().turret_places && own && own()) ||
                     g_MatrixMap->GetPlayerSide()->m_ActiveObject == m_ParentBuilding)
                     m_ParentBuilding->CreatePlacesShow();
-                m_ParentBuilding = NULL;
             }
         }
-        CMatrixMapStatic *obj = CMatrixMapStatic::GetFirstLogic();
     }
+    // Both destruction and the wreck destructor call ReleaseMe. Release the
+    // slot exactly once, regardless of the local turret placement UI.
+    m_ParentBuilding = nullptr;
 
     // old code!!!!!!! do not uncomment this!!!!!!
     // for(int c = 1; c <= g_MatrixMap->m_SideCnt; c++){
@@ -2105,9 +2106,6 @@ void CMatrixCannon::Dismantle() {
     m_Dismantled = true;
 
     ReleaseMe();
-    // The place is free now. The destructor runs ReleaseMe again: without the building it does not count the
-    // turret out of it a second time.
-    m_ParentBuilding = NULL;
 
     for (int i = 0; i < m_WeaponCnt; ++i) {
         if (m_Weapons[i]) {

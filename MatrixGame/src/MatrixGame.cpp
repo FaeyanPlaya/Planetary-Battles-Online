@@ -91,14 +91,14 @@ static bool standalone_russian() {
 }
 
 namespace {
-void show_loading() {
+void show_loading(bool entering_battle = false) {
     const bool russian = GameLanguage::russian();
     const bool painted = BattleLoading::show(g_Wnd, russian);
     if (!painted)
         lgr.warning("Cannot paint the loading screen; continuing battle initialization");
     // The title bar and taskbar can shrink a window below the render size.
     // Keep the native WM_PAINT label instead of stretching it with Present.
-    if (painted && IsWindowVisible(g_Wnd) &&
+    if (!entering_battle && painted && IsWindowVisible(g_Wnd) &&
         (g_D3Dpp.Windowed || Display::current_mode() == Display::Mode::Windowed)) return;
     // Present through the game device when available. The window paint handler covers
     // the interval between devices and any repaint while initialization is in progress.
@@ -110,7 +110,14 @@ void show_loading() {
         RECT area{0, 0, g_ScreenX, g_ScreenY};
         if (font) font->DrawTextW(nullptr, BattleLoading::label(russian), -1, &area,
                                   DT_CENTER | DT_VCENTER | DT_SINGLELINE, 0xffe1f2f5);
-        if (SUCCEEDED(g_D3DD->EndScene())) g_D3DD->Present(nullptr, nullptr, nullptr, nullptr);
+        if (SUCCEEDED(g_D3DD->EndScene())) {
+            // Replace the last lobby frame in D3D too. A native paint alone can be
+            // covered by the previous Present while the map is being loaded.
+            if (g_D3Dpp.SwapEffect == D3DSWAPEFFECT_COPY)
+                Display::present_menu([](const RECT &) { return true; });
+            else
+                g_D3DD->Present(nullptr, nullptr, nullptr, nullptr);
+        }
     }
     catch (...) {
         lgr.warning("Cannot present the loading screen");
@@ -689,7 +696,7 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
             remembered_map = MapSelection::startup_map(standalone.values);
         }
     }
-    show_loading();
+    show_loading(true);
     StandaloneSettings::initialize_runtime(standalone.values);
 #endif
 
@@ -877,6 +884,10 @@ void CGame::Init(HINSTANCE inst, [[maybe_unused]] HWND wnd, const wchar *map,uin
     settings.m_VSync = standalone.values.vsync;  // May have changed in the startup menu.
 #endif
     ApplyVideoParams(settings);
+#ifdef BUILD_EXE
+    // The battle device reset discarded the loading frame drawn on the menu swap chain.
+    show_loading(true);
+#endif
 
     CIFaceMenu::m_MenuGraphics = HNew(g_MatrixHeap) CInterface;
 

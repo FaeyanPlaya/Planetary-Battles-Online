@@ -101,6 +101,8 @@ class CMatrixMapGroup : public CMain {
     static CBigIB *m_BigIB_bottom;
     // SBigVBSource<SMapZVertex>               m_VertsSource_Z;
     SBigVBSource<SMatrixMapVertexBottom> m_VertsSource_bottom;
+    unsigned m_TerrainSmoothing = 0;
+    void UpdateTerrainSmoothing();
     SBigIBSource m_IdxsSource_bottom;
     SBottomGeometry *m_BottomGeometry;
     int m_BottomGeometryCount;
@@ -224,7 +226,7 @@ public:
     /**
      * @brief Draws the bottom layer terrain.
      */
-    void Draw(int *lastTexture=nullptr);
+    void Draw(int *lastTexture=nullptr, bool depthOnly=false);
     // void DrawZ(void);
 
     void DX_Free(void) {

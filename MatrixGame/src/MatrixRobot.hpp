@@ -539,8 +539,7 @@ public:
 
     void ZoneCurFind(void);  // Найти зону в которой находится робот (Out: m_ZoneCur)
     void ZonePathCalc(void);  // Рассчитать путь до m_ZoneDes (In: m_ZoneCur,m_ZoneDes) (Out: m_ZonePathCnt,m_ZonePath)
-    void ZoneMoveCalc(void);  // Рассчитать путь движения до ближайшей зоны (In: m_ZoneCur,m_ZoneNear) (Out:
-                              // m_MovePathCnt,m_MovePathCur,m_MovePath)
+    void ZoneMoveCalc(bool bypass = false);  // Rebuild local waypoints, optionally avoiding occupied cells.
     float CalcPathLength(void);
     // void ZoneMoveCalcTo(void);	                // Рассчитать путь в нутрии текущей зоны до точки назначения (In:
     // m_DesX,m_DesY) (Out: m_MovePathCnt,m_MovePathCur,m_MovePath)

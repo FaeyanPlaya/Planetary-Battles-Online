@@ -473,7 +473,13 @@ void Session::set_delay(int turns) {
 void Session::ping(int id, int lead) {
     if (!m_Host) return;
     for (int i = 0; i < int(m_Peers.size()); ++i)
-        if (m_Peers[i].live && !m_Peers[i].catching) send(i, std::format("ping {} {}", id, lead));
+        if (m_Peers[i].live && !m_Peers[i].catching) {
+            send(i, std::format("ping {} {}", id, lead));
+            // Recover a missing client turn even when pongs keep arriving.
+            if (m_Started && !m_Hold && m_ReturnPeer < 0 && !can_step(m_Now) &&
+                m_Peers[i].closed == m_Known && !m_Peers[i].tail)
+                send(i, std::format("need-turn {}", m_Known + 1));
+        }
 }
 
 std::vector<std::pair<int, int>> Session::take_pongs() { return std::exchange(m_Pongs, {}); }
@@ -717,6 +723,18 @@ void Session::receive(int peer, const std::string &line) {
             p.open.push_back(std::move(c));
         }
     }
+    else if (tag == "need-turn" && !m_Host && m_Started && !m_Catching) {
+        int turn = -1;
+        if (in >> turn && turn > m_Known && turn <= m_Closed) {
+            // Pending commands survive until the host confirms the whole turn.
+            // Replace any partial batch, never synthesize an unclosed turn.
+            send(0, "retry-turn");
+            close_own_turn(turn);
+        }
+    }
+    else if (tag == "retry-turn" && m_Host && !p.tail) {
+        p.open.clear();
+    }
     else if (tag == "T" && m_Host) {
         int turn = -1;
         in >> turn;
@@ -727,6 +745,8 @@ void Session::receive(int peer, const std::string &line) {
             return;
         }
         if (turn != p.closed + 1) {
+            p.open.clear(); // A late duplicate must not leak orders into the next turn.
+            if (turn <= p.closed) return;
             m_Events.push_back(std::format("side {} sent turn {} after {}", p.side, turn, p.closed));
             return;
         }
