@@ -1,8 +1,8 @@
-# Planetary Battles Online Legacy
+# Planetary Battles Online
 
-**Planetary Battles Online Legacy останется на x86. После 4.0 будут выходить только HotFix’ы для сетевых проблем, которые не удалось обнаружить во время разработки.**
+Здесь ведётся подготовка к переносу Planetary Battles Online на x64. За основу взят исходный код 4.0 для x86. Готовой сборки x64 пока нет.
 
-Разработка версии x64 продолжится в отдельном репозитории [Planetary Battles Online](https://github.com/FaeyanPlaya/Planetary-Battles-Online).
+**[Скачать стабильную версию 4.0 для x86](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy/releases/tag/v4.0)** · [Репозиторий Legacy](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy)
 
 Сетевые планетарные бои Space Rangers HD с кооперативным управлением и лобби до 16 человек на открытом движке MatrixGame.
 *Online planetary battles of Space Rangers HD with shared team control and lobbies of up to 16 players, built on the open-source MatrixGame engine.*
@@ -13,7 +13,7 @@
 ## Как играть
 
 1. Нужна установленная Space Rangers HD: A War Apart (проверена Steam-версия 2.1.2500).
-2. Скачайте `Planetary_Battles_Online.zip` со страницы [Releases](../../releases) и распакуйте в папку, куда можно писать
+2. Скачайте `Planetary_Battles_Online.zip` со страницы [Releases](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy/releases) и распакуйте в папку, куда можно писать
    (не в Program Files).
 3. Запустите `Planetary Battles Online.exe`. При первом запуске он найдёт игру и предложит взять из неё файлы.
 4. Один игрок создаёт сетевой бой, остальные находят его в таблице «Комнаты в интернете» и подключаются щелчком — без
@@ -131,7 +131,7 @@
 - 3.7: настройки дальности прорисовки, теней, FPS и VSync, оптимизация отрисовки и поиска пути.
 - 4.0: сглаживание ландшафта, обновлённая вода, построения по ролям и шасси, исправления сетевой задержки и переподключения.
 
-## Сборка из исходников
+## Сборка из исходников (исходная версия x86)
 
 Windows 10 или новее, 7-Zip в PATH. Из корня репозитория:
 
@@ -182,3 +182,4 @@ DeploymentId, ClientId, ClientSecret; клиентская политика Peer
 Space Rangers и все ресурсы игры принадлежат их правообладателям.
 
 Разработка велась с помощью Claude (Anthropic) и Codex (OpenAI).
+
