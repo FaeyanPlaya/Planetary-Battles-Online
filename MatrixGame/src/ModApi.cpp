@@ -10,6 +10,7 @@
 
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <map>
 #include <utility>
 #include <vector>
@@ -54,6 +55,19 @@ bool init_static(const char *id, void (*init)(Context &)) {
 namespace Mods {
 namespace {
 
+// ERROR_BAD_EXE_FORMAT can also mean a broken file or an incompatible dependency.
+bool x86_dll(const std::filesystem::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    IMAGE_DOS_HEADER dos{};
+    DWORD signature{};
+    IMAGE_FILE_HEADER header{};
+    return file.read(reinterpret_cast<char *>(&dos), sizeof(dos)) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+           dos.e_lfanew >= static_cast<LONG>(sizeof(dos)) && file.seekg(dos.e_lfanew) &&
+           file.read(reinterpret_cast<char *>(&signature), sizeof(signature)) && signature == IMAGE_NT_SIGNATURE &&
+           file.read(reinterpret_cast<char *>(&header), sizeof(header)) && header.Machine == IMAGE_FILE_MACHINE_I386 &&
+           (header.Characteristics & IMAGE_FILE_DLL);
+}
+
 // A plain file name of the mod's folder, a .dll: never a path out of it.
 bool dll_name(const std::wstring &name) {
     if (name.empty() || name.find_first_of(L"\\/:") != std::wstring::npos || name == L"." || name == L"..") return false;
@@ -83,6 +97,11 @@ void load_code(std::vector<Mod> &mods) {
         const DWORD error = GetLastError();
         SetThreadErrorMode(mode, nullptr);
         if (!module) {
+            if (error == ERROR_BAD_EXE_FORMAT && x86_dll(path)) {
+                mod.problem = Problem::X86Dll;
+                lgr.warning("Mod {}: {} is an x86 DLL. Install or rebuild this mod for x64.")(mod.id, utils::from_wstring(mod.dll));
+                continue;
+            }
             mod.problem = Problem::NotLoaded;
             lgr.warning("Mod {}: {} cannot be loaded (Win32 error {})")(mod.id, utils::from_wstring(mod.dll), error);
             continue;

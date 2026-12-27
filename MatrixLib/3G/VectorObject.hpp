@@ -449,7 +449,7 @@ public:
                                                    CBaseTexture *tex_to_update = NULL);
 
     void BeforeDraw(void);
-    void Draw(int noframe, DWORD user_param, const SSkin *ds);
+    void Draw(int noframe, uintptr_t user_param, const SSkin *ds);
 
     void LoadSpecial(EObjectLoad flags, SKIN_GET sg, DWORD gsp);
     void PrepareSpecial(EObjectLoad flags, SKIN_GET sg, DWORD gsp) {
@@ -685,9 +685,9 @@ public:
                   float *outt) const;
 
     void BeforeDraw(void);
-    void Draw(DWORD user_param) { VO()->Draw(m_VOFrame, user_param, m_Skin); }
+    void Draw(uintptr_t user_param) { VO()->Draw(m_VOFrame, user_param, m_Skin); }
     // Another frame of the object than the playing one (which stays as it is).
-    void DrawFrame(int voframe, DWORD user_param) { VO()->Draw(voframe, user_param, m_Skin); }
+    void DrawFrame(int voframe, uintptr_t user_param) { VO()->Draw(voframe, user_param, m_Skin); }
     void DrawLights(bool now, const D3DXMATRIX &objma, const D3DXMATRIX *iview);
 };
 
@@ -766,7 +766,7 @@ public:
 
     CVectorObjectGroupUnit *Pick(const D3DXVECTOR3 &orig, const D3DXVECTOR3 &dir, float *outt) const;
 
-    void EnumFrameVerts_transform_position(ENUM_VERTS_HANDLER evh, DWORD data) const;
+    void EnumFrameVerts_transform_position(ENUM_VERTS_HANDLER evh, uintptr_t data) const;
 
     void BoundGet(D3DXVECTOR3 &bmin, D3DXVECTOR3 &bmax);
     void BoundGetAllFrame(D3DXVECTOR3 &bmin, D3DXVECTOR3 &bmax);
@@ -778,7 +778,7 @@ public:
     void Load(const wchar *filename, CTextureManaged *lt, SKIN_GET sg, DWORD gsp);
 
     void BeforeDraw(bool proceed_shadows);
-    void Draw(DWORD user_param);
+    void Draw(uintptr_t user_param);
     void DrawLights(bool now = false, const D3DXMATRIX *iview = NULL);
     void ShadowStencilDraw(void);
 };

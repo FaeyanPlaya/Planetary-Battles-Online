@@ -1,5 +1,6 @@
 // MatrixGame - licensed under GPLv2 or any later version.
 #pragma once
+#include <cstdint>
 #include <vector>
 
 struct SSkin;
@@ -23,4 +24,4 @@ void end_instances();
 }
 class CVectorObjectAnim;
 bool RobotModuleSkin(const SSkin *skin, ShaderRender::InstanceMaterial &material);
-bool DrawRobotModule(CVectorObjectAnim *graph, const D3DXMATRIX &world, unsigned tint, unsigned texture, bool invert);
+bool DrawRobotModule(CVectorObjectAnim *graph, const D3DXMATRIX &world, unsigned tint, std::uintptr_t texture, bool invert);

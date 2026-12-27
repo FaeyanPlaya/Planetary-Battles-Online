@@ -2572,8 +2572,6 @@ int CMatrixMapLogic::PlaceList(byte mm, const CPoint &from, const CPoint &to, in
                 if (*listcnt >= m_RN.m_PlaceCnt)
                     debugbreak();
 
-                m_ZoneIndex[cnt] = plist->m_Sme + u;
-                cnt++;
                 m_ZoneDataZero[plist->m_Sme + u] = (*listcnt + 1) | 0x80000000;
                 list[*listcnt] = plist->m_Sme + u;
                 (*listcnt)++;
@@ -2583,7 +2581,9 @@ int CMatrixMapLogic::PlaceList(byte mm, const CPoint &from, const CPoint &to, in
 
     // кластеризуем
     findend = -1;
-    oldcnt = cnt;
+    // Keep candidates in list. The cluster queue may visit every place,
+    // including the candidates, so it needs all m_PlaceCnt slots.
+    oldcnt = *listcnt;
     clcnt = 0;
     for (u = 0; u < *listcnt; u++) {
         if (m_ZoneDataZero[list[u]] & 0x7fff0000)
@@ -2595,8 +2595,6 @@ int CMatrixMapLogic::PlaceList(byte mm, const CPoint &from, const CPoint &to, in
         m_ZoneIndex[cnt] = list[u];
         cnt++;
         m_ZoneDataZero[list[u]] |= clcnt << 16;
-
-        next = cnt;
 
         while (sme < cnt) {
             place = m_RN.GetPlace(m_ZoneIndex[sme]);
@@ -2634,10 +2632,12 @@ int CMatrixMapLogic::PlaceList(byte mm, const CPoint &from, const CPoint &to, in
             sme++;
         }
     }
-    for (i = oldcnt; i < cnt; i++) {
+    for (i = 0; i < cnt; i++) {
         if (!(m_ZoneDataZero[m_ZoneIndex[i]] & 0x80000000))
             m_ZoneDataZero[m_ZoneIndex[i]] = 0;
     }
+    // Seed the next search in the original spatial order, not cluster order.
+    std::copy_n(list, oldcnt, m_ZoneIndex);
     cnt = oldcnt;
 
     // ищем путь от кластеров до начальной точки

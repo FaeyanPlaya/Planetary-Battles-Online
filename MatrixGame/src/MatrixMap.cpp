@@ -1255,6 +1255,14 @@ static const SAtlasRegion s_SideRegions[] = {
         {L"base_6", true, 0, 0, 512, 512},
         {L"interface3", true, 0, 0, 149, 117},  // building portraits; the repair plant's (0,117)-(149,234) stays as
         {L"interface3", true, 149, 0, 450, 234},  // drawn for every side (owner's choice: it does not match side 1's either)
+        // The power station's orange battery is tilted inside a team-coloured ring.
+        {L"interface3", false, 396, 129, 404, 130},
+        {L"interface3", false, 396, 130, 408, 132},
+        {L"interface3", false, 394, 132, 410, 134},
+        {L"interface3", false, 392, 134, 412, 137},
+        {L"interface3", false, 392, 137, 409, 141},
+        {L"interface3", false, 393, 141, 407, 143},
+        {L"interface3", false, 397, 143, 404, 144},
         {L"base_4", true, 264, 183, 414, 221},  // resource frames of the base panel...
         {L"base_4", false, 270, 189, 297, 216},  // ...not the icons inside
         {L"base_4", false, 307, 189, 334, 216},

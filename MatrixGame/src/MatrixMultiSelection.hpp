@@ -146,8 +146,8 @@ public:
         m_RB = pos;
         SETFLAG(m_Flags, MS_FLAG_PENDING_UPDATE);
     }
-    void Update(const Base::CPoint &pos, DWORD mask, SELECT_ENUM callback, DWORD param);
-    bool UpdatePending(DWORD mask, SELECT_ENUM callback, DWORD param);
+    void Update(const Base::CPoint &pos, DWORD mask, SELECT_ENUM callback, uintptr_t param);
+    bool UpdatePending(DWORD mask, SELECT_ENUM callback, uintptr_t param);
     void End(bool add_to_selection = true);
     // TurretControl: the built turrets in the frame (there are no robots or buildings in it then).
     std::vector<CMatrixCannon *> Turrets() const;

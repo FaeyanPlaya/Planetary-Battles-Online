@@ -126,7 +126,7 @@ static bool HasRobotFireLine(CMatrixRobotAI &robot, CMatrixMapStatic *target) {
     return unit == TRACE_STOP_NONE || unit == target;
 }
 
-static void PreferReachableEnemy(CMatrixRobotAI &robot) {
+static void PreferReachableEnemy(CMatrixRobotAI &robot, CMatrixMapStatic *guarded_base = nullptr) {
     auto &env = *robot.GetEnv();
     if (HasRobotFireLine(robot, env.m_TargetAttack))
         return;
@@ -134,6 +134,9 @@ static void PreferReachableEnemy(CMatrixRobotAI &robot) {
     float best_distance = POW2(robot.GetMaxFireDist());
     for (auto *enemy = env.m_FirstEnemy; enemy; enemy = enemy->m_NextEnemy) {
         auto *candidate = enemy->m_Enemy;
+        if (guarded_base && (!candidate->IsLiveActiveCannon() ||
+                             candidate->AsCannon()->m_ParentBuilding != guarded_base))
+            continue;
         if (!IsLiveUnit(candidate) || candidate->GetSide() == robot.GetSide())
             continue;
         const auto delta = PointOfAim(candidate) - robot.GetGeoCenter();
@@ -9078,11 +9081,13 @@ void CMatrixSideUnit::WarPL(int group) {
                 rl[i]->GetEnv()->m_TargetAttack = m_PlayerGroup[group].m_Obj;
             }
         }
-        if (m_PlayerGroup[group].Order() == mpo_Capture && m_PlayerGroup[group].m_Obj &&
-            m_PlayerGroup[group].m_Obj->IsLive() && rl[i]->GetEnv()->m_TargetAttack &&
-            rl[i]->GetEnv()->m_TargetAttack->IsLive() &&
-            (rl[i]->GetEnv()->m_TargetAttack->GetObjectType() != OBJECT_TYPE_CANNON ||
-             ((CMatrixCannon *)(rl[i]->GetEnv()->m_TargetAttack))->m_ParentBuilding != m_PlayerGroup[group].m_Obj)) {
+        auto *capture = m_PlayerGroup[group].Order() == mpo_Capture ? m_PlayerGroup[group].m_Obj : nullptr;
+        auto *current = rl[i]->GetEnv()->m_TargetAttack;
+        const bool prioritize_guards = positions && capture && capture->IsLiveBuilding() && capture->IsBase();
+        if (capture && capture->IsLive() &&
+            (prioritize_guards || (current && current->IsLive())) &&
+            (!current || !current->IsCannon() || current->AsCannon()->m_ParentBuilding != capture ||
+             (prioritize_guards && !current->IsLiveActiveCannon()))) {
             float mindist = 1e10f;
             CEnemy *enemyfind = NULL;
             CEnemy *enemy = rl[i]->GetEnv()->m_FirstEnemy;
@@ -9114,8 +9119,14 @@ void CMatrixSideUnit::WarPL(int group) {
                 rl[i]->GetEnv()->m_TargetAttack == m_PlayerGroup[group].m_Obj &&
                 rl[i]->GetEnv()->m_TargetAttack->IsLive() &&
                 MortarInRange(*rl[i], PointOfAim(rl[i]->GetEnv()->m_TargetAttack));
-        if (Mods::switches().point_blank_sight && !designated_mortar)
-            PreferReachableEnemy(*rl[i]);
+        if (Mods::switches().point_blank_sight && !designated_mortar) {
+            // Switching to a nearby unrelated turret resets the firing position every
+            // time the capture order reselects its guard. Only swap between guards.
+            auto *target = rl[i]->GetEnv()->m_TargetAttack;
+            const bool guard = prioritize_guards && target && target->IsLiveActiveCannon() &&
+                               target->AsCannon()->m_ParentBuilding == capture;
+            PreferReachableEnemy(*rl[i], guard ? capture : nullptr);
+        }
 
         if (!rl[i]->GetEnv()->m_TargetAttack) {
             float mindist = 1e10f;

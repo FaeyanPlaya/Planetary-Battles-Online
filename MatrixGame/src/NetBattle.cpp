@@ -88,6 +88,7 @@ bool g_return_to_menu = false;
 std::vector<std::pair<int, std::wstring>> g_pilot_names;
 std::array<std::wstring, BattleRules::side_count> g_side_pilot_names;
 bool g_test_pointer = false;  // --net-test-pointer
+bool g_trace_ticks = false;   // --net-trace-ticks
 std::wstring g_restart_arguments;  // the lobby (or battle) to come back to; empty: the startup menu
 
 // The host's way back (CFG\host-back.txt): its battle's start and rules, its port and key, the people's addresses.
@@ -96,6 +97,7 @@ struct HostTicket {
     int side = 0;
     std::string listen, id, key, rules, start;
     std::map<int, std::string> addresses, keys;  // by side
+    std::vector<std::string> peer_keys;  // lobby order, including pilots sharing a side
 };
 
 // "<side>=<address>/<key>,..." (the people line, the host's ticket) as (side, address, key); the address "-" is `self`,
@@ -137,6 +139,7 @@ std::optional<HostTicket> host_ticket() {
         else if (key == "listen") t.listen = value;
         else if (key == "id") t.id = value;
         else if (key == "key") t.key = value;
+        else if (key == "peer" && t.peer_keys.size() < Lobby::max_people - 1) t.peer_keys.push_back(value);
         else if (key == "rules") t.rules = value;
         else if (key == "start") t.start = value;
         else if (key == "time") time = std::atoll(value.c_str());
@@ -166,7 +169,7 @@ struct HostBack {
     HostTicket ticket;
     std::unique_ptr<NetLink::Listener> listener;
     std::unique_ptr<NetLink::Connection> first;
-    int first_side = 0, first_known = -1;
+    int first_side = 0, first_peer = -1, first_known = -1;
 };
 std::optional<HostBack> g_back;
 
@@ -303,6 +306,7 @@ struct Battle {
         bool snapshot_offered = false;
         bool snapshot_requested = false;
         std::optional<BattleSnapshot::SnapshotSender> snapshot;
+        std::string resume_key;
     };
     std::unique_ptr<NetLink::Listener> listener;  // host: people coming back
     std::vector<Back> coming_back;                 // host: their new connections, until loaded
@@ -618,6 +622,7 @@ void save_host_ticket(const Battle &b) {
                        b.options.address, battle_id(b), b.start.side, b.keys[std::size_t(b.start.side - 1)], people_text(b),
                        BattleRules::to_text(b.start.rules), "start=" + start_line(mine),
                        static_cast<long long>(std::time(nullptr)));
+    for (const auto &key : b.peer_keys) out << "peer=" << key << '\n';
 }
 
 // people <text>: to every connection; the host keeps it in its ticket too.
@@ -766,6 +771,16 @@ bool take_back(Battle &b, Battle::Back &back, const std::string &line) {
 }
 
 // A relay (the host, a deputy or the host started again): a person whose host went comes in on a new connection with
+// The preceding resume identifies the pilot even when several people share a side.
+int returning_peer(const std::vector<int> &sides, const std::vector<std::string> &keys,
+                   const std::string &key, int side) {
+    if (key.empty() || keys.size() != sides.size()) return -1;
+    const auto it = std::find(keys.begin(), keys.end(), key);
+    if (it == keys.end()) return -1;
+    const int peer = int(it - keys.begin());
+    return sides[peer] == side ? peer : -1;
+}
+
 // takeover <battle> <side> <last whole turn>; the answer is relay <its side>, then the turns they lack. False: refused.
 bool take_member(Battle &b, Battle::Back &back, const std::string &line) {
     NetLink::Connection &link = *back.link;
@@ -773,7 +788,9 @@ bool take_member(Battle &b, Battle::Back &back, const std::string &line) {
     std::string id;
     int side = 0, known = -1;
     in >> id >> side >> known;
-    if (id != battle_id(b) || side < 1 || side > BattleRules::side_count || side == b.start.side || b.decided) {
+    const int seat = b.options.host_back ? returning_peer(b.start.client_sides, b.peer_keys, back.resume_key, side) : -1;
+    if (id != battle_id(b) || side < 1 || side > BattleRules::side_count || b.decided ||
+        (seat < 0 && (side == b.start.side || std::ranges::count(b.start.client_sides, side) > 1))) {
         refuse(link, "takeover other");
         return false;
     }
@@ -786,7 +803,7 @@ bool take_member(Battle &b, Battle::Back &back, const std::string &line) {
         refuse(link, "takeover none");
         return false;
     }
-    const int peer = b.session.peer_of_side(side);
+    const int peer = seat >= 0 ? seat : b.session.peer_of_side(side);
     if (peer < 0 || b.session.peer_kicked(peer)) {
         refuse(link, "takeover kicked");
         return false;
@@ -811,6 +828,7 @@ bool take_member(Battle &b, Battle::Back &back, const std::string &line) {
 bool take_resume(Battle &b, Battle::Back &back, const std::string &line) {
     NetLink::Connection &link = *back.link;
     if (!b.session.is_host() || b.options.host_back) {
+        std::istringstream(line.substr(7)) >> back.resume_key;
         link.send_line("resume relay");  // the existing takeover exchange can recover a missing host
         link.pump();
         return false;
@@ -919,7 +937,7 @@ void poll_coming_back(Battle &b) {
     }
     // (No more at once than a battle's people could be: the rest are closed, and may try again.)
     while (auto link = b.listener->accept(0))
-        if (b.coming_back.size() < 16) b.coming_back.push_back({std::move(link), -1, t, false, false, false, {}});
+        if (b.coming_back.size() < 16) b.coming_back.push_back({std::move(link), -1, t, false, false, false, {}, {}});
     for (std::size_t i = 0; i < b.coming_back.size();) {
         Battle::Back &back = b.coming_back[i];
         const bool open = back.link->pump();
@@ -1052,7 +1070,9 @@ void pump(Battle &b) {
                 b.host_message = {};
                 b.session.lost(0);
                 link.reset();
-                b.return_requested = true;
+                // A silent bridge can outlive a crashed host. Keep our turns and use
+                // watch_host_gone's retries and takeover handshake when possible.
+                b.return_requested = !b.session.host_lost() || b.addresses.empty();
                 b.asking.reset();
                 b.to_host.reset();
                 continue;
@@ -1338,6 +1358,14 @@ void stepped(Battle &b, int now) {
         if (b.trace.is_open()) b.trace << std::format("H {} {:016x} draws={}\n", now, hash, random::draw_count());
         b.session.hashed(now, hash);
     }
+    else if (g_trace_ticks && b.trace.is_open()) {
+        b.trace << std::format("H {} {:016x} draws={}\n", now, SimLab::world_hash(nullptr), random::draw_count());
+    }
+    if (g_trace_ticks && b.trace.is_open() && now % hash_every_ms == 0) {
+        const auto &camera = g_MatrixMap->m_Camera;
+        const auto &xy = camera.GetXYStrategy();
+        b.trace << std::format("view {} x={} y={} angle={} fps={}\n", now, xy.x, xy.y, camera.GetAngleZ(), g_DrawFPS);
+    }
     while (b.bot_next < b.bot.size() && b.bot[b.bot_next].time <= now) Commands::issue(b.bot[b.bot_next++]);
     if (now == b.options.test_crash_ms) {
         note(b, "test: the process ends here without a word");
@@ -1423,6 +1451,11 @@ bool accept_resume(Battle &b, const std::string &line) {
     if (line != std::format("resumed {}", b.start.host_side) || !b.session.resume()) return false;
     g_links[0] = std::move(b.asking->link);
     b.asking.reset();
+    if (b.deputy) {
+        b.listener.reset();
+        b.coming_back.clear();
+        b.deputy = false;
+    }
     b.connector.reset();
     b.to_host.reset();
     b.return_requested = false;
@@ -1573,6 +1606,12 @@ void watch_host_gone(Battle &b) {
         bool done = false;
         while (!done && a.link->next_line(line)) {
             if (a.resume && accept_resume(b, line)) return;
+            if (a.resume && line.starts_with("refused resume ") && NetLink::eos::is(a.address)) {
+                note(b, "host refused the loaded battle; returning by full replay");
+                b.rejoin_restart = true;
+                SETFLAG(g_Flags, GFLAG_EXITLOOP);
+                return;
+            }
             if (a.resume && line == "resume relay") {
                 a.link->send_line(std::format("takeover {} {} {}", battle_id(b), b.start.side, b.session.known_turn()));
                 a.link->pump();
@@ -2310,6 +2349,7 @@ Options parse(std::vector<std::wstring_view> &arguments) {
         else if (a == L"--net-players") o.players = std::clamp(parse_int(value(), "player count"), 2, 4);
         else if (a == L"--net-delay") o.delay = std::clamp(parse_int(value(), "delay"), 2, 20);
         else if (a == L"--net-trace") o.trace = value();
+        else if (a == L"--net-trace-ticks") g_trace_ticks = true;
         else if (a == L"--net-bot") o.bot = value();
         else if (a == L"--net-exit") o.exit_ms = parse_int(value(), "exit time");
         else if (a == L"--net-wait") o.wait_s = std::max(1, parse_int(value(), "wait time"));
@@ -2535,10 +2575,10 @@ std::optional<Start> parse_start(std::string_view line) {
 namespace {
 
 // Coming back failed: report why and return to the startup menu.
-void back_failed(const wchar_t *russian_text, const wchar_t *english, const std::string &log) {
+void back_failed(const wchar_t *russian_text, const wchar_t *english, const std::string &log, bool keep_ticket = false) {
     if (FLAG(g_Flags, GFLAG_APPCLOSE)) return;
     lgr.error("Net: cannot come back to the battle: {}")(Lobby::brief(log));
-    forget_rejoin_ticket();
+    if (!keep_ticket) forget_rejoin_ticket();
     StartupMenu::set_reconnect_error(GameLanguage::russian() ? russian_text : english);
     after_local_battle(false);
 }
@@ -2550,10 +2590,17 @@ std::optional<Start> connect_back(const Options &options, const StandaloneSettin
     if (key.empty())
         if (const auto ticket = rejoin_ticket()) key = ticket->key;
     if (key.empty()) key = "name";  // the host knows the person by their name (take_back)
+    // After a bridge restart EOS can spend 30 s recovering the previous connection.
+    // Open a fresh stream after that window even if the first CONNECT never answered.
+    const bool eos = NetLink::eos::is(options.address);
     auto link = NetLink::connect(options.address, options.port, back_connect_ms);
+    for (int retry = 1; eos && !link && retry <= 3 && !FLAG(g_Flags, GFLAG_APPCLOSE); ++retry) {
+        lgr.warning("Net: EOS client return still unreachable, retry {}/3")(retry);
+        link = NetLink::connect(options.address, options.port, back_connect_ms);
+    }
     if (!link) {
-        back_failed(L"Хост не отвечает: бой, вероятно, уже закончен.",
-                    L"The host does not answer: the battle has probably ended.", "unreachable");
+        back_failed(L"Хост не отвечает. Попробуйте вернуться в бой ещё раз.",
+                    L"The host is not responding. Try returning to the battle again.", "unreachable", true);
         return std::nullopt;
     }
     const std::wstring name = !options.lobby_name.empty() ? options.lobby_name : PlayerName::load();
@@ -2586,6 +2633,9 @@ std::optional<Start> connect_back(const Options &options, const StandaloneSettin
         else if (line.starts_with("refused build") || line.starts_with("refused data") || line.starts_with("refused version"))
             back_failed(L"У хоста другая сборка игры или другие файлы.",
                         L"The host has another build or other game files.", line);
+        else if (!line.starts_with("refused"))
+            back_failed(L"Соединение с хостом прервалось. Попробуйте вернуться в бой ещё раз.",
+                        L"Lost contact with the host. Try returning to the battle again.", "incomplete handshake", true);
         else
             back_failed(L"Этот бой уже закончился или хост играет другой.",
                         L"This battle has ended or the host plays another one.", line.empty() ? "no answer" : line);
@@ -2667,12 +2717,25 @@ std::optional<Start> connect_host_back(const Options &options, const StandaloneS
     while (std::chrono::steady_clock::now() < until && !FLAG(g_Flags, GFLAG_APPCLOSE)) {
         auto link = listener->accept(1000);
         std::string line;
-        if (!link || !link->wait_line(line, 5000) || !line.starts_with("takeover ")) continue;
+        if (!link || !link->wait_line(line, 5000)) continue;
+        // A client still in battle tries the live host first. After a restart we have no turn
+        // history yet, so request takeover on this same connection, just as take_resume does.
+        std::string resume_key;
+        if (line.starts_with("resume ")) {
+            std::istringstream(line.substr(7)) >> resume_key;
+            link->send_line("resume relay");
+            link->flush(2000);
+            if (!link->wait_line(line, 5000)) continue;
+        }
+        if (!line.starts_with("takeover ")) continue;
         std::istringstream in(line.substr(9));
         std::string id;
         int side = 0, known = -1;
         in >> id >> side >> known;
-        if (id != ticket->id || side == ticket->side || side < 1 || side > BattleRules::side_count ||
+        const int seat = returning_peer(start->client_sides, ticket->peer_keys, resume_key, side);
+        if (!in || known < 0 || id != ticket->id ||
+            (seat < 0 && (side == ticket->side || std::ranges::count(start->client_sides, side) > 1)) ||
+            side < 1 || side > BattleRules::side_count ||
             !(start->human_sides & (1u << side))) {
             link->send_line("refused takeover other");
             link->flush(500);
@@ -2685,12 +2748,13 @@ std::optional<Start> connect_host_back(const Options &options, const StandaloneS
         g_back->listener = std::move(listener);
         g_back->first = std::move(link);
         g_back->first_side = side;
+        g_back->first_peer = seat;
         g_back->first_known = known;
         lgr.warning("Net: side {} holds the battle to turn {}: the host rebuilds it")(side, known);
         return start;
     }
-    back_failed(L"Никто из игроков не ждёт хоста: бой не восстановить.",
-                L"Nobody is waiting for the host: the battle cannot be rebuilt.", "nobody came");
+    back_failed(L"За 90 секунд не удалось восстановить связь с игроками.",
+                L"Could not reconnect to the players within 90 seconds.", "host recovery timed out");
     return std::nullopt;
 }
 
@@ -3012,6 +3076,7 @@ void reset_session() {
     g_prepared.reset();
     g_back.reset();
     g_test_pointer = false;
+    g_trace_ticks = false;
     cancel_return();
 }
 
@@ -3048,7 +3113,9 @@ int run(const Options &given, const Start &start) {
         std::random_device random_device;
         b.peer_keys.resize(clients.size());
         for (std::size_t i = 0; i < clients.size(); ++i) {
-            b.peer_keys[i] = std::format("{:08x}{:08x}", random_device(), random_device());
+            b.peer_keys[i] = rebuild && g_back->ticket.peer_keys.size() == clients.size()
+                                 ? g_back->ticket.peer_keys[i]
+                                 : std::format("{:08x}{:08x}", random_device(), random_device());
             std::string &side_key = b.keys[std::size_t(clients[i] - 1)];
             if (side_key.empty()) side_key = b.peer_keys[i];
         }
@@ -3080,7 +3147,8 @@ int run(const Options &given, const Start &start) {
     if (rebuild) {
         // The first person holding the battle (its takeover answered before the battle loaded).
         g_links.resize(std::size_t(b.session.peer_count()));
-        if (const int peer = b.session.peer_of_side(g_back->first_side); peer >= 0) {
+        const int peer = g_back->first_peer >= 0 ? g_back->first_peer : b.session.peer_of_side(g_back->first_side);
+        if (peer >= 0) {
             g_links[std::size_t(peer)] = std::move(g_back->first);
             b.session.member(peer, g_back->first_known);
             send_people(b);

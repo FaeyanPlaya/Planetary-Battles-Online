@@ -15,10 +15,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Get-Item -LiteralPath (Split-Path -Parent $PSScriptRoot)).FullName
 $settingsPath = Join-Path $repoRoot '.local/build-wizard.env'
-$pinnedToolchain = Join-Path $repoRoot '.tools/winlibs-13.2.0/mingw32'
+$pinnedToolchain = Join-Path $repoRoot '.tools/winlibs-13.2.0/mingw64'
 $pinnedCMake = Join-Path $repoRoot '.tools/cmake-4.4.4-windows-i386'
 $preparedSdk = Join-Path $repoRoot '.tools/directx-sdk/DXSDK'
-$preparedRuntime = Join-Path $repoRoot '.tools/directx-x86/d3dx9_43.dll'
+$preparedRuntime = Join-Path $repoRoot '.tools/directx-x64/d3dx9_43.dll'
 $script:Interactive = -not ($NonInteractive -or $Check)
 $script:Missing = New-Object 'System.Collections.Generic.List[string]'
 
@@ -197,10 +197,10 @@ function Test-MinGW([string]$Candidate) {
         if (-not (Test-Path -LiteralPath (Join-Path $bin $program))) { return New-Probe $false -Summary "$program is missing from $bin" }
     }
     $target = (Invoke-Capture (Join-Path $bin 'gcc.exe') @('-dumpmachine')).Output
-    if ($target -ne 'i686-w64-mingw32') { return New-Probe $false -Summary "the compiler targets '$target'; an i686-w64-mingw32 (x86) compiler is required" }
+    if ($target -ne 'x86_64-w64-mingw32') { return New-Probe $false -Summary "the compiler targets '$target'; an x86_64-w64-mingw32 (x64) compiler is required" }
     $version = (Invoke-Capture (Join-Path $bin 'g++.exe') @('-dumpfullversion')).Output
     $warning = if ($version -ne '13.2.0') { 'The pinned toolchain is GCC 13.2.0; other versions are not validated.' } else { '' }
-    return New-Probe $true $root "GCC $version (x86) at $root" $warning
+    return New-Probe $true $root "GCC $version (x64) at $root" $warning
 }
 
 function Test-CMake([string]$Candidate) {
@@ -219,7 +219,7 @@ function Test-CMake([string]$Candidate) {
 
 function Test-DirectXSdk([string]$Candidate) {
     if (-not $Candidate) { return New-Probe $false -Summary 'no SDK path supplied' }
-    foreach ($file in @('Include/d3dx9.h', 'Lib/x86/d3d9.lib', 'Lib/x86/d3dx9.lib', 'Lib/x86/DxErr.lib')) {
+    foreach ($file in @('Include/d3dx9.h', 'Lib/x64/d3d9.lib', 'Lib/x64/d3dx9.lib', 'Lib/x64/DxErr.lib')) {
         if (-not (Test-Path -LiteralPath (Join-Path $Candidate $file))) { return New-Probe $false -Summary "$file is missing below $Candidate" }
     }
     return New-Probe $true ([IO.Path]::GetFullPath($Candidate).TrimEnd('\')) "DirectX SDK at $Candidate"
@@ -493,7 +493,7 @@ function Import-Resources([string]$Installation) {
 }
 
 function Get-RuntimeInstalled {
-    $system = if ([Environment]::Is64BitOperatingSystem) { 'SysWOW64' } else { 'System32' }
+    $system = if ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
     return Test-Path -LiteralPath (Join-Path $env:WINDIR "$system/d3dx9_43.dll")
 }
 
@@ -630,7 +630,7 @@ function Invoke-Wizard {
             Write-Host 'Preparing the pinned MinGW toolchain (about 95 MB to download)...'
             Install-PinnedToolchain
         }
-        $toolchain = Resolve-Component 'MinGW x86 compiler' $script:Settings['ToolchainRoot'] $toolchainCandidates ${function:Test-MinGW} $toolchainActions 'Compiler installation directory (contains bin\gcc.exe)' -Ask:$ask
+        $toolchain = Resolve-Component 'MinGW x64 compiler' $script:Settings['ToolchainRoot'] $toolchainCandidates ${function:Test-MinGW} $toolchainActions 'Compiler installation directory (contains bin\gcc.exe)' -Ask:$ask
         if ($toolchain.Ok) { $script:Settings['ToolchainRoot'] = $toolchain.Value }
     }
 
@@ -638,9 +638,9 @@ function Invoke-Wizard {
     if ($isDll) {
         Write-Host '[OK]   DirectX runtime: supplied by the host game'
     } elseif (-not $runtimeNeeded) {
-        Write-Host '[OK]   DirectX runtime: the x86 d3dx9_43.dll is installed'
+        Write-Host '[OK]   DirectX runtime: the x64 d3dx9_43.dll is installed'
     } else {
-        Write-Host '[----] DirectX runtime: the x86 d3dx9_43.dll is not installed; the game cannot start without it.'
+        Write-Host '[----] DirectX runtime: the x64 d3dx9_43.dll is not installed; the game cannot start without it.'
         if ($ask) {
             $script:Settings['DirectXRuntime'] = $(if (Read-YesNo '  Prepare the pinned d3dx9_43.dll (about 100 MB to download) and place it beside the game?' ($script:Settings['DirectXRuntime'] -eq 'yes')) { 'yes' } else { 'no' })
         }
@@ -711,8 +711,10 @@ function Invoke-Wizard {
     if ($useMsvc) { $env:DXSDK_DIR = $script:Settings['DirectXSdk'] }
     Invoke-Setup 'build.ps1' $buildArguments
 
-    $kind = if ($isDll) { 'dll' } else { 'exe' }
-    $gameRoot = Join-Path $repoRoot ("build/{0}-{1}-{2}/MatrixGame" -f $script:Settings['Compiler'].ToLowerInvariant(), $script:Settings['Configuration'].ToLowerInvariant(), $kind)
+    $buildName = 'x64-' + $script:Settings['Configuration'].ToLowerInvariant()
+    if ($useMsvc) { $buildName += '-msvc' }
+    if ($isDll) { $buildName += '-dll' }
+    $gameRoot = Join-Path $repoRoot "build/$buildName/MatrixGame"
     if ($useMsvc) { $gameRoot = Join-Path $gameRoot $script:Settings['Configuration'] }
     if ($runtimeNeeded -and $script:Settings['DirectXRuntime'] -eq 'yes') {
         Write-Host ''
@@ -728,7 +730,7 @@ function Invoke-Wizard {
         if (-not (Test-Path -LiteralPath (Join-Path $gameRoot 'DATA/robots.pkg'))) {
             Write-Host 'Game resources are missing: run build.bat again to import robots.pkg, or place it at DATA\robots.pkg beside the game.'
         } elseif ($runtimeNeeded -and $script:Settings['DirectXRuntime'] -ne 'yes') {
-            Write-Host 'Install the x86 DirectX runtime (d3dx9_43.dll) before starting the game.'
+            Write-Host 'Install the x64 DirectX runtime (d3dx9_43.dll) before starting the game.'
         } else {
             Write-Host 'Start MatrixGame.exe from that directory to play.'
         }

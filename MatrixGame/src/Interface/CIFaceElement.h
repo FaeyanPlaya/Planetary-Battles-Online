@@ -56,6 +56,7 @@ public:
     float m_Param1;
     float m_Param2;
     int m_iParam;
+    CMatrixBuilding *m_StackBase = nullptr;  // Non-owning owner of a construction queue icon.
     int m_nId;
     int m_nGroup;
     bool m_DimDisabled = false;  // drawn darkened while disabled (its disabled picture is the normal one)

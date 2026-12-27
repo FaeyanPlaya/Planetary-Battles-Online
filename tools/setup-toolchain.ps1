@@ -11,10 +11,10 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $toolsRoot = Join-Path $repoRoot '.tools'
 $installRoot = Join-Path $toolsRoot 'winlibs-13.2.0'
-$compilerRoot = Join-Path $installRoot 'mingw32'
-$archiveName = 'winlibs-i686-mcf-dwarf-gcc-13.2.0-mingw-w64ucrt-11.0.1-r3.7z'
+$compilerRoot = Join-Path $installRoot 'mingw64'
+$archiveName = 'winlibs-x86_64-mcf-seh-gcc-13.2.0-mingw-w64ucrt-11.0.1-r3.7z'
 $archiveUrl = "https://github.com/brechtsanders/winlibs_mingw/releases/download/13.2.0mcf-11.0.1-ucrt-r3/$archiveName"
-$archiveHash = 'D4D50D6F1BFAF3309007F197DBBB82E3F968F6208363C1BE2A180E9C914A6511'
+$archiveHash = '34AA4A22A2934BB8B5D0133F9913FF1E416AEDD481157B24FE97C070BF0D0FC4'
 
 if (-not $SkipCMake) {
     & (Join-Path $PSScriptRoot 'setup-cmake.ps1') -ArchivePath $CMakeArchivePath
@@ -24,6 +24,9 @@ if (Test-Path -LiteralPath (Join-Path $compilerRoot 'bin/g++.exe')) {
     $installedVersion = & (Join-Path $compilerRoot 'bin/g++.exe') -dumpfullversion
     if ($LASTEXITCODE -ne 0 -or $installedVersion -ne '13.2.0') {
         throw 'The installed toolchain does not match the pinned GCC version.'
+    }
+    if ((& (Join-Path $compilerRoot 'bin/g++.exe') -dumpmachine) -ne 'x86_64-w64-mingw32') {
+        throw 'Expected an x64 MinGW compiler.'
     }
     Write-Output "Toolchain already installed: $compilerRoot"
     exit 0
@@ -36,7 +39,7 @@ if (-not $extractor) {
 
 if (-not $ArchivePath) {
     $ArchivePath = Join-Path $toolsRoot "downloads/$archiveName"
-    Write-Output 'Preparing the pinned Windows x86 toolchain archive...'
+    Write-Output 'Preparing the pinned Windows x64 toolchain archive...'
     Save-VerifiedDownload -Uri $archiveUrl -Path $ArchivePath -Sha256 $archiveHash
 }
 

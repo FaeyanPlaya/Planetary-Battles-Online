@@ -5,15 +5,15 @@ param([string]$ArchivePath = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'download-verified.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$runtimeRoot = Join-Path $repoRoot '.tools/directx-x86'
+$runtimeRoot = Join-Path $repoRoot '.tools/directx-x64'
 $runtimeDll = Join-Path $runtimeRoot 'd3dx9_43.dll'
-$dllHash = '0B28546BE22C71834501F7D7185EDE5D79742457331C7EE09EFC14490DD64F5F'
+$dllHash = '84B900DBD7FA978D6E0CAEE26FC54F2F61D92C9C75D10B35F00E3E82CD1D67B4'
 $archiveHash = '053F76DCBB28802E23341B6A787E3B0791C0FA5C8D4D011B1044172DBF89C73B'
 $archiveUrl = 'https://download.microsoft.com/download/8/4/a/84a35bf1-dafe-4ae8-82af-ad2ae20b6b14/directx_Jun2010_redist.exe'
 
 if (Test-Path -LiteralPath $runtimeDll) {
     if ((Get-FileHash -LiteralPath $runtimeDll -Algorithm SHA256).Hash -ne $dllHash) {
-        throw 'The local DirectX component does not match the pinned x86 runtime.'
+        throw 'The local DirectX component does not match the pinned x64 runtime.'
     }
     Write-Output "DirectX runtime already prepared: $runtimeRoot"
     return
@@ -31,13 +31,13 @@ if ((Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash -ne $archive
 }
 
 New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
-$cabName = 'Jun2010_d3dx9_43_x86.cab'
+$cabName = 'Jun2010_d3dx9_43_x64.cab'
 & $extractor.Source e $ArchivePath $cabName "-o$runtimeRoot" -y -bso0 -bsp0
 if ($LASTEXITCODE -ne 0) { throw 'DirectX cabinet extraction failed.' }
 & $extractor.Source e (Join-Path $runtimeRoot $cabName) 'd3dx9_43.dll' "-o$runtimeRoot" -y -bso0 -bsp0
 if ($LASTEXITCODE -ne 0) { throw 'DirectX runtime extraction failed.' }
 if (-not (Test-Path -LiteralPath $runtimeDll) -or
     (Get-FileHash -LiteralPath $runtimeDll -Algorithm SHA256).Hash -ne $dllHash) {
-    throw 'Extracted DirectX component does not match the pinned x86 runtime.'
+    throw 'Extracted DirectX component does not match the pinned x64 runtime.'
 }
 Write-Output "DirectX runtime prepared: $runtimeRoot"

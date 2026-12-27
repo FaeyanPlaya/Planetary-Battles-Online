@@ -215,7 +215,10 @@ Info of(const Mods::Mod &mod, const std::vector<Mods::Mod> &all, Language l) {
     };
     info.depends = names(mod.depends);
     info.conflicts = names(mod.conflicts);
-    if (mod.problem != Mods::Problem::None)
+    if (mod.problem == Mods::Problem::X86Dll)
+        info.problem = text(l, L"32-bit DLL. Install the x64 version of this mod.",
+                            L"32-битная DLL. Установите версию мода для x64.");
+    else if (mod.problem != Mods::Problem::None)
         info.problem = text(l, L"Cannot be used: its files are broken or made for another version of the game",
                             L"Не работает: файлы испорчены или для другой версии игры");
     return info;

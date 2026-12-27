@@ -1,5 +1,5 @@
 # MatrixGame - licensed under GPLv2 or any later version.
-# Prepares the DirectX SDK (June 2010) headers and x86 libraries needed by MSVC builds.
+# Prepares the DirectX SDK (June 2010) headers and x64 libraries needed by MSVC builds.
 [CmdletBinding()]
 param([string]$ArchivePath = '')
 
@@ -11,8 +11,8 @@ $sdkRoot = Join-Path $sdkParent 'DXSDK'
 $staging = Join-Path $repoRoot '.tools/directx-sdk.partial'
 $archiveUrl = 'https://download.microsoft.com/download/a/e/7/ae743f1f-632b-4809-87a9-aa1bb3458e31/DXSDK_Jun10.exe'
 $archiveHash = '705271DC83BFEE54D9B94E028426E288D5F070784B7446D164F48ECFBB2A02CB'
-# Get-DirectoryHash of the extracted DXSDK/Include and DXSDK/Lib/x86 subset.
-$subsetHash = '60FE9DC903122E9EDC4EE613387B6CB81DCFBDE45626B6DACED78E5B95A866BC'
+# Get-DirectoryHash of the extracted DXSDK/Include and DXSDK/Lib/x64 subset.
+$subsetHash = 'AB5B7F8335DA6A73FBB3F929BB602CA148EB4751E47C49071CA7D9059B4FF08A'
 
 $downloaded = -not $ArchivePath
 if (-not $downloaded) {
@@ -47,7 +47,7 @@ if ((Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash -ne $archive
 }
 
 if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
-& $extractor.Source x $ArchivePath 'DXSDK/Include' 'DXSDK/Lib/x86' "-o$staging" -y -bso0 -bsp0
+& $extractor.Source x $ArchivePath 'DXSDK/Include' 'DXSDK/Lib/x64' "-o$staging" -y -bso0 -bsp0
 if ($LASTEXITCODE -ne 0) {
     Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     throw 'DirectX SDK extraction failed.'

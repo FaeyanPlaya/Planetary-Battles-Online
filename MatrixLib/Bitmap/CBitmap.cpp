@@ -888,7 +888,7 @@ bool CBitmap::LoadFromPNG(void *buf, int buflen) {
 
     uint32_t lenx, leny, countcolor, format;
 
-    uint32_t id = FilePNG::ReadStart_Buf(buf, buflen, &lenx, &leny, &countcolor, &format);
+    uintptr_t id = FilePNG::ReadStart_Buf(buf, buflen, &lenx, &leny, &countcolor, &format);
     if (id == 0)
         return false;
 

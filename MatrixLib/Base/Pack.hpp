@@ -35,7 +35,7 @@ enum EFileType {
 #define MAX_VIRTUAL_HANDLE_COUNT (1 << MAX_VIRTUAL_HANDLE_COUNT_BITS)  // do not modify this
 
 #pragma pack(push, 1)
-struct SFileRec {
+struct SDiskFileRec {
     DWORD m_Size;                      // Размер файла (+4) - это размер блока
     DWORD m_RealSize;                  // Настоящий размер файла (не сжатого)
     char m_Name[MAX_FILENAME_LENGTH];  // Имя файла
@@ -44,10 +44,16 @@ struct SFileRec {
     EFileType m_NType;                     // Тип который должен быть присвоен файлу
     DWORD m_Free;                          // Свободна данная структура или занята
     DWORD m_Date;                          // Дата и время файла
-    uintptr_t m_Offset;  // Смещение данных относительно начала файла
-    uintptr_t m_Extra;   // Данные во время работы объекта
+    DWORD m_Offset;  // Смещение данных относительно начала файла
+    DWORD m_Reserved;  // Legacy scratch field, never a live pointer
 };
 #pragma pack(pop)
+static_assert(sizeof(SDiskFileRec) == 158);
+
+class CHsFolder;
+struct SFileRec : SDiskFileRec {
+    CHsFolder *m_Folder;
+};
 typedef SFileRec *PSFileRec;
 
 struct SFolderRec {
@@ -71,7 +77,6 @@ struct SFileHandleRec {
 };
 
 typedef bool (*FILENAME_CALLBACK_FUNC)(bool Dir, bool Compr, const std::string& name);
-class CHsFolder;
 
 struct SSearchRec {
     std::string Name;
@@ -97,7 +102,7 @@ class CHsFolder : public CMain {
     SFileRec *GetFileRec(int ind) const  // Возвращает запись по номеру
     {
         if (DWORD(ind) < m_FolderRec.m_Recnum) {
-            return (SFileRec *)(((BYTE *)m_Files) + m_FolderRec.m_RecSize * ind);
+            return m_Files + ind;
         }
         return NULL;
     }
@@ -109,7 +114,7 @@ public:
     CHsFolder(const std::string& name, CHsFolder *Parent, CHeap *heap);  // Создает пустую папку, не пригодную к работе
     ~CHsFolder() { Clear(); };  // Уничтожает все данные, связанные с объектом
 
-    bool ReadFolder(uintptr_t Handle, uintptr_t Offset);  // Читает данные из пакетного файла
+    bool ReadFolder(uintptr_t Handle, DWORD Offset);  // Читает данные из пакетного файла
     // void    AllocEmptyFolder(void);
 
     void Clear(void);                         // Очищает память и информацию о файлах
@@ -139,8 +144,8 @@ public:
     // bool    DeleteFile(const std::string& name);
     std::string GetFullPath(const std::string& name);
 
-    DWORD CompressedFileSize(DWORD Handle, const std::string& filename);
-    DWORD DecompressedFileSize(DWORD Handle, const std::string& filename);
+    DWORD CompressedFileSize(uintptr_t Handle, const std::string& filename);
+    DWORD DecompressedFileSize(uintptr_t Handle, const std::string& filename);
     int GetSize(void) { return GetLocalSize(); }
 
     int GetLocalSize(void);
@@ -215,7 +220,7 @@ public:
     {
         return ClosePacketFile();
     }
-    DWORD GetHandle(void) const { return m_Handle; }
+    uintptr_t GetHandle(void) const { return m_Handle; }
     void Clear(void);
     //***** Процедуры работы с файлами -- позиционирование указателя в файл ложится на объект PackFile
     DWORD Open(const std::string& filename, DWORD modeopen = GENERIC_READ | GENERIC_WRITE);
@@ -227,7 +232,7 @@ public:
     bool SetPos(DWORD Handle, DWORD Pos, int ftype = FILE_BEGIN);
     DWORD GetPos(DWORD Handle);
     DWORD GetSize(DWORD Handle);
-    DWORD GetHandle(DWORD Handle);
+    uintptr_t GetHandle(DWORD Handle);
 
     //***** Общесистемные процедуры работы с файлами ****
 
@@ -345,7 +350,7 @@ public:
     bool SetPos(DWORD Handle, DWORD Pos, int ftype = FILE_BEGIN);
     DWORD GetPos(DWORD Handle);
     DWORD GetSize(DWORD Handle);
-    DWORD GetHandle(DWORD Handle);
+    uintptr_t GetHandle(DWORD Handle);
     //******* работа с извлекаемыми файлами *********************
     // bool        UnpackFile(const std::string& souname) {UnpackFile(souname,souname);};
     // bool        UnpackFile(const std::string& souname,const std::string& desname);

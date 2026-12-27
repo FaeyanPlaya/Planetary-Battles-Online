@@ -53,10 +53,10 @@ void prepare_modules(const std::vector<PCMatrixMapStatic> &objects, int detail, 
 }
 
 struct ModuleCopy { D3DXMATRIX world; unsigned tint; };
-using ModuleKey=std::tuple<const CVectorObject *,const SSkin *,int,SBigIBSource *,unsigned,bool>;
+using ModuleKey=std::tuple<const CVectorObject *,const SSkin *,int,SBigIBSource *,std::uintptr_t,bool>;
 struct ModuleGroup {
     CVectorObjectAnim *graph;
-    unsigned texture;
+    std::uintptr_t texture;
     ShaderRender::InstanceMaterial material;
     std::vector<ModuleCopy> copies;
 };
@@ -116,7 +116,7 @@ void flush_modules(bool depth) {
 }
 } // namespace
 
-bool DrawRobotModule(CVectorObjectAnim *graph, const D3DXMATRIX &world, unsigned tint, unsigned texture, bool invert) {
+bool DrawRobotModule(CVectorObjectAnim *graph, const D3DXMATRIX &world, unsigned tint, std::uintptr_t texture, bool invert) {
     if (!module_pass) return false;
     auto it=module_states.find(graph);
     if (it==module_states.end() || it->second.model!=graph->VO()) return false;

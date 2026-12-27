@@ -5,6 +5,10 @@ set(CMAKE_CONFIGURATION_TYPES Release Debug)
 
 project(MatrixGame)
 
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Planetary Battles Online requires a 64-bit compiler")
+endif()
+
 if(MINGW)
     file(RELATIVE_PATH RESOURCE_DIRECTORY "${CMAKE_BINARY_DIR}" "${CMAKE_SOURCE_DIR}/MatrixGame")
     # Preprocess directly: windres mangles include paths containing spaces when forwarding them to GCC.
@@ -25,7 +29,7 @@ endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-option(MATRIXGAME_BUILD_DLL "Build dll instead of exe" TRUE)
+option(MATRIXGAME_BUILD_DLL "Build dll instead of exe" OFF)
 option(MATRIXGAME_CHEATS "Enable cheats" TRUE)
 option(MATRIXGAME_TRACE "Enable the legacy diagnostic trace build" OFF)
 option(MATRIXGAME_COVERAGE "Instrument project code for gcov coverage (MinGW only)" OFF)
@@ -68,11 +72,11 @@ endif()
 
 if(MSVC)
     set(COMPILE_OPTIONS
-        $<$<CONFIG:Release>:/Zi /W3 /O2 /Ob2 /Oi /Ot /Oy /GF /EHsc /GS- /Gy->
+        $<$<CONFIG:Release>:/Zi /W3 /O2 /Ob2 /Oi /Ot /GF /EHsc /GS- /Gy->
         $<$<CONFIG:Debug>:/Zi /W3 /Od /GF /Gm- /RTC1>
     )
     set(LINK_OPTIONS
-        /SUBSYSTEM:WINDOWS /DYNAMICBASE:NO /MACHINE:X86
+        /SUBSYSTEM:WINDOWS /DYNAMICBASE:NO /MACHINE:X64
         $<$<CONFIG:Release>:/INCREMENTAL:NO /OPT:REF /OPT:ICF>
         $<$<CONFIG:Debug>:/INCREMENTAL /DEBUG>
     )

@@ -21,7 +21,13 @@ endforeach()
 string(SHA256 id "${all}")
 string(SUBSTRING "${id}" 0 16 id)
 
-set(content "// Generated at build time from the engine's headers (MatrixGame/engine/engine_id.cmake).\n#pragma once\n#define PBO_ENGINE_ID \"${id}\"\n")
+set(content "// Generated at build time from the engine's headers (MatrixGame/engine/engine_id.cmake).
+#pragma once
+#if !defined(_M_X64) && !defined(__x86_64__)
+#error PBOEngine and its mods require Windows x64
+#endif
+#define PBO_ENGINE_ID \"x64-${id}\"
+")
 # Rewritten only when the id changes, so the sources that include it are rebuilt only then (Ninja restats it).
 if(EXISTS "${OUTPUT_HEADER}")
     file(READ "${OUTPUT_HEADER}" old)

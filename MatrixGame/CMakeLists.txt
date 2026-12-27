@@ -50,7 +50,6 @@ endif()
 target_link_options(
     MatrixGameInternal
     PUBLIC
-        "$<$<C_COMPILER_ID:MSVC>:-SAFESEH:NO>"
         ${MATRIXGAME_ENGINE_LINK_OPTIONS})
 
 target_link_libraries(
@@ -130,7 +129,7 @@ else()
     add_executable(MatrixGame WIN32 engine/Launcher.cpp)
     # MinGW's runtime DLLs beside the EXE.
     get_filename_component(MATRIXGAME_COMPILER_BIN ${CMAKE_CXX_COMPILER} DIRECTORY)
-    foreach(runtime libstdc++-6.dll libgcc_s_dw2-1.dll libmcfgthread-1.dll)
+    foreach(runtime libstdc++-6.dll libgcc_s_seh-1.dll libmcfgthread-1.dll)
         add_custom_command(TARGET PBOEngine POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MATRIXGAME_COMPILER_BIN}/${runtime} ${CMAKE_CURRENT_BINARY_DIR})
     endforeach()
@@ -161,7 +160,7 @@ else()
     target_link_libraries(MatrixGame PBOEngine)
     # The C runtime's start (libmingw32, linked last) wants WinMain: taken from the engine's import library, so
     # asked for before the libraries are read.
-    target_link_options(MatrixGame PRIVATE -Wl,-u,_WinMain@16 ${MATRIXGAME_ENGINE_LINK_OPTIONS})
+    target_link_options(MatrixGame PRIVATE -Wl,-u,WinMain ${MATRIXGAME_ENGINE_LINK_OPTIONS})
 endif()
 target_sources(MatrixGame PRIVATE ${MATRIX_RESOURCES})
 

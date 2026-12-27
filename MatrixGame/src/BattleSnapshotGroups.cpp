@@ -51,14 +51,31 @@ std::optional<RoadRoute> capture_route(const CMatrixRoadRoute &route, const Road
     return saved;
 }
 
-bool valid_route(const RoadRoute &route, const RoadIndex &index, std::size_t &remaining_units) {
+// Each group or team batch has its own native allocation budget. A sparse
+// wire route still needs a header and a full row of pointers per alternative.
+constexpr std::size_t route_storage_bytes = 32u << 20;
+
+constexpr bool charge_route(std::size_t lists, std::size_t junctions, std::size_t &remaining) {
+    if (!lists) return true;
+    if (!junctions || junctions > remaining / sizeof(SMatrixRoadRouteUnit)) return false;
+    const auto row = sizeof(SMatrixRoadRouteHeader) + junctions * sizeof(SMatrixRoadRouteUnit);
+    if (lists > remaining / row) return false;
+    remaining -= lists * row;
+    return true;
+}
+
+static_assert([] {
+    auto remaining = 2 * (sizeof(SMatrixRoadRouteHeader) + 3 * sizeof(SMatrixRoadRouteUnit));
+    return charge_route(1, 3, remaining) && !charge_route(2, 3, remaining) &&
+           charge_route(1, 3, remaining) && remaining == 0 && !charge_route(1, 1, remaining);
+}());
+
+bool valid_route(const RoadRoute &route, const RoadIndex &index, std::size_t &remaining_bytes) {
     const int road_count = static_cast<int>(index.roads.size());
     const int junction_count = static_cast<int>(index.junctions.size());
     if (route.start < -1 || route.end < -1 || route.start >= junction_count || route.end >= junction_count ||
-        (!route.alternatives.empty() && (junction_count == 0 ||
-         route.alternatives.size() > remaining_units / junction_count)))
+        !charge_route(route.alternatives.size(), index.junctions.size(), remaining_bytes))
         return false;
-    remaining_units -= route.alternatives.size() * junction_count;
     for (const auto &alternative : route.alternatives) {
         if (alternative.steps.size() > index.junctions.size()) return false;
         const CMatrixCrotch *previous = nullptr;
@@ -129,7 +146,7 @@ bool restore_player_groups(CMatrixSideUnit &side, std::span<const PlayerGroup> g
     if (!valid_player_groups(groups)) return false;
     const auto &topology = g_MatrixMap->m_RN;
     const RoadIndex index(topology);
-    std::size_t remaining_units = max_bytes / sizeof(SMatrixRoadRouteUnit);
+    auto remaining_bytes = route_storage_bytes;
     std::array<CMatrixMapStatic *, MAX_LOGIC_GROUP> targets{};
     for (const auto &group : side.m_PlayerGroup) {
         if (!group.m_RoadPath || group.m_RoadPath->m_Parent != &topology) return false;
@@ -139,7 +156,7 @@ bool restore_player_groups(CMatrixSideUnit &side, std::span<const PlayerGroup> g
         if (saved.region >= topology.m_RegionCnt ||
             !std::all_of(saved.regions.begin(), saved.regions.end(), [&](int region) {
                 return region >= 0 && region < topology.m_RegionCnt;
-            }) || !valid_route(saved.route, index, remaining_units))
+            }) || !valid_route(saved.route, index, remaining_bytes))
             return false;
     }
 
@@ -212,10 +229,10 @@ bool CMatrixMapLogic::RestoreSideTactics(CMatrixSideUnit &side, const BattleSnap
         state.last_under_fire < 0 || state.last_under_fire > m_Time)
         return false;
     const RoadIndex index(m_RN);
-    auto remaining_units = max_bytes / sizeof(SMatrixRoadRouteUnit);
+    auto remaining_bytes = route_storage_bytes;
     for (std::size_t i = 0; i < state.teams.size(); ++i) {
         auto *route = side.m_Team[i].m_RoadPath;
-        if (!route || route->m_Parent != &m_RN || !valid_route(state.teams[i].route, index, remaining_units))
+        if (!route || route->m_Parent != &m_RN || !valid_route(state.teams[i].route, index, remaining_bytes))
             return false;
     }
 
@@ -244,7 +261,8 @@ bool CMatrixMapLogic::RestoreSideTactics(CMatrixSideUnit &side, const BattleSnap
     for (std::size_t i = 0; i < state.teams.size(); ++i) {
         auto &team = side.m_Team[i];
         auto *route = team.m_RoadPath;
-        route->ClearFast();
+        // NeedEmpty adds the requested capacity to any retained allocation.
+        route->Clear();
         restore_route(*route, state.teams[i].route, index);
         team = state.teams[i].team;
         team.m_RoadPath = route;

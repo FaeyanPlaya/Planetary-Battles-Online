@@ -143,7 +143,7 @@ CHsFolder::CHsFolder(const std::string &Name, CHeap *heap) : m_Heap(heap), m_Nam
     m_Files = NULL;
     m_FolderRec.m_Size = sizeof(SFolderRec);
     m_FolderRec.m_Recnum = 0;
-    m_FolderRec.m_RecSize = sizeof(SFileRec);
+    m_FolderRec.m_RecSize = sizeof(SDiskFileRec);
     m_Parent = NULL;
     m_Name = to_upper(m_Name);
 }
@@ -153,7 +153,7 @@ CHsFolder::CHsFolder(const std::string &Name, CHsFolder *parent, CHeap *heap)
     m_Files = NULL;
     m_FolderRec.m_Size = sizeof(SFolderRec);
     m_FolderRec.m_Recnum = 0;
-    m_FolderRec.m_RecSize = sizeof(SFileRec);
+    m_FolderRec.m_RecSize = sizeof(SDiskFileRec);
     m_Parent = parent;
     m_Name = to_upper(m_Name);
 }
@@ -196,35 +196,42 @@ SFileRec *CHsFolder::GetFreeRec(void) const {
 //    UpdateFileRec;
 // end;
 
-bool CHsFolder::ReadFolder(uintptr_t Handle, uintptr_t Offset) {
+bool CHsFolder::ReadFolder(uintptr_t Handle, DWORD Offset) {
     DWORD temp;
 
     if (m_Files)
         return false;
 
     // Читаем заголовок папки
-    SetFilePointer((HANDLE)Handle, Offset, NULL, FILE_BEGIN);
+    LARGE_INTEGER position;
+    position.QuadPart = Offset;
+    if (!SetFilePointerEx((HANDLE)Handle, position, nullptr, FILE_BEGIN))
+        return false;
     BOOL res = ::ReadFile((HANDLE)Handle, &m_FolderRec, sizeof(SFolderRec), &temp, NULL);
     if (res == FALSE || temp != sizeof(SFolderRec))
         return false;
-    if (sizeof(SFileRec) != m_FolderRec.m_RecSize)
+    if (sizeof(SDiskFileRec) != m_FolderRec.m_RecSize)
         return false;
 
-    // Теперь необходимо прочитать данные, связанные с хранимыми файлами в данной папке
-    int sz = m_FolderRec.m_Recnum * m_FolderRec.m_RecSize;
-    m_Files = (SFileRec *)HAllocClear(sz, m_Heap);
-
-    res = ::ReadFile((HANDLE)Handle, m_Files, sz, &temp, NULL);
-    if (res == FALSE || temp != sz) {
-        for (DWORD i = 0; i < m_FolderRec.m_Recnum; ++i) {
-            m_Files[i].m_Extra = 0;
-        }
-        Clear();
+    const DWORD count = m_FolderRec.m_Recnum;
+    if (count == 0)
+        return true;
+    if (count > INT_MAX / sizeof(SFileRec))
         return false;
-    }
-    for (DWORD i = 0; i < m_FolderRec.m_Recnum; ++i) {
-        m_Files[i].m_Extra = 0;
+    const DWORD bytes = count * sizeof(SDiskFileRec);
+    LARGE_INTEGER length;
+    if (!GetFileSizeEx((HANDLE)Handle, &length) || Offset + sizeof(SFolderRec) + bytes > uint64_t(length.QuadPart))
+        return false;
+
+    std::vector<SDiskFileRec> records(count);
+    if (!::ReadFile((HANDLE)Handle, records.data(), bytes, &temp, NULL) || temp != bytes)
+        return false;
+
+    m_Files = (SFileRec *)HAllocClear(static_cast<int>(count * sizeof(SFileRec)), m_Heap);
+    for (DWORD i = 0; i < count; ++i) {
+        static_cast<SDiskFileRec &>(m_Files[i]) = records[i];
         m_Files[i].m_NType = m_Files[i].m_Type;
+        m_Files[i].m_Folder = nullptr;
     }
 
     // Вся информация о файлах в текущей директории прочитана
@@ -232,7 +239,7 @@ bool CHsFolder::ReadFolder(uintptr_t Handle, uintptr_t Offset) {
     for (DWORD i = 0; i < m_FolderRec.m_Recnum; ++i) {
         if (m_Files[i].m_Type == FILEEC_FOLDER && m_Files[i].m_Free == 0) {
             CHsFolder *PFolder = HNew(m_Heap) CHsFolder(m_Files[i].m_RealName, this, m_Heap);
-            m_Files[i].m_Extra = uintptr_t(PFolder);
+            m_Files[i].m_Folder = PFolder;
             if (!PFolder->ReadFolder(Handle, m_Files[i].m_Offset)) {
                 Clear();
                 return false;
@@ -247,10 +254,10 @@ void CHsFolder::Clear(void) {
         return;
     for (DWORD i = 0; i < m_FolderRec.m_Recnum; ++i) {
         if (m_Files[i].m_Type == FILEEC_FOLDER && m_Files[i].m_Free == 0) {
-            CHsFolder *PFolder = (CHsFolder *)m_Files[i].m_Extra;
+            CHsFolder *PFolder = m_Files[i].m_Folder;
             if (PFolder)
                 HDelete(CHsFolder, PFolder, m_Heap);
-            m_Files[i].m_Extra = 0;
+            m_Files[i].m_Folder = nullptr;
         }
     }
     HFree(m_Files, m_Heap);
@@ -270,7 +277,7 @@ bool CHsFolder::FileExists(const std::string& name) const {
     if (PFile->m_Type == FILEEC_FOLDER) {
         if (rem.empty())
             return false;
-        CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+        CHsFolder *PFolder = PFile->m_Folder;
         return PFolder->FileExists(rem);
     }
     return rem.empty();
@@ -375,7 +382,7 @@ bool CHsFolder::PathExists(const std::string& name) const {
     if (PFile->m_Type == FILEEC_FOLDER) {
         if (rem.empty())
             return true;
-        CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+        CHsFolder *PFolder = PFile->m_Folder;
         return PFolder->PathExists(rem);
     }
     return rem.empty();
@@ -391,7 +398,7 @@ SFileRec *CHsFolder::GetFileRecEx(const std::string& name) const {
     if (PFile->m_Type == FILEEC_FOLDER) {
         if (rem.empty())
             return PFile;
-        CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+        CHsFolder *PFolder = PFile->m_Folder;
         return PFolder->GetFileRecEx(rem);
     }
     return rem.empty() ? PFile : nullptr;
@@ -654,7 +661,7 @@ std::string CHsFolder::GetFullPath(const std::string& name) {
     }
 }
 
-DWORD CHsFolder::CompressedFileSize(DWORD Handle, const std::string& filename) {
+DWORD CHsFolder::CompressedFileSize(uintptr_t Handle, const std::string& filename) {
     std::string beg, rem;
     std::tie(beg, rem) = split_path(filename, "/\\");
 
@@ -670,7 +677,7 @@ DWORD CHsFolder::CompressedFileSize(DWORD Handle, const std::string& filename) {
     if (PFile->m_Type == FILEEC_FOLDER) {
         if (rem.empty())
             return 0xFFFFFFFF;
-        CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+        CHsFolder *PFolder = PFile->m_Folder;
         return PFolder->CompressedFileSize(Handle, rem);
     }
     if (!rem.empty())
@@ -740,7 +747,7 @@ DWORD CHsFolder::CompressedFileSize(DWORD Handle, const std::string& filename) {
     // Result:=totalsize;
 }
 
-DWORD CHsFolder::DecompressedFileSize(DWORD Handle, const std::string& filename) {
+DWORD CHsFolder::DecompressedFileSize(uintptr_t Handle, const std::string& filename) {
     std::string beg, rem;
     std::tie(beg, rem) = split_path(filename, "/\\");
 
@@ -753,7 +760,7 @@ DWORD CHsFolder::DecompressedFileSize(DWORD Handle, const std::string& filename)
     if (PFile->m_Type == FILEEC_FOLDER) {
         if (rem.empty())
             return 0xFFFFFFFF;
-        CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+        CHsFolder *PFolder = PFile->m_Folder;
         return PFolder->DecompressedFileSize(Handle, rem);
     }
     if (!rem.empty())
@@ -1439,7 +1446,7 @@ void CHsFolder::ListFileNames(FILENAME_CALLBACK_FUNC Func) {
         SFileRec *PFile = m_Files + i;
         if (PFile->m_Free == 0) {
             if (PFile->m_Type == FILEEC_FOLDER) {
-                CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+                CHsFolder *PFolder = PFile->m_Folder;
                 if (PFolder == NULL)
                     ERROR_S(L"Pack file system error!");
                 PFolder->ListFileNames(Func);
@@ -1472,7 +1479,7 @@ CHsFolder *CHsFolder::GetFolderEx(const std::string& path) {
     if (PFile == NULL)
         return NULL;
     if (PFile->m_Type == FILEEC_FOLDER) {
-        CHsFolder *PFolder = (CHsFolder *)PFile->m_Extra;
+        CHsFolder *PFolder = PFile->m_Folder;
         if (rem.empty())
             return PFolder;
         return PFolder->GetFolderEx(rem);
@@ -1560,7 +1567,8 @@ bool CPackFile::OpenPacketFile(void) {
     }
     // Теперь читаем данные о местоположении корневого каталога
     DWORD temp = 0;
-    if (!::ReadFile((HANDLE)m_Handle, &m_RootOffset, 4, &temp, NULL)) {
+    if (!::ReadFile((HANDLE)m_Handle, &m_RootOffset, sizeof(m_RootOffset), &temp, NULL) || temp != sizeof(m_RootOffset)) {
+        CloseHandle((HANDLE)m_Handle);
 #ifdef RAISE_ALL_EXCEPTIONS
         ERROR_S((L"Error openning package file [READ]:" + m_FileName).c_str());
 #endif
@@ -1673,7 +1681,8 @@ bool CPackFile::OpenPacketFileEx() {
     }
     // Теперь читаем данные о местоположении корневого каталога
     DWORD temp = 0;
-    if (!::ReadFile((HANDLE)m_Handle, &m_RootOffset, 4, &temp, NULL)) {
+    if (!::ReadFile((HANDLE)m_Handle, &m_RootOffset, sizeof(m_RootOffset), &temp, NULL) || temp != sizeof(m_RootOffset)) {
+        CloseHandle((HANDLE)m_Handle);
 #ifdef RAISE_ALL_EXCEPTIONS
         ERROR_S((L"Error openning package file [READ]:" + m_FileName).c_str());
 #endif
@@ -1721,11 +1730,11 @@ DWORD CPackFile::Open(
         // *** Если файл не найден, то пытаемся найти его на диске *** //
         WIN32_FIND_DATAA fd;
         HANDLE h = FindFirstFileA(filename.c_str(), &fd);
-        if (h = INVALID_HANDLE_VALUE)
+        if (h == INVALID_HANDLE_VALUE)
             return 0xFFFFFFFF;
         FindClose(h);
 
-        m_Handles[H].m_Handle = (DWORD)CreateFileA(filename.c_str(), modeopen, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+        m_Handles[H].m_Handle = (uintptr_t)CreateFileA(filename.c_str(), modeopen, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
 
         if ((HANDLE)m_Handles[H].m_Handle == INVALID_HANDLE_VALUE)
@@ -1994,7 +2003,7 @@ DWORD CPackFile::GetSize(DWORD Handle) {
     return m_Handles[Handle].m_Size;
 }
 
-DWORD CPackFile::GetHandle(DWORD Handle) {
+uintptr_t CPackFile::GetHandle(DWORD Handle) {
     if (Handle == 0xFFFFFFFF)
         return 0xFFFFFFFF;
     if (Handle >= MAX_VIRTUAL_HANDLE_COUNT) {
@@ -2012,7 +2021,7 @@ bool CPackFile::PathExists(const std::string& path) {
 
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(path.c_str(), &fd);
-    if (h = INVALID_HANDLE_VALUE)
+    if (h == INVALID_HANDLE_VALUE)
         return false;
     FindClose(h);
     return (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -2024,7 +2033,7 @@ bool CPackFile::FileExists(const std::string& path) {
 
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(path.c_str(), &fd);
-    if (h = INVALID_HANDLE_VALUE)
+    if (h == INVALID_HANDLE_VALUE)
         return false;
     FindClose(h);
     return true;
@@ -2533,7 +2542,7 @@ DWORD CPackCollection::GetSize(DWORD Handle) {
     return P->GetSize(Handle & (MAX_VIRTUAL_HANDLE_COUNT - 1));
 }
 
-DWORD CPackCollection::GetHandle(DWORD Handle) {
+uintptr_t CPackCollection::GetHandle(DWORD Handle) {
     ASSERT(MAX_VIRTUAL_HANDLE_COUNT == (1 << MAX_VIRTUAL_HANDLE_COUNT_BITS));
 
     int number = Handle >> MAX_VIRTUAL_HANDLE_COUNT_BITS;

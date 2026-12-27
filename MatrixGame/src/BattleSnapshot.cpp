@@ -304,7 +304,8 @@ void player_group_fields(Group &g, Field field) {
 } // namespace
 
 bool valid_object_roster(const ObjectRoster &roster) {
-    if (roster.last_sim_id >= int_max || roster.last_collision_id >= std::numeric_limits<std::size_t>::max() ||
+    // Keep the 4.0 acceptance range and room for the next robot in the eight-byte field.
+    if (roster.last_sim_id >= int_max || roster.last_collision_id >= std::numeric_limits<std::uint32_t>::max() ||
         roster.objects.size() > (max_bytes - roster_header_bytes) / object_identity_bytes ||
         roster.map_object_count > roster.objects.size() || roster.logic_order.size() > roster.map_object_count ||
         roster.production.size() > roster.map_object_count ||

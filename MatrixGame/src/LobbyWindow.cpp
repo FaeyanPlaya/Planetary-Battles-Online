@@ -104,7 +104,7 @@ struct State {
     std::vector<NetLink::eos::RoomInfo> rooms;
     bool rooms_searched = false;
     std::chrono::steady_clock::time_point next_search{};
-    // The lobby's password: the host's (password_file) or the one this person joins with (join_password_file).
+    // The host's password belongs to this lobby. Clients remember their last join password.
     std::wstring password;
     bool asking_password = false;  // its screen is shown over the lobby or the join screen
     std::wstring password_typed;
@@ -684,7 +684,6 @@ void rebuild() {
     s.dirty = false;
 }
 
-constexpr const wchar_t *password_file = L"CFG\\lobby-password.txt";      // the host's
 constexpr const wchar_t *join_password_file = L"CFG\\join-password.txt";  // the last one joined with
 
 std::wstring load_text(const wchar_t *file) {
@@ -1266,13 +1265,12 @@ void close_password(State &s) {
     s.dirty = true;
 }
 
-// The host's: the lobby's password from now on (kept for its next lobbies); the joining person's: connects with it.
+// Apply the password to the current lobby or connect with it as a client.
 void save_password(State &s) {
     s.password = s.password_typed;
     close_password(s);
     if (s.mode == Mode::Host) {
         s.host.set_password(Lobby::password_hash(s.password));
-        save_text(password_file, s.password);
         lgr.notice(s.password.empty() ? "Lobby: no password" : "Lobby: a password set");
         return;
     }
@@ -1358,7 +1356,7 @@ bool open_host(const StandaloneSettings::Values &values, const NetBattle::Option
         return false;
     }
     lgr.notice("Lobby: hosting on {}:{}")(address, port);
-    s.password = options.lobby_password_given ? options.lobby_password : load_text(password_file);  // --lobby-password
+    if (options.lobby_password_given) s.password = options.lobby_password;
     s.host.set_password(Lobby::password_hash(s.password));
     if (address == "0.0.0.0" && NetLink::eos::available())  // the room in the internet list
         s.room = std::make_unique<NetLink::eos::Room>(port, GameData::build_fingerprint());

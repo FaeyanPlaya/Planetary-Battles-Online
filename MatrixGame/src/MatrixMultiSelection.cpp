@@ -199,7 +199,7 @@ void CMultiSelection::Update(
     const Base::CPoint &pos,
     DWORD mask,
     [[maybe_unused]] SELECT_ENUM callback,
-    [[maybe_unused]] DWORD param)
+    [[maybe_unused]] uintptr_t param)
 {
     RESETFLAG(m_Flags, MS_FLAG_PENDING_UPDATE);
     m_RB = pos;
@@ -284,7 +284,7 @@ void CMultiSelection::Update(
     }
 }
 
-bool CMultiSelection::UpdatePending(DWORD mask, SELECT_ENUM callback, DWORD param) {
+bool CMultiSelection::UpdatePending(DWORD mask, SELECT_ENUM callback, uintptr_t param) {
     if (FLAG(m_Flags, MS_FLAG_DIP) || !FLAG(m_Flags, MS_FLAG_PENDING_UPDATE)) {
         return false;
     }

@@ -18,7 +18,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $ToolchainRoot) { $ToolchainRoot = Join-Path $repoRoot '.tools/winlibs-13.2.0/mingw32' }
+if (-not $ToolchainRoot) { $ToolchainRoot = Join-Path $repoRoot '.tools/winlibs-13.2.0/mingw64' }
 $ToolchainRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ToolchainRoot)
 $toolBin = Join-Path $ToolchainRoot 'bin'
 if (-not $CMakeRoot) { $CMakeRoot = Join-Path $repoRoot '.tools/cmake-4.4.4-windows-i386' }
@@ -31,8 +31,9 @@ if ($Jobs -lt 1) { throw 'Jobs must be a positive number.' }
 if ($TestsOnly -and $WithoutTests) { throw 'TestsOnly and WithoutTests cannot be combined.' }
 if ($Coverage -and $Compiler -ne 'MinGW') { throw 'Coverage requires the pinned MinGW toolchain and its gcov.' }
 
-$kind = if ($DLL) { 'dll' } else { 'exe' }
-$buildName = "{0}-{1}-{2}" -f $Compiler.ToLowerInvariant(), $Configuration.ToLowerInvariant(), $kind
+$buildName = 'x64-' + $Configuration.ToLowerInvariant()
+if ($Compiler -eq 'MSVC') { $buildName += '-msvc' }
+if ($DLL) { $buildName += '-dll' }
 # Instrumented objects stay in their own directory so ordinary builds are unaffected.
 if ($Coverage) { $buildName += '-coverage' }
 if ($Trace) { $buildName += '-trace' }
@@ -59,8 +60,8 @@ try {
     if ($Compiler -eq 'MinGW') {
         $env:PATH = "$toolBin;$savedPath"
         $target = & (Join-Path $toolBin 'gcc.exe') -dumpmachine
-        if ($LASTEXITCODE -ne 0 -or $target -ne 'i686-w64-mingw32') {
-            throw "Expected an x86 MinGW compiler, received: $target"
+        if ($LASTEXITCODE -ne 0 -or $target -ne 'x86_64-w64-mingw32') {
+            throw "Expected an x64 MinGW compiler, received: $target"
         }
         $configureArgs += @('-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$toolBin/ninja.exe")
         $compilerBin = $toolBin.Replace('\', '/')
@@ -92,7 +93,7 @@ try {
             "-DCMAKE_CXX_COMPILER=$compilerBin/g++.exe"
         )
     } else {
-        $configureArgs += @('-G', 'Visual Studio 17 2022', '-A', 'Win32')
+        $configureArgs += @('-G', 'Visual Studio 17 2022', '-A', 'x64')
     }
 
     & $cmake @configureArgs
@@ -109,7 +110,7 @@ $gameRoot = Join-Path $buildRoot 'MatrixGame'
 $binaryRoot = if ($Compiler -eq 'MSVC') { Join-Path $gameRoot $Configuration } else { $gameRoot }
 if ($Compiler -eq 'MinGW' -and (-not $TestsOnly -or $DLL)) {
     # Debug builds import compiler runtimes. Stage their transitive dependencies
-    # so starting from Explorer does not accidentally load an installed x64 DLL.
+    # so starting from Explorer does not accidentally load an incompatible DLL.
     $pendingBinaries = New-Object 'System.Collections.Generic.Queue[string]'
     $seenBinaries = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $extension = if ($DLL) { 'dll' } else { 'exe' }

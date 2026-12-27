@@ -1487,7 +1487,7 @@ void CVectorObject::BeforeDraw(void) {
     m_RemindCore.Use(FREE_VO_TIME_PERIOD);
 }
 
-void CVectorObject::Draw(int noframe, DWORD user_param, const SSkin *ds) {
+void CVectorObject::Draw(int noframe, uintptr_t user_param, const SSkin *ds) {
     DTRACE();
 
     if (noframe < 0)
@@ -2275,7 +2275,7 @@ void CVectorObjectGroup::ShadowStencilOn(bool zn) {
 
 struct SEVH_data_group {
     const D3DXMATRIX *m;
-    DWORD data;
+    uintptr_t data;
     ENUM_VERTS_HANDLER evh;
 };
 
@@ -2286,7 +2286,7 @@ static bool evhg_tp(const SVOVertex &v, uintptr_t data) {
     return d->evh(vv, d->data);
 };
 
-void CVectorObjectGroup::EnumFrameVerts_transform_position(ENUM_VERTS_HANDLER evh, DWORD data) const {
+void CVectorObjectGroup::EnumFrameVerts_transform_position(ENUM_VERTS_HANDLER evh, uintptr_t data) const {
     SEVH_data_group d;
     d.data = data;
     d.evh = evh;
@@ -2463,7 +2463,7 @@ void CVectorObjectGroup::DrawLights(bool now, const D3DXMATRIX *iview) {
     }
 }
 
-void CVectorObjectGroup::Draw(DWORD userparam) {
+void CVectorObjectGroup::Draw(uintptr_t userparam) {
     DTRACE();
 
     CVectorObjectGroupUnit *u = m_First;

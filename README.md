@@ -1,8 +1,8 @@
 # Planetary Battles Online
 
-Здесь ведётся подготовка к переносу Planetary Battles Online на x64. За основу взят исходный код 4.0 для x86. Готовой сборки x64 пока нет.
+**[Скачать 4.1 для Windows x64](https://github.com/FaeyanPlaya/Planetary-Battles-Online/releases/tag/v4.1)** · [Legacy 4.0 для x86](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy/releases/tag/v4.0)
 
-**[Скачать стабильную версию 4.0 для x86](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy/releases/tag/v4.0)** · [Репозиторий Legacy](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy)
+Для версии 4.1 нужны 64-разрядная Windows, процессор x64 и библиотеки DirectX 9 (включая `d3dx9_43.dll`). Все участники боя должны использовать одну сборку. Для DLL-модов нужны версии под x64. Распакуйте игру в отдельную папку, чтобы сохранить установку Legacy.
 
 Сетевые планетарные бои Space Rangers HD с кооперативным управлением и лобби до 16 человек на открытом движке MatrixGame.
 *Online planetary battles of Space Rangers HD with shared team control and lobbies of up to 16 players, built on the open-source MatrixGame engine.*
@@ -13,7 +13,7 @@
 ## Как играть
 
 1. Нужна установленная Space Rangers HD: A War Apart (проверена Steam-версия 2.1.2500).
-2. Скачайте `Planetary_Battles_Online.zip` со страницы [Releases](https://github.com/FaeyanPlaya/Planetary-Battles-Online-Legacy/releases) и распакуйте в папку, куда можно писать
+2. Скачайте `Planetary_Battles_Online.zip` со страницы [Releases](https://github.com/FaeyanPlaya/Planetary-Battles-Online/releases) и распакуйте в папку, куда можно писать
    (не в Program Files).
 3. Запустите `Planetary Battles Online.exe`. При первом запуске он найдёт игру и предложит взять из неё файлы.
 4. Один игрок создаёт сетевой бой, остальные находят его в таблице «Комнаты в интернете» и подключаются щелчком — без
@@ -87,7 +87,7 @@
 В бою играют треки оригинала прямо из установленной Space Rangers HD. Свои треки (Ogg Vorbis или MP3) можно положить в
 папку `music\BATTLE` рядом с exe: они играют вместе с треками оригинала. Громкость — «Настройки» → «Звук».
 
-## Сборка из исходников (исходная версия x86)
+## Сборка из исходников (Windows x64)
 
 Windows 10 или новее, 7-Zip в PATH. Из корня репозитория:
 
@@ -96,10 +96,10 @@ Windows 10 или новее, 7-Zip в PATH. Из корня репозитор�
 .\tools\build.ps1 -Configuration Release -WithoutTests
 ```
 
-`setup-toolchain.ps1` скачивает и проверяет закреплённые версии MinGW (GCC 13.2.0, x86), Ninja и CMake 4.4.4 в папку
+`setup-toolchain.ps1` скачивает и проверяет закреплённые версии MinGW (GCC 13.2.0, x64), Ninja и CMake 4.4.4 в папку
 `.tools`; для DirectX 9 SDK (D3DX9) есть `tools\setup-directx-sdk.ps1`. Можно и проще: `build.bat` запускает мастер,
 который находит или скачивает всё нужное и задаёт вопросы. Готовый `MatrixGame.exe` появится в
-`build\mingw-release-exe\MatrixGame`; при первом запуске он так же скопирует ресурсы из установленной игры.
+`build\x64-release\MatrixGame`; при первом запуске он так же скопирует ресурсы из установленной игры.
 
 Игра через интернет (`EosBridge/eos-bridge.cpp`) собирается, только если рядом есть
 [EOS SDK](https://dev.epicgames.com/docs/epic-online-services) для C (Windows, 64-бит) и 64-битный MinGW: SDK в
@@ -109,8 +109,8 @@ DeploymentId, ClientId, ClientSecret; клиентская политика Peer
 `CFG\eos.txt`. Без SDK собирается всё остальное, а комнат в интернете нет.
 
 Проще всего взять готовое из архива релиза: положите `eos-bridge.exe`, `EOSSDK-Win64-Shipping.dll` и `CFG\eos.txt`
-рядом со своим `MatrixGame.exe` (в `build\mingw-release-exe\MatrixGame`). Мост — отдельная программа, собирать его не
-нужно. Если код не менялся, сборка совпадает с релизом байт в байт и играет в общих комнатах со всеми. Сборка с
+рядом со своим `MatrixGame.exe` (в `build\x64-release\MatrixGame`). Мост — отдельная программа, собирать его не
+нужно. Для игры с другими участниками используйте одинаковые сборки. Сборка с
 изменённым кодом видит только комнаты таких же сборок. Со своими данными Epic получится отдельный список комнат.
 
 ## Лицензия и авторы

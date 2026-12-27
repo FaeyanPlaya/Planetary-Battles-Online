@@ -58,7 +58,7 @@ D3DCAPS9 g_D3DDCaps;
 ATOM g_WndA = 0;
 HWND g_Wnd = 0;
 bool g_WndExtern = false;
-DWORD g_WndOldProg = 0;
+LONG_PTR g_WndOldProg = 0;
 std::wstring g_WndClassName;
 int g_ScreenX = 0, g_ScreenY = 0;
 D3DPRESENT_PARAMETERS g_D3Dpp;
@@ -270,7 +270,7 @@ void L3GInitAsEXE(HINSTANCE hinst, [[maybe_unused]] CBlockPar& bpcfg, const wcha
             throw CExceptionD3D(__FILE__, __LINE__, cd_res);
     }
 
-    SetWindowLongPtr(g_Wnd, GWL_WNDPROC, uintptr_t((WNDPROC)L3G_WndProc));
+    SetWindowLongPtr(g_Wnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(L3G_WndProc));
 
     IDirect3DSurface9 *surf = nullptr;
     FAILED_DX(g_D3DD->GetRenderTarget(0, &surf));
@@ -333,10 +333,10 @@ void L3GInitAsDLL(
     g_D3D = (IDirect3D9 *)FDirect3D;
     g_D3DD = (IDirect3DDevice9 *)FD3DDevice;
 
-    g_WndOldProg = GetWindowLong(g_Wnd, GWL_WNDPROC);
+    g_WndOldProg = GetWindowLongPtr(g_Wnd, GWLP_WNDPROC);
     if (g_WndOldProg == 0)
         ERROR_E;
-    if (SetWindowLongPtr(g_Wnd, GWL_WNDPROC, uintptr_t((WNDPROC)L3G_WndProc)) == 0)
+    if (SetWindowLongPtr(g_Wnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(L3G_WndProc)) == 0)
         ERROR_E;
 
     /*IDirect3DSurface9 * surf;
@@ -393,7 +393,7 @@ void L3GDeinit() {
 
     if (!keep_standalone_window) L3GDestroyStandaloneWindow();
     if (g_WndExtern) {
-        SetWindowLong(g_Wnd, GWL_WNDPROC, g_WndOldProg);
+        SetWindowLongPtr(g_Wnd, GWLP_WNDPROC, g_WndOldProg);
     }
     if (!g_WndA) g_Wnd = nullptr;
     g_WndOldProg = 0;

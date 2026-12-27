@@ -1050,7 +1050,6 @@ bool CMatrixBuilding::RestoreSnapshotState(const BattleSnapshot::BuildingState &
     const auto release = [](CMatrixEffectWeapon *weapon) { weapon->Release(); };
     std::array<std::unique_ptr<CMatrixEffectWeapon, decltype(release)>, 2> probes;
     for (std::size_t i = 0; i < probes.size(); ++i) {
-        if (m_RepairWeapon[i]) return false;
         if (!state.repair_weapons[i]) continue;
         probes[i].reset(static_cast<CMatrixEffectWeapon *>(CMatrixEffect::CreateWeapon(
             GetGeoCenter(), D3DXVECTOR3(0, 0, 1), 0, nullptr, WEAPON_REPAIR)));
@@ -1087,10 +1086,13 @@ bool CMatrixBuilding::RestoreSnapshotState(const BattleSnapshot::BuildingState &
     m_TurretsHave = state.turret_count;
     for (std::size_t i = 0; i < state.turret_slots.size(); ++i)
         m_TurretsPlaces[i].m_CannonType = state.turret_slots[i];
+    // The repair mod may already have initialized beams during map startup.
+    // Replace them only after both saved probes have passed validation.
+    StopRepair();
     m_RepairIdle = state.repair_idle;
     for (std::size_t i = 0; i < probes.size(); ++i) {
-        if (!probes[i]) continue;
-        probes[i]->RestoreTiming(*state.repair_weapons[i]);
+        if (m_RepairWeapon[i]) m_RepairWeapon[i]->Release();
+        if (probes[i]) probes[i]->RestoreTiming(*state.repair_weapons[i]);
         m_RepairWeapon[i] = probes[i].release();
     }
     if (m_Kind == BUILDING_BASE) UpdateBaseFloorMatrices();
@@ -2056,7 +2058,7 @@ void CBuildStack::ClearStack() {
             if (ifs->m_strName == IF_MAIN) {
                 CIFaceElement *els = ifs->m_FirstElement;
                 while (els) {
-                    if (IS_STACK_ICON(els->m_nId) && els->m_iParam == uintptr_t(m_ParentBase)) {
+                    if (IS_STACK_ICON(els->m_nId) && els->m_StackBase == m_ParentBase) {
                         els = ifs->DelElement(els);
                         continue;
                     }

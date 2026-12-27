@@ -107,6 +107,7 @@ enum class Problem {
     NoDll,        // Dll= names no file of its folder
     NotLoaded,    // Windows would not load the DLL, or it has no pbo_mod_init
     OtherEngine,  // built for another version of the game (PBO_ENGINE_ID)
+    X86Dll,       // a 32-bit mod in the x64 game
     InitFailed,   // its init threw
 };
 

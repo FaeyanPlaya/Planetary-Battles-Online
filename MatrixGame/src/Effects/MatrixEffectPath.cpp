@@ -4,6 +4,7 @@
 // Refer to the LICENSE file included
 
 #include <new>
+#include <vector>
 
 #include "MatrixEffect.hpp"
 #include "../MatrixMap.hpp"
@@ -79,29 +80,25 @@ void CMatrixEffectPath::UpdateData(void) {
     }
     m_DotsMax = m_DotsMax1;
 
-    BYTE *old_base = (BYTE *)m_Dots;
+    // The logical order rotates as dots wrap around the end of the path.
+    // Save indices while the old allocation is still alive.
+    std::vector<int> order;
+    order.reserve(m_DotsCnt);
+    for (auto *dot = m_First; dot; dot = dot->next)
+        order.push_back(static_cast<int>(dot - m_Dots));
+
     m_Dots = (SPathDot *)HAllocEx(m_Dots, sizeof(SPathDot) * m_DotsMax, m_Heap);
-
-#define REBASE(ptr) ptr = (SPathDot *)(((BYTE *)ptr) + rebase)
-
-    if (old_base != NULL) {
-        BYTE *new_base = (BYTE *)m_Dots;
-        if (old_base != new_base) {
-            // rebasing list
-            DWORD rebase = new_base - old_base;
-            REBASE(m_First);
-            REBASE(m_Last);
-            SPathDot *temp = m_First;
-            while (temp) {
-                if (temp->next)
-                    REBASE(temp->next);
-                if (temp->prev)
-                    REBASE(temp->prev);
-                temp = temp->next;
-            }
-        }
+    m_First = m_Last = nullptr;
+    for (int index : order) {
+        auto *dot = &m_Dots[index];
+        dot->prev = m_Last;
+        dot->next = nullptr;
+        if (m_Last)
+            m_Last->next = dot;
+        else
+            m_First = dot;
+        m_Last = dot;
     }
-#undef REBASE
 }
 
 void CMatrixEffectPath::GetPos(D3DXVECTOR3 *out, float t) {

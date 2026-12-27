@@ -551,7 +551,7 @@ namespace {
 std::wstring mod_row(const Screen &s, const ModRow &mod, int x, int width, int y) {
     const bool problem = mod.on && mod.problem != ModRow::Problem::None;
     const bool person = mod.kind == ModRow::Kind::People;
-    const uint32_t color = problem ? error_color() : person ? text_color() : mod.on ? selected_color() : s.host ? text_color() : disabled_color();
+    const uint32_t color = problem ? error_color() : (s.host && !person && mod.on) ? selected_color() : text_color();
     const int info_x = x + width - Layout::toggle_size - 6 - Layout::info_size, name_width = info_x - x - 6;
     const auto name = fit_row(s, mod.name, name_width);
     std::wstring result = el(s, name.text, name.font, color, x, y, name_width, 0);
@@ -575,7 +575,7 @@ std::wstring hint_template(const Screen &s) {
         const bool any_on = std::any_of(s.mods.begin(), s.mods.begin() + battle_rows(s),
                                         [](const ModRow &m) { return m.on; });
         result += el(s, text(l, L"Battle mods", L"Моды боя"), L"Font.2Normal",
-                     any_on ? selected_color() : s.host ? text_color() : disabled_color(),
+                     s.host && any_on ? selected_color() : text_color(),
                      Layout::list_x, Layout::header_y, Layout::list_width - Layout::toggle_size, 0);
         if (battle_rows(s))
             result += row_button(s, Layout::list_x + Layout::list_width - Layout::toggle_size,
